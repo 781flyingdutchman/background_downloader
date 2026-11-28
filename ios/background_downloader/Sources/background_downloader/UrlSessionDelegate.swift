@@ -157,9 +157,11 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                 else {
                     os_log("Error for taskId %@: %@", log: log, type: .error, bgdTask.taskId, error!.localizedDescription)
                     processStatusUpdate(task: bgdTask, status: .failed, taskException: TaskException(type: .general, httpResponseCode: -1, description: error!.localizedDescription))
+                    // replace the 'running' notification, unless the task will be retried
+                    notificationType = bgdTask.retriesRemaining > 0 ? nil : .error
                 }
             }
-            if isDownloadTask(task: bgdTask) && notificationType != nil {
+            if (isDownloadTask(task: bgdTask) || isUploadTask(task: bgdTask)) && notificationType != nil {
                 updateNotification(task: bgdTask, notificationType: notificationType!, notificationConfig: notificationConfig)
             }
             return
@@ -175,8 +177,10 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
             : responseStatusCode == 404
             ? TaskStatus.notFound
             : TaskStatus.failed
-            let notificationType = finalStatus == .complete ? NotificationType.complete : NotificationType.error 
-            updateNotification(task: bgdTask, notificationType: notificationType, notificationConfig: notificationConfig)
+            if finalStatus != .failed || bgdTask.retriesRemaining == 0 {
+                let notificationType = finalStatus == .complete ? NotificationType.complete : NotificationType.error
+                updateNotification(task: bgdTask, notificationType: notificationType, notificationConfig: notificationConfig)
+            }
             processStatusUpdate(task: bgdTask, status: finalStatus, taskException: taskException, responseBody: responseBody, responseHeaders: responseHeaders, responseStatusCode: responseStatusCode)
         }
     }
