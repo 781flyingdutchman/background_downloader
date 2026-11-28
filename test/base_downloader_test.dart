@@ -4,10 +4,91 @@ import 'package:background_downloader/background_downloader.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+class _InMemoryPersistentStorage implements PersistentStorage {
+  final Map<String, TaskRecord> records = {};
+  final Map<String, Task> pausedTasks = {};
+  final Map<String, ResumeData> resumeData = {};
+
+  @override
+  Future<void> initialize() async {}
+
+  @override
+  Future<void> storeTaskRecord(TaskRecord record) async {
+    records[record.taskId] = record;
+  }
+
+  @override
+  Future<TaskRecord?> retrieveTaskRecord(String taskId) async =>
+      records[taskId];
+
+  @override
+  Future<List<TaskRecord>> retrieveAllTaskRecords() async =>
+      records.values.toList();
+
+  @override
+  Future<void> removeTaskRecord(String? taskId) async {
+    if (taskId == null) {
+      records.clear();
+    } else {
+      records.remove(taskId);
+    }
+  }
+
+  @override
+  (String, int) get currentDatabaseVersion => ('', 0);
+
+  @override
+  Future<(String, int)> get storedDatabaseVersion async => ('', 0);
+
+  @override
+  Future<void> removePausedTask(String? taskId) async {
+    if (taskId == null) {
+      pausedTasks.clear();
+    } else {
+      pausedTasks.remove(taskId);
+    }
+  }
+
+  @override
+  Future<void> removeResumeData(String? taskId) async {
+    if (taskId == null) {
+      resumeData.clear();
+    } else {
+      resumeData.remove(taskId);
+    }
+  }
+
+  @override
+  Future<List<Task>> retrieveAllPausedTasks() async =>
+      pausedTasks.values.toList();
+
+  @override
+  Future<List<ResumeData>> retrieveAllResumeData() async =>
+      resumeData.values.toList();
+
+  @override
+  Future<Task?> retrievePausedTask(String taskId) async => pausedTasks[taskId];
+
+  @override
+  Future<ResumeData?> retrieveResumeData(String taskId) async =>
+      resumeData[taskId];
+
+  @override
+  Future<void> storePausedTask(Task task) async {
+    pausedTasks[task.taskId] = task;
+  }
+
+  @override
+  Future<void> storeResumeData(ResumeData resumeData) async {
+    this.resumeData[resumeData.taskId] = resumeData;
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   var enqueueResult = true;
   MethodCall? lastEnqueueCall;
+  final updateNotificationCalls = <MethodCall>[];
 
   setUpAll(() {
     final messenger =
@@ -27,6 +108,10 @@ void main() {
           lastEnqueueCall = call;
           return enqueueResult;
         }(),
+        'updateNotification' => () {
+          updateNotificationCalls.add(call);
+          return null;
+        }(),
         'pause' || 'resume' || 'cancelTasksWithIds' => true,
         'enqueueAll' => (jsonDecode(
           call.arguments[0] as String,
@@ -39,11 +124,13 @@ void main() {
         _ => null,
       },
     );
+    FileDownloader(persistentStorage: _InMemoryPersistentStorage());
   });
 
   setUp(() {
     enqueueResult = true;
     lastEnqueueCall = null;
+    updateNotificationCalls.clear();
     FileDownloader().destroy();
   });
 
@@ -96,6 +183,53 @@ void main() {
       expect(task.retriesRemaining, equals(1));
       await subscription.cancel();
     });
+
+    test(
+      'canceling task waiting to retry sends canceled notification update',
+      () async {
+        FileDownloader().configureNotificationForGroup(
+          'retry-group',
+          running: const TaskNotification(
+            'Running',
+            '{numFinished}/{numTotal}',
+          ),
+          groupNotificationId: 'retry-group-notif',
+        );
+        final downloader = FileDownloader().downloaderForTesting;
+        final statuses = <TaskStatus>[];
+        final subscription = FileDownloader().updates.listen((update) {
+          if (update is TaskStatusUpdate) statuses.add(update.status);
+        });
+        final task = DownloadTask(
+          url: 'https://example.com/file.bin',
+          group: 'retry-group',
+          retries: 2,
+        );
+        downloader.processStatusUpdate(
+          TaskStatusUpdate(
+            task,
+            TaskStatus.failed,
+            TaskConnectionException('Connection lost'),
+          ),
+        );
+        await Future.delayed(const Duration(milliseconds: 50));
+        expect(downloader.tasksWaitingToRetry, contains(task));
+        expect(await FileDownloader().cancelTaskWithId(task.taskId), isTrue);
+        await Future.delayed(const Duration(milliseconds: 50));
+        expect(downloader.tasksWaitingToRetry, isEmpty);
+        expect(
+          statuses,
+          equals([TaskStatus.waitingToRetry, TaskStatus.canceled]),
+        );
+        expect(updateNotificationCalls, hasLength(1));
+        final args = updateNotificationCalls.single.arguments as List;
+        final sentConfig =
+            jsonDecode(args[1] as String) as Map<String, dynamic>;
+        expect(sentConfig['groupNotificationId'], equals('retry-group-notif'));
+        expect(args[2], equals(TaskStatus.canceled.index));
+        await subscription.cancel();
+      },
+    );
   });
 
   group('enqueueAndAwait when enqueue fails', () {

@@ -557,7 +557,7 @@ abstract base class BaseDownloader {
       tasksWaitingToRetry.remove(task);
       processStatusUpdate(TaskStatusUpdate(task, TaskStatus.canceled));
       processProgressUpdate(TaskProgressUpdate(task, progressCanceled));
-      updateNotification(task, null); // remove notification
+      updateNotification(task, TaskStatus.canceled);
     }
     final remainingTaskIds = taskIds.where(
       (taskId) => !matchingTaskIdsWaitingToRetry.contains(taskId),
