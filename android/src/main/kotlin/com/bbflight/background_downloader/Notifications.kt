@@ -130,13 +130,13 @@ class GroupNotification(
             notificationType == NotificationType.running
         }.keys
 
-    /** Int representing this group's state. If this number
+    /** Triple representing this group's state. If this value
      * does not change, the group state did not change.
      *
-     * State is determined by the number of finished notifications
-     * and the number of total notifications
+     * State is determined by the number of total, finished,
+     * and failed notifications
      */
-    private val groupState get() = 1000 * numTotal + numFinished
+    private val groupState get() = Triple(numTotal, numFinished, numFailed)
 
     /** Update a [task] and [notificationType] to this group,
      * and return True if this led to change in [groupState]

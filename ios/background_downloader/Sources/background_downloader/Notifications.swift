@@ -152,14 +152,14 @@ actor GroupNotification {
         }
     }
     
-    /// Int representing this group's state. If this number
+    /// Tuple representing this group's state. If this value
     /// does not change, the group state did not change.
     ///
-    /// State is determined by the number of finished notifications
-    /// and the number of total notifications
-    private var groupState: Int {
+    /// State is determined by the number of total, finished,
+    /// and failed notifications
+    private var groupState: (Int, Int, Int) {
         get {
-            return 1000 * numTotal + numFinished
+            return (numTotal, numFinished, numFailed)
         }
     }
     
