@@ -1,3 +1,19 @@
+## 9.6.7
+
+* Migrate from deprecated Flutter `material.dart`/`cupertino.dart` imports to `material_ui` and `cupertino_ui`
+* Guard non-positive, non-finite, and overflowing `timeRemaining` in progress updates across iOS, Desktop, and Android (closes #764)
+* Fix persistent storage initialization when the Documents directory is unavailable (closes #755)
+* Avoid mutating `Logger.root` in `FileDownloader.request` (refs #761)
+* Send canceled status to notification when canceling tasks waiting to retry
+* Refactor eligible Dart classes to use primary constructors and resolve lint warnings
+* [Android] Preserve per-job UIDT foreground notifications in group notifications (refs #763)
+* [Android] Store notification tap payloads locally and open viewed files read-only
+* [iOS][Android] Track `numFailed` in `GroupNotification` `groupState`
+* [iOS] Compare `Task` equality and hash by `taskId` only (#765)
+* [iOS] Align error and upload notification updates on retry with Android
+* [Documentation] Clarify iOS SwiftPM permission bypass environment and caching behavior (refs #762)
+* [Example][iOS] Migrate example app to `UIScene` lifecycle
+
 ## 9.6.6
 
 * Bug fixes
