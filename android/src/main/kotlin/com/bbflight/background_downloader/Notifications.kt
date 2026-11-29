@@ -6,6 +6,7 @@ import android.app.ForegroundServiceStartNotAllowedException
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.job.JobService
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -687,6 +688,9 @@ object NotificationService {
                     ).setPriority(NotificationCompat.PRIORITY_LOW).setSmallIcon(iconDrawable)
                         .setShowWhen(isFinished)
                         .setSilent(appIsInForeground())
+                    if (!isFinished) {
+                        builder.setOnlyAlertOnce(true)
+                    }
                     // title and body interpolation of tokens
                     val progress = groupNotification.progress
                     val numTotal = groupNotification.numTotal
@@ -972,23 +976,33 @@ object NotificationService {
             }
             val androidNotification = builder.build()
             if (taskWorker.runInForeground) {
-                if (notificationType == NotificationType.running && taskWorker.isActive) {
-                    try {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                            taskWorker.setForegroundNotification(
-                                taskWorker.notificationId,
-                                androidNotification,
-                                FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                            )
-                        } else {
-                            taskWorker.setForegroundNotification(
-                                taskWorker.notificationId, androidNotification, 0
-                            )
+                if (notificationType == NotificationType.running) {
+                    if (taskWorker.isActive) {
+                        try {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                taskWorker.setForegroundNotification(
+                                    taskWorker.notificationId,
+                                    androidNotification,
+                                    FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                                )
+                            } else {
+                                taskWorker.setForegroundNotification(
+                                    taskWorker.notificationId, androidNotification, 0
+                                )
+                            }
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Could not set foreground notification: ${e.message}")
+                            taskWorker.runInForeground = false
+                            notify(taskWorker.notificationId, androidNotification)
                         }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Could not set foreground notification: ${e.message}")
-                        taskWorker.runInForeground = false
-                        notify(taskWorker.notificationId, androidNotification)
+                    } else {
+                        val groupId = taskWorker.notificationConfig?.groupNotificationId
+                        val groupStillRunning = !groupId.isNullOrEmpty() &&
+                            !removedNotificationIds.contains(taskWorker.notificationId) &&
+                            mutex.withLock { groupNotifications[groupId]?.isFinished == false }
+                        if (groupStillRunning) {
+                            notify(taskWorker.notificationId, androidNotification)
+                        }
                     }
                 } else {
                     // to prevent the 'not running' notification getting killed as the foreground
@@ -1158,22 +1172,139 @@ object NotificationService {
         notificationType: NotificationType? = null,
         builder: Builder? = null
     ) {
+        if (enqueueNotificationLocked(
+                pendingNotifications,
+                removedNotificationIds,
+                taskWorker,
+                notificationType,
+                builder
+            )
+        ) {
+            queue.trySend(Unit)
+        }
+    }
+
+    internal fun enqueueNotificationLocked(
+        pendingQueue: java.util.ArrayDeque<NotificationData>,
+        removedIds: MutableSet<Int>,
+        taskWorker: TaskJobContext,
+        notificationType: NotificationType? = null,
+        builder: Builder? = null,
+        sdkInt: Int = Build.VERSION.SDK_INT
+    ): Boolean {
         if (taskWorker.notificationId != 0) {
             if (notificationType != null && builder != null) {
-                removedNotificationIds.remove(taskWorker.notificationId)
+                removedIds.remove(taskWorker.notificationId)
+                if (taskWorker is UIDTNotificationTarget &&
+                    notificationType != NotificationType.running &&
+                    sdkInt >= 34
+                ) {
+                    taskWorker.pendingTerminalNotification = PendingTerminalNotification(
+                        taskWorker.notificationId,
+                        notificationType,
+                        builder
+                    )
+                    val iterator = pendingQueue.iterator()
+                    while (iterator.hasNext()) {
+                        if (iterator.next().taskWorker === taskWorker) {
+                            iterator.remove()
+                        }
+                    }
+                    return false
+                }
             } else {
-                removedNotificationIds.add(taskWorker.notificationId)
+                removedIds.add(taskWorker.notificationId)
+                if (taskWorker is UIDTNotificationTarget) {
+                    taskWorker.pendingTerminalNotification = null
+                }
             }
         }
-        pendingNotifications.add(NotificationData(taskWorker, notificationType, builder))
-        queue.trySend(Unit)
+        pendingQueue.add(NotificationData(taskWorker, notificationType, builder))
+        return true
+    }
+
+    internal fun finalizeUIDTJobNotificationLocked(
+        pendingQueue: java.util.ArrayDeque<NotificationData>,
+        removedIds: MutableSet<Int>,
+        target: UIDTNotificationTarget,
+        buildNotification: (Builder) -> android.app.Notification,
+        detachPolicy: Int = JobService.JOB_END_NOTIFICATION_POLICY_DETACH
+    ): UIDTFinishResult {
+        target.isFinishing = true
+        val notificationId = target.notificationId
+        if (notificationId == 0) {
+            return UIDTFinishResult(enqueueFallback = false, shouldRemoveTapStore = false)
+        }
+
+        val terminal = target.pendingTerminalNotification
+        target.pendingTerminalNotification = null
+        if (terminal != null) {
+            val iterator = pendingQueue.iterator()
+            while (iterator.hasNext()) {
+                if (iterator.next().taskWorker === target) {
+                    iterator.remove()
+                }
+            }
+            val updated = target.setFinalNotification(
+                terminal.notificationId,
+                buildNotification(terminal.builder),
+                detachPolicy
+            )
+            if (!updated) {
+                pendingQueue.add(
+                    NotificationData(target, terminal.notificationType, terminal.builder)
+                )
+                return UIDTFinishResult(enqueueFallback = true, shouldRemoveTapStore = false)
+            }
+            return UIDTFinishResult(enqueueFallback = false, shouldRemoveTapStore = false)
+        }
+
+        if (removedIds.contains(notificationId)) {
+            val iterator = pendingQueue.iterator()
+            while (iterator.hasNext()) {
+                val next = iterator.next()
+                if (next.notificationType == NotificationType.running &&
+                    next.taskWorker.notificationId == notificationId
+                ) {
+                    iterator.remove()
+                }
+            }
+            target.markNotificationForRemovalOnJobEnd(notificationId)
+            return UIDTFinishResult(enqueueFallback = false, shouldRemoveTapStore = true)
+        }
+
+        return UIDTFinishResult(enqueueFallback = false, shouldRemoveTapStore = false)
+    }
+
+    /**
+     * Finalize a UIDT job's notification before [JobService.jobFinished] is called so
+     * `system_server` removes or detaches the final notification atomically even if
+     * the app process is killed immediately after `jobFinished` (e.g. swiped from Recents).
+     */
+    internal suspend fun beforeUIDTJobFinished(jobContext: UIDTJobService.UIDTJobContext) {
+        jobContext.isFinishing = true
+        val notificationId = jobContext.notificationId
+        val result = mutex.withLock {
+            finalizeUIDTJobNotificationLocked(
+                pendingQueue = pendingNotifications,
+                removedIds = removedNotificationIds,
+                target = jobContext,
+                buildNotification = { it.build() }
+            )
+        }
+        if (result.enqueueFallback) {
+            queue.trySend(Unit)
+        }
+        if (result.shouldRemoveTapStore && notificationId != 0) {
+            NotificationTapStore.remove(jobContext.appContext, notificationId)
+        }
     }
 
     /**
      * Cancel a notification that was marked for removal while a UIDT job owned it,
      * once [JobService.jobFinished] has detached the notification from the job
      */
-    fun onUIDTJobFinished(jobContext: UIDTJobService.UIDTJobContext) {
+    internal fun onUIDTJobFinished(jobContext: UIDTJobService.UIDTJobContext) {
         val notificationId = jobContext.notificationId
         if (notificationId != 0 && removedNotificationIds.contains(notificationId)) {
             scope.launch {
@@ -1229,6 +1360,28 @@ data class NotificationData(
     val taskWorker: TaskJobContext,
     val notificationType: NotificationType?,
     val builder: Builder?
+)
+
+internal data class PendingTerminalNotification(
+    val notificationId: Int,
+    val notificationType: NotificationType,
+    val builder: Builder
+)
+
+internal interface UIDTNotificationTarget : TaskJobContext {
+    var isFinishing: Boolean
+    var pendingTerminalNotification: PendingTerminalNotification?
+    fun markNotificationForRemovalOnJobEnd(notificationId: Int): Boolean
+    fun setFinalNotification(
+        notificationId: Int,
+        notification: android.app.Notification,
+        jobEndNotificationPolicy: Int
+    ): Boolean
+}
+
+internal data class UIDTFinishResult(
+    val enqueueFallback: Boolean,
+    val shouldRemoveTapStore: Boolean
 )
 
 /**
