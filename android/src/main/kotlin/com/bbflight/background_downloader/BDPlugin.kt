@@ -634,6 +634,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
         requireWifi = RequireWiFi.entries[prefs.getInt(keyRequireWiFi, 0)]
         // Clear expired items on a background dispatcher to avoid blocking the main thread
         defaultScope.launch {
+            NotificationTapStore.prune(applicationContext)
             val workManager = WorkManager.getInstance(applicationContext)
             val allWorkInfos = withContext(Dispatchers.IO) {
                 workManager.getWorkInfosByTag(TAG).get()
@@ -1644,12 +1645,25 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
      */
     private fun handleIntent(intent: Intent?): Boolean {
         if (intent != null && intent.action == NotificationReceiver.actionTap) {
-            // if taskJsonMapString == null, this was a main launch and we ignore
-            val taskJsonMapString =
-                intent.getStringExtra(NotificationReceiver.keyTask) ?: return true
-            val notificationTypeOrdinal =
-                intent.getIntExtra(NotificationReceiver.keyNotificationType, 0)
-            val notificationId = intent.getIntExtra(NotificationReceiver.keyNotificationId, 0)
+            if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
+                return false
+            }
+            if (!intent.hasExtra(NotificationReceiver.keyNotificationId)) {
+                return false
+            }
+            val requestedNotificationId =
+                intent.getIntExtra(NotificationReceiver.keyNotificationId, 0)
+            val tapToken = intent.getStringExtra(NotificationReceiver.keyTapToken)
+            val storedTap = NotificationTapStore.resolve(
+                applicationContext,
+                requestedNotificationId,
+                tapToken
+            ) ?: return false
+            intent.removeExtra(NotificationReceiver.keyTapToken)
+
+            val taskJsonMapString = storedTap.taskJson
+            val notificationTypeOrdinal = storedTap.notificationTypeOrdinal
+            val notificationId = storedTap.notificationId
             // only process notificationTap and tapOpensFile if we have task data
             if (taskJsonMapString.isNotEmpty()) {
                 CoroutineScope(Dispatchers.Default).launch {
@@ -1679,18 +1693,21 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                 }
                 // check for 'tapOpensFile'
                 if (notificationTypeOrdinal == NotificationType.complete.ordinal) {
-                    val task = bdJson.decodeFromString<Task>(taskJsonMapString)
-                    val notificationConfigJsonString =
-                        intent.extras?.getString(NotificationReceiver.keyNotificationConfig)
-                    val notificationConfig =
-                        if (notificationConfigJsonString != null) bdJson.decodeFromString<NotificationConfig>(
-                            notificationConfigJsonString
-                        )
-                        else null
-                    if (notificationConfig?.tapOpensFile == true && activity != null) {
-                        val (_, uri) = UriUtils.unpack(task.filename)
-                        val filePathOrUri = uri?.toString() ?: task.filePath(activity!!)
-                        doOpenFile(activity!!, filePathOrUri, getMimeType(filePathOrUri))
+                    try {
+                        val task = bdJson.decodeFromString<Task>(taskJsonMapString)
+                        val notificationConfigJsonString = storedTap.notificationConfigJson
+                        val notificationConfig =
+                            if (notificationConfigJsonString != null) bdJson.decodeFromString<NotificationConfig>(
+                                notificationConfigJsonString
+                            )
+                            else null
+                        if (notificationConfig?.tapOpensFile == true && activity != null) {
+                            val (_, uri) = UriUtils.unpack(task.filename)
+                            val filePathOrUri = uri?.toString() ?: task.filePath(activity!!)
+                            doOpenFile(activity!!, filePathOrUri, getMimeType(filePathOrUri))
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to open file from notification tap: $e")
                     }
                 }
             }

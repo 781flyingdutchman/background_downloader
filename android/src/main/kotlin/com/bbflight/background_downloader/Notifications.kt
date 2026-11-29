@@ -10,6 +10,7 @@ import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
 import android.os.Build
 import android.os.Bundle
@@ -18,6 +19,7 @@ import androidx.annotation.Keep
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationCompat.Builder
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.edit
 import androidx.work.Data
 import androidx.work.ForegroundInfo
 import androidx.work.OneTimeWorkRequestBuilder
@@ -35,6 +37,8 @@ import kotlinx.serialization.InternalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.encodeToString
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
@@ -186,6 +190,7 @@ class NotificationReceiver : BroadcastReceiver() {
         const val keyNotificationType =
             "com.bbflight.background_downloader.notificationType" // ordinal of enum
         const val keyNotificationId = "com.bbflight.background_downloader.notificationId"
+        const val keyTapToken = "com.bbflight.background_downloader.tapToken"
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -884,17 +889,19 @@ object NotificationService {
             taskWorker.appContext.packageName
         )
         if (tapIntent != null) {
+            val tapToken = NotificationTapStore.register(
+                context = taskWorker.appContext,
+                notificationId = taskWorker.notificationId,
+                taskJson = taskJsonString,
+                notificationConfigJson = taskWorker.notificationConfigJsonString,
+                notificationTypeOrdinal = notificationType.ordinal
+            )
             tapIntent.apply {
                 setPackage(null)
                 action = NotificationReceiver.actionTap
                 addCategory(Intent.CATEGORY_LAUNCHER)
                 addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                putExtra(NotificationReceiver.keyTask, taskJsonString)
-                putExtra(
-                    NotificationReceiver.keyNotificationConfig,
-                    taskWorker.notificationConfigJsonString
-                )
-                putExtra(NotificationReceiver.keyNotificationType, notificationType.ordinal)
+                putExtra(NotificationReceiver.keyTapToken, tapToken)
                 putExtra(NotificationReceiver.keyNotificationId, taskWorker.notificationId)
             }
             val tapPendingIntent: PendingIntent = PendingIntent.getActivity(
@@ -1175,6 +1182,7 @@ object NotificationService {
                 delay(200)
                 if (removedNotificationIds.remove(notificationId)) {
                     NotificationManagerCompat.from(jobContext.appContext).cancel(notificationId)
+                    NotificationTapStore.remove(jobContext.appContext, notificationId)
                 }
             }
         }
@@ -1195,6 +1203,10 @@ object NotificationService {
             with(NotificationManagerCompat.from(notificationData.taskWorker.appContext)) {
                 cancel(notificationData.taskWorker.notificationId)
             }
+            NotificationTapStore.remove(
+                notificationData.taskWorker.appContext,
+                notificationData.taskWorker.notificationId
+            )
         }
     }
 
@@ -1218,3 +1230,251 @@ data class NotificationData(
     val notificationType: NotificationType?,
     val builder: Builder?
 )
+
+/**
+ * Persisted payload associated with a posted notification tap action
+ */
+@OptIn(InternalSerializationApi::class)
+@Serializable
+internal data class StoredNotificationTap(
+    val token: String,
+    val taskJson: String,
+    val notificationConfigJson: String?,
+    val notificationTypeOrdinal: Int,
+    val notificationId: Int,
+    val createdAtMillis: Long
+)
+
+internal interface TapBackingStore {
+    fun get(key: String): String?
+    fun put(key: String, value: String)
+    fun remove(key: String)
+    fun getAllKeys(): Set<String>
+    fun size(): Int
+}
+
+internal class SharedPreferencesTapBackingStore(
+    private val prefs: SharedPreferences
+) : TapBackingStore {
+    override fun get(key: String): String? = prefs.getString(key, null)
+
+    override fun put(key: String, value: String) {
+        prefs.edit { putString(key, value) }
+    }
+
+    override fun remove(key: String) {
+        prefs.edit { remove(key) }
+    }
+
+    override fun getAllKeys(): Set<String> = prefs.all.keys.toSet()
+
+    override fun size(): Int = prefs.all.size
+}
+
+/**
+ * Stores pending notification tap payloads locally keyed by notification ID and token
+ */
+internal class NotificationTapStoreEngine(
+    private val store: TapBackingStore,
+    private val clock: () -> Long = System::currentTimeMillis
+) {
+    companion object {
+        private const val KEY_PREFIX = "tap_"
+        private const val TOKEN_BYTE_LENGTH = 32
+        private const val MAX_ENTRIES_BEFORE_PRUNE = 50
+        internal const val PRUNE_GRACE_MILLIS = 60_000L
+        private val HEX_CHARS = "0123456789abcdef".toCharArray()
+    }
+
+    private val lock = Any()
+    private val secureRandom = SecureRandom()
+    private val cache = HashMap<Int, StoredNotificationTap>()
+
+    fun register(
+        notificationId: Int,
+        taskJson: String,
+        notificationConfigJson: String?,
+        notificationTypeOrdinal: Int,
+        activeNotificationIds: (() -> Set<Int>?)? = null
+    ): String {
+        synchronized(lock) {
+            val existing = loadEntryLocked(notificationId)
+            if (existing != null &&
+                existing.taskJson == taskJson &&
+                existing.notificationConfigJson == notificationConfigJson &&
+                existing.notificationTypeOrdinal == notificationTypeOrdinal
+            ) {
+                return existing.token
+            }
+            val token = generateToken()
+            val entry = StoredNotificationTap(
+                token = token,
+                taskJson = taskJson,
+                notificationConfigJson = notificationConfigJson,
+                notificationTypeOrdinal = notificationTypeOrdinal,
+                notificationId = notificationId,
+                createdAtMillis = clock()
+            )
+            cache[notificationId] = entry
+            store.put(keyFor(notificationId), bdJson.encodeToString(entry))
+            if (store.size() > MAX_ENTRIES_BEFORE_PRUNE && activeNotificationIds != null) {
+                pruneLocked(activeNotificationIds())
+            }
+            return token
+        }
+    }
+
+    fun resolve(
+        notificationId: Int,
+        token: String?,
+        consumeIfTerminal: Boolean = true
+    ): StoredNotificationTap? {
+        if (token.isNullOrEmpty()) {
+            return null
+        }
+        synchronized(lock) {
+            val entry = loadEntryLocked(notificationId) ?: return null
+            val matches = MessageDigest.isEqual(
+                entry.token.toByteArray(Charsets.UTF_8),
+                token.toByteArray(Charsets.UTF_8)
+            )
+            if (!matches) {
+                return null
+            }
+            if (consumeIfTerminal && isTerminalType(entry.notificationTypeOrdinal)) {
+                removeLocked(notificationId)
+            }
+            return entry
+        }
+    }
+
+    fun remove(notificationId: Int) {
+        synchronized(lock) {
+            removeLocked(notificationId)
+        }
+    }
+
+    fun prune(activeNotificationIds: Set<Int>?) {
+        synchronized(lock) {
+            pruneLocked(activeNotificationIds)
+        }
+    }
+
+    private fun loadEntryLocked(notificationId: Int): StoredNotificationTap? {
+        cache[notificationId]?.let { return it }
+        val key = keyFor(notificationId)
+        val raw = store.get(key) ?: return null
+        return try {
+            val decoded = bdJson.decodeFromString<StoredNotificationTap>(raw)
+            cache[notificationId] = decoded
+            decoded
+        } catch (_: Exception) {
+            store.remove(key)
+            null
+        }
+    }
+
+    private fun removeLocked(notificationId: Int) {
+        cache.remove(notificationId)
+        store.remove(keyFor(notificationId))
+    }
+
+    private fun pruneLocked(activeNotificationIds: Set<Int>?) {
+        if (activeNotificationIds == null) {
+            return
+        }
+        val now = clock()
+        for (key in store.getAllKeys().toList()) {
+            if (!key.startsWith(KEY_PREFIX)) {
+                continue
+            }
+            val id = key.removePrefix(KEY_PREFIX).toIntOrNull()
+            if (id == null) {
+                store.remove(key)
+                continue
+            }
+            val entry = loadEntryLocked(id)
+            if (entry == null) {
+                cache.remove(id)
+                continue
+            }
+            if (id !in activeNotificationIds && (now - entry.createdAtMillis) > PRUNE_GRACE_MILLIS) {
+                removeLocked(id)
+            }
+        }
+    }
+
+    private fun isTerminalType(notificationTypeOrdinal: Int): Boolean {
+        return notificationTypeOrdinal == NotificationType.complete.ordinal ||
+            notificationTypeOrdinal == NotificationType.error.ordinal
+    }
+
+    private fun keyFor(notificationId: Int): String = "$KEY_PREFIX$notificationId"
+
+    private fun generateToken(): String {
+        val bytes = ByteArray(TOKEN_BYTE_LENGTH)
+        secureRandom.nextBytes(bytes)
+        val chars = CharArray(bytes.size * 2)
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            chars[i * 2] = HEX_CHARS[v ushr 4]
+            chars[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+        }
+        return String(chars)
+    }
+}
+
+internal object NotificationTapStore {
+    private const val PREFS_NAME = "com.bbflight.background_downloader.notification_taps"
+
+    @Volatile
+    private var engine: NotificationTapStoreEngine? = null
+
+    private fun getEngine(context: Context): NotificationTapStoreEngine {
+        return engine ?: synchronized(this) {
+            engine ?: NotificationTapStoreEngine(
+                SharedPreferencesTapBackingStore(
+                    context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                )
+            ).also { engine = it }
+        }
+    }
+
+    fun register(
+        context: Context,
+        notificationId: Int,
+        taskJson: String,
+        notificationConfigJson: String?,
+        notificationTypeOrdinal: Int
+    ): String {
+        return getEngine(context).register(
+            notificationId = notificationId,
+            taskJson = taskJson,
+            notificationConfigJson = notificationConfigJson,
+            notificationTypeOrdinal = notificationTypeOrdinal,
+            activeNotificationIds = { getActiveNotificationIds(context) }
+        )
+    }
+
+    fun resolve(context: Context, notificationId: Int, token: String?): StoredNotificationTap? {
+        return getEngine(context).resolve(notificationId, token)
+    }
+
+    fun remove(context: Context, notificationId: Int) {
+        getEngine(context).remove(notificationId)
+    }
+
+    fun prune(context: Context) {
+        getEngine(context).prune(getActiveNotificationIds(context))
+    }
+
+    private fun getActiveNotificationIds(context: Context): Set<Int>? {
+        return try {
+            val manager = context.applicationContext
+                .getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            manager?.activeNotifications?.map { it.id }?.toSet()
+        } catch (_: Exception) {
+            null
+        }
+    }
+}

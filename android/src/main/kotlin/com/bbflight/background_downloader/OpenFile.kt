@@ -28,7 +28,7 @@ fun doOpenFile(activity: Activity, filePathOrUriString: String, mimeType: String
                 )
         intent.setDataAndType(contentUri, mimeType)
         intent.addFlags(
-            Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION
         )
         activity.startActivity(intent)
         return true
