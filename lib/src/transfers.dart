@@ -15,11 +15,11 @@ import 'transfer_hint.dart';
 /// to start, batch start, reconnect to, and query background transfers.
 ///
 /// Accessed via [FileDownloader.transfers].
-class Transfers {
+class Transfers(
   /// The parent [FileDownloader] coordinating this transfer manager.
-  final FileDownloader downloader;
-  final BaseDownloader _downloader;
-
+  final FileDownloader downloader,
+  final BaseDownloader _downloader,
+) {
   final Map<String, Transfer> _transfers = {};
   final Set<String> _registeredTransferGroups = {};
 
@@ -31,7 +31,7 @@ class Transfers {
   static bool _transferAutoCleanTriggered = false;
   StreamSubscription<TaskRecord>? _databaseSubscription;
 
-  Transfers(this.downloader, this._downloader) {
+  this {
     _ensureDatabaseSubscription();
   }
 

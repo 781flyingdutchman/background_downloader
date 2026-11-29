@@ -22,11 +22,8 @@ import '../task.dart';
 ///
 /// Use the [withDownloader] factory constructor to get the appropriate subclass
 /// for the platform you're on
-sealed class UriUtils {
+sealed class UriUtils(final BaseDownloader _downloader) {
   final log = Logger('UriUtils');
-  final BaseDownloader _downloader;
-
-  UriUtils(BaseDownloader downloader) : _downloader = downloader;
 
   factory UriUtils.withDownloader(BaseDownloader downloader) =>
       switch (downloader) {
@@ -287,9 +284,7 @@ sealed class UriUtils {
   };
 }
 
-final class _DesktopUriUtils extends UriUtils {
-  _DesktopUriUtils(super.downloader);
-
+final class _DesktopUriUtils(super.downloader) extends UriUtils {
   @override
   Future<Uri?> pickDirectory({
     SharedStorage? startLocation,
@@ -421,12 +416,10 @@ final class _DesktopUriUtils extends UriUtils {
   }
 }
 
-final class _NativeUriUtils extends UriUtils {
+final class _NativeUriUtils(super.downloader) extends UriUtils {
   final _methodChannel = MethodChannel(
     'com.bbflight.background_downloader.uriutils',
   );
-
-  _NativeUriUtils(super.downloader);
 
   @override
   Future<Uri?> pickDirectory({
@@ -559,13 +552,9 @@ final class _NativeUriUtils extends UriUtils {
   }
 }
 
-final class _AndroidUriUtils extends _NativeUriUtils {
-  _AndroidUriUtils(super.downloader);
-}
+final class _AndroidUriUtils(super.downloader) extends _NativeUriUtils;
 
-final class _IOSUriUtils extends _NativeUriUtils {
-  _IOSUriUtils(super.downloader);
-
+final class _IOSUriUtils(super.downloader) extends _NativeUriUtils {
   @override
   Future<Uri?> activate(Uri uri) async {
     try {

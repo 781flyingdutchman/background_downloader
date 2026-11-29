@@ -16,9 +16,7 @@ void main() {
   runApp(const MyApp());
 }
 
-class MyApp extends StatefulWidget {
-  const MyApp({super.key});
-
+class const MyApp({super.key}) extends StatefulWidget {
   @override
   State<MyApp> createState() => _MyAppState();
 }
@@ -822,9 +820,7 @@ class _MyAppState extends State<MyApp> {
 }
 
 /// Segmented button for WiFi requirement configuration
-class RequireWiFiChoice extends StatefulWidget {
-  const RequireWiFiChoice({super.key});
-
+class const RequireWiFiChoice({super.key}) extends StatefulWidget {
   @override
   State<RequireWiFiChoice> createState() => _RequireWiFiChoiceState();
 }

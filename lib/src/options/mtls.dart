@@ -15,65 +15,56 @@ import 'dart:io';
 ///
 /// To reset/clear mTLS for a host or globally, pass an [MTLSConfig] instance with no credentials
 /// (or `null`/`false` in configuration).
-final class MTLSConfig {
+///
+/// Asserts that parameters are legally combined (e.g. not providing both file path
+/// and raw bytes for the same asset, and ensuring both certificate and key are provided
+/// when configuring credentials).
+final class const MTLSConfig({
   /// Optional host (domain or IP) to which this mTLS configuration applies.
   /// If null, applies to all hosts / default.
-  final String? host;
+  final String? host,
 
   /// Path to client certificate / chain file (PEM or DER format).
-  final String? certificatePath;
+  final String? certificatePath,
 
   /// Bytes of client certificate / chain file (PEM or DER format).
-  final List<int>? certificateBytes;
+  final List<int>? certificateBytes,
 
   /// Path to private key file (PEM format).
-  final String? privateKeyPath;
+  final String? privateKeyPath,
 
   /// Bytes of private key file (PEM format).
-  final List<int>? privateKeyBytes;
+  final List<int>? privateKeyBytes,
 
   /// Optional password for decrypting the private key or certificate.
-  final String? password;
+  final String? password,
 
   /// Optional path to trusted server / CA certificate file.
-  final String? serverCertificatePath;
+  final String? serverCertificatePath,
 
   /// Optional bytes of trusted server / CA certificate file.
-  final List<int>? serverCertificateBytes;
-
-  /// Creates an [MTLSConfig] instance.
-  ///
-  /// Asserts that parameters are legally combined (e.g. not providing both file path
-  /// and raw bytes for the same asset, and ensuring both certificate and key are provided
-  /// when configuring credentials).
-  const MTLSConfig({
-    this.host,
-    this.certificatePath,
-    this.certificateBytes,
-    this.privateKeyPath,
-    this.privateKeyBytes,
-    this.password,
-    this.serverCertificatePath,
-    this.serverCertificateBytes,
-  }) : assert(
-         !(certificatePath != null && certificateBytes != null),
-         'Cannot provide both certificatePath and certificateBytes',
-       ),
-       assert(
-         !(privateKeyPath != null && privateKeyBytes != null),
-         'Cannot provide both privateKeyPath and privateKeyBytes',
-       ),
-       assert(
-         !(serverCertificatePath != null && serverCertificateBytes != null),
-         'Cannot provide both serverCertificatePath and serverCertificateBytes',
-       ),
-       assert(
-         ((certificatePath != null || certificateBytes != null) &&
-                 (privateKeyPath != null || privateKeyBytes != null)) ||
-             ((certificatePath == null && certificateBytes == null) &&
-                 (privateKeyPath == null && privateKeyBytes == null)),
-         'Both certificate and privateKey must be provided together, or both omitted for reset',
-       );
+  final List<int>? serverCertificateBytes,
+}) {
+  this
+    : assert(
+        !(certificatePath != null && certificateBytes != null),
+        'Cannot provide both certificatePath and certificateBytes',
+      ),
+      assert(
+        !(privateKeyPath != null && privateKeyBytes != null),
+        'Cannot provide both privateKeyPath and privateKeyBytes',
+      ),
+      assert(
+        !(serverCertificatePath != null && serverCertificateBytes != null),
+        'Cannot provide both serverCertificatePath and serverCertificateBytes',
+      ),
+      assert(
+        ((certificatePath != null || certificateBytes != null) &&
+                (privateKeyPath != null || privateKeyBytes != null)) ||
+            ((certificatePath == null && certificateBytes == null) &&
+                (privateKeyPath == null && privateKeyBytes == null)),
+        'Both certificate and privateKey must be provided together, or both omitted for reset',
+      );
 
   /// Returns true if client certificate and key credentials are specified.
   bool get hasCredentials =>

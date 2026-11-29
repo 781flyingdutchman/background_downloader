@@ -606,13 +606,11 @@ abstract base class NativeDownloader extends BaseDownloader {
 }
 
 /// Android native downloader
-final class AndroidDownloader extends NativeDownloader {
+final class AndroidDownloader._internal() extends NativeDownloader {
   static final AndroidDownloader _singleton = AndroidDownloader._internal();
   static int? _callbackDispatcherRawHandle;
 
   factory AndroidDownloader() => _singleton;
-
-  AndroidDownloader._internal();
 
   @override
   Future<bool> enqueue(Task task) async {
@@ -761,12 +759,10 @@ final class AndroidDownloader extends NativeDownloader {
 }
 
 /// iOS native downloader
-final class IOSDownloader extends NativeDownloader {
+final class IOSDownloader._internal() extends NativeDownloader {
   static final IOSDownloader _singleton = IOSDownloader._internal();
 
   factory IOSDownloader() => _singleton;
-
-  IOSDownloader._internal();
 
   /// On iOS we immediately initialize the callback dispatcher and start
   /// listening for callback messages from the native side

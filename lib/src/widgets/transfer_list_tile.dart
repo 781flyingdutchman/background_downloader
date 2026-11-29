@@ -7,36 +7,27 @@ import 'transfer_progress_bar.dart';
 
 /// A plug-and-play [ListTile] displaying a [Transfer] with
 /// filename, progress bar, transfer speed, and action controls.
-class TransferListTile extends StatelessWidget {
+class const TransferListTile({
+  super.key,
+
   /// The [Transfer] to display and interact with.
-  final Transfer transfer;
+  required final Transfer transfer,
 
   /// Optional custom leading widget. If null, a circular icon based on task type is rendered.
-  final Widget? leading;
+  final Widget? leading,
 
   /// Optional custom trailing widget. If null, a [TransferButton] is rendered.
-  final Widget? trailing;
+  final Widget? trailing,
 
   /// Optional callback invoked when the tile is tapped.
-  final VoidCallback? onTap;
+  final VoidCallback? onTap,
 
   /// Whether to show live network speed in the progress subtitle. Defaults to `true`.
-  final bool showSpeed;
+  final bool showSpeed = true,
 
   /// Whether to show percentage text in the progress subtitle. Defaults to `true`.
-  final bool showPercentage;
-
-  /// Creates a [TransferListTile].
-  const TransferListTile({
-    super.key,
-    required this.transfer,
-    this.leading,
-    this.trailing,
-    this.onTap,
-    this.showSpeed = true,
-    this.showPercentage = true,
-  });
-
+  final bool showPercentage = true,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final title = transfer.task.displayName.isNotEmpty

@@ -27,7 +27,15 @@ enum TransferHoldReason {
 ///
 /// Provides reactive [ValueNotifier] handles for Flutter UI data-binding,
 /// broadcast streams for events, and awaitable [result] and [file] Futures.
-class Transfer {
+/// Creates a new [Transfer] handle.
+class Transfer(
+  Task task, [
+  FileDownloader? downloader,
+  TaskStatus initialStatus = TaskStatus.enqueued,
+  double? initialProgress,
+  TaskException? initialException,
+  TransferHoldReason initialHoldReason = TransferHoldReason.none,
+]) {
   /// The underlying [Task] object associated with this transfer.
   Task _task;
   Task get task => _task;
@@ -77,16 +85,7 @@ class Transfer {
   Timer? _stallWatchdogTimer;
   DateTime _lastProgressTime = DateTime.now();
 
-  /// Creates a new [Transfer] handle.
-  Transfer(
-    Task task, [
-    FileDownloader? downloader,
-    TaskStatus initialStatus = TaskStatus.enqueued,
-    double? initialProgress,
-    TaskException? initialException,
-    TransferHoldReason initialHoldReason = TransferHoldReason.none,
-  ]) : _task = task,
-       downloader = downloader ?? FileDownloader() {
+  this : _task = task, downloader = downloader ?? FileDownloader() {
     statusNotifier.value = initialStatus;
     holdReasonNotifier.value = initialHoldReason;
     if (initialProgress != null &&

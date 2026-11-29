@@ -12,9 +12,7 @@ import 'package:logging/logging.dart';
 
 final _log = Logger('Localstore');
 
-final class Utils implements UtilsImpl {
-  Utils._();
-
+final class Utils._() implements UtilsImpl {
   static final Utils _utils = Utils._();
   static final lastPathComponentRegEx = RegExp(r'[^/\\]+[/\\]?$');
 

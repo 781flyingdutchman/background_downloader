@@ -29,7 +29,7 @@ const okResponses = [200, 201, 202, 203, 204, 205, 206];
 /// On desktop (MacOS, Linux, Windows) the download and upload are implemented
 /// in Dart, as there is no native platform equivalent of URLSession or
 /// WorkManager as there is on iOS and Android
-final class DesktopDownloader extends BaseDownloader {
+final class DesktopDownloader._internal() extends BaseDownloader {
   static final _log = Logger('DesktopDownloader');
   static const unlimited = 1 << 20;
   var maxConcurrent = 10;
@@ -51,8 +51,6 @@ final class DesktopDownloader extends BaseDownloader {
   static String? tempFilePath;
 
   factory() => _singleton;
-
-  new _internal();
 
   @override
   Future<bool> enqueue(Task task) async {
@@ -905,11 +903,7 @@ const defaultMaxRedirects = DesktopDownloader.defaultMaxRedirects;
 
 /// Wrapper around [http.Client] that raises [http.BaseRequest.maxRedirects] to
 /// [defaultMaxRedirects] if it is still at the Dart default of 5.
-final class _RedirectClient extends http.BaseClient {
-  final http.Client _inner;
-
-  _RedirectClient(this._inner);
-
+final class _RedirectClient(final http.Client _inner) extends http.BaseClient {
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) {
     if (request.maxRedirects == 5) {

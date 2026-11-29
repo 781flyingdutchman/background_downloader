@@ -7,13 +7,10 @@ part of 'localstore.dart';
 /// ```dart
 /// final db = Localstore.instance;
 /// ```
-final class Localstore implements LocalstoreImpl {
+final class Localstore._() implements LocalstoreImpl {
   final _databaseDirectory = getApplicationSupportDirectory();
   final _delegate = DocumentRef._('');
   static final Localstore _localstore = Localstore._();
-
-  /// Private initializer
-  Localstore._();
 
   /// Returns an instance using the default [Localstore].
   static Localstore get instance => _localstore;

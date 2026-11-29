@@ -14,7 +14,7 @@ import 'task.dart';
 /// Stores [TaskRecord] objects.
 ///
 /// This object is accessed by the [FileDownloader] and [BaseDownloader]
-interface class Database {
+interface class Database._internal(PersistentStorage persistentStorage) {
   static Database? _instance;
   late final PersistentStorage _storage;
   final StreamController<TaskRecord> _controller =
@@ -27,7 +27,7 @@ interface class Database {
     return _instance!;
   }
 
-  Database._internal(PersistentStorage persistentStorage) {
+  this {
     assert(_instance == null);
     _storage = persistentStorage;
   }
@@ -236,21 +236,13 @@ interface class Database {
 ///
 /// [TaskRecord] represents the state of the task as recorded in persistent
 /// storage if [FileDownloader.trackTasks] has been called to activate this.
-final class TaskRecord {
-  final Task task;
-  final TaskStatus status;
-  final double progress;
-  final int expectedFileSize;
-  final TaskException? exception;
-
-  TaskRecord(
-    this.task,
-    this.status,
-    this.progress,
-    this.expectedFileSize, [
-    this.exception,
-  ]);
-
+final class TaskRecord(
+  final Task task,
+  final TaskStatus status,
+  final double progress,
+  final int expectedFileSize, [
+  final TaskException? exception,
+]) {
   /// Returns the group collection this record is stored under, which is
   /// the [task]'s [Task.group]
   String get group => task.group;
@@ -260,14 +252,16 @@ final class TaskRecord {
 
   /// Create [TaskRecord] from [json]
   TaskRecord.fromJson(Map<String, dynamic> json)
-    : task = Task.createFromJson(json),
-      status = TaskStatus
-          .values[(json['status'] as num?)?.toInt() ?? TaskStatus.failed.index],
-      progress = (json['progress'] as num?)?.toDouble() ?? progressFailed,
-      expectedFileSize = (json['expectedFileSize'] as num?)?.toInt() ?? -1,
-      exception = json['exception'] == null
-          ? null
-          : TaskException.fromJson(json['exception']);
+    : this(
+        Task.createFromJson(json),
+        TaskStatus.values[(json['status'] as num?)?.toInt() ??
+            TaskStatus.failed.index],
+        (json['progress'] as num?)?.toDouble() ?? progressFailed,
+        (json['expectedFileSize'] as num?)?.toInt() ?? -1,
+        json['exception'] == null
+            ? null
+            : TaskException.fromJson(json['exception']),
+      );
 
   /// Returns JSON map representation of this [TaskRecord]
   ///

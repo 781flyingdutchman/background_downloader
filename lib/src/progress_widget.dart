@@ -32,28 +32,17 @@ import 'uri/uri_helpers.dart';
 ///   indicator in collapsed state (i.e. never show the download progress of a
 ///   single file), set [maxExpandable] to 0
 /// [backgroundColor] background color for the widget
-class DownloadProgressIndicator extends StatefulWidget {
-  const DownloadProgressIndicator(
-    this.updates, {
-    this.message = '{filename}',
-    this.collapsedMessage = '{n}/{total}',
-    this.showPauseButton = false,
-    this.showCancelButton = false,
-    this.height = 50,
-    this.maxExpandable = 1,
-    this.backgroundColor = Colors.grey,
-    super.key,
-  });
-
-  final Stream<TaskUpdate> updates;
-  final String message;
-  final String collapsedMessage;
-  final bool showPauseButton;
-  final bool showCancelButton;
-  final double height;
-  final int maxExpandable;
-  final Color backgroundColor;
-
+class const DownloadProgressIndicator(
+  final Stream<TaskUpdate> updates, {
+  final String message = '{filename}',
+  final String collapsedMessage = '{n}/{total}',
+  final bool showPauseButton = false,
+  final bool showCancelButton = false,
+  final double height = 50,
+  final int maxExpandable = 1,
+  final Color backgroundColor = Colors.grey,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<DownloadProgressIndicator> createState() =>
       _DownloadProgressIndicatorState();
@@ -204,27 +193,16 @@ final _fileNameRegEx = RegExp("""{filename}""", caseSensitive: false);
 final _metadataRegEx = RegExp("""{metadata}""", caseSensitive: false);
 
 /// Single file download progress widget
-class _DownloadProgressItem extends StatelessWidget {
-  const _DownloadProgressItem(
-    this.task,
-    this.progress,
-    this.message,
-    this.showPauseButton,
-    this.showCancelButton,
-    this.height,
-    this.backgroundColor,
-    this.pausedTasks,
-  );
-
-  final Task task;
-  final double progress;
-  final String message;
-  final bool showPauseButton;
-  final bool showCancelButton;
-  final double height;
-  final Color backgroundColor;
-  final Set<Task> pausedTasks;
-
+class const _DownloadProgressItem(
+  final Task task,
+  final double progress,
+  final String message,
+  final bool showPauseButton,
+  final bool showCancelButton,
+  final double height,
+  final Color backgroundColor,
+  final Set<Task> pausedTasks,
+) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final messageText = message
@@ -284,21 +262,13 @@ class _DownloadProgressItem extends StatelessWidget {
 /// Collapsed file download progress widget, showing the number of files
 /// downloaded out of the total number of files downloaded as a progress
 /// indicator
-class _CollapsedDownloadProgress extends StatelessWidget {
-  const _CollapsedDownloadProgress(
-    this.numCompleted,
-    this.numTotal,
-    this.collapsedMessage,
-    this.height,
-    this.backgroundColor,
-  );
-
-  final int numCompleted;
-  final int numTotal;
-  final String collapsedMessage;
-  final double height;
-  final Color backgroundColor;
-
+class const _CollapsedDownloadProgress(
+  final int numCompleted,
+  final int numTotal,
+  final String collapsedMessage,
+  final double height,
+  final Color backgroundColor,
+) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final messageText = collapsedMessage
@@ -330,21 +300,13 @@ class _CollapsedDownloadProgress extends StatelessWidget {
 
 /// Expanded file download progress widget, showing multiple file download
 /// progress indicators (up to expandable as defined in the core widget
-class _ExpandedDownloadProgress extends StatelessWidget {
-  const _ExpandedDownloadProgress(
-    this.tasks,
-    this.message,
-    this.height,
-    this.backgroundColor,
-    this.inProgress,
-  );
-
-  final List<Task> tasks;
-  final String message;
-  final double height;
-  final Color backgroundColor;
-  final Map<Task, (double, int)> inProgress;
-
+class const _ExpandedDownloadProgress(
+  final List<Task> tasks,
+  final String message,
+  final double height,
+  final Color backgroundColor,
+  final Map<Task, (double, int)> inProgress,
+) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => DecoratedBox(
     decoration: BoxDecoration(
