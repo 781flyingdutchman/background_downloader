@@ -333,6 +333,19 @@ public struct TaskException : Codable {
     public var type: ExceptionType
     public var httpResponseCode: Int = -1
     public var description: String
+
+    public init(type: ExceptionType, httpResponseCode: Int = -1, description: String) {
+        self.type = type
+        self.httpResponseCode = httpResponseCode
+        self.description = description
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        type = try container.decodeIfPresent(ExceptionType.self, forKey: .type) ?? .general
+        httpResponseCode = try container.decodeIfPresent(Int.self, forKey: .httpResponseCode) ?? -1
+        description = try container.decodeIfPresent(String.self, forKey: .description) ?? ""
+    }
 }
 
 func taskException(jsonString: String) -> TaskException {
