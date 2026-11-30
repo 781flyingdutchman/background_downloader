@@ -248,6 +248,63 @@ fun getUriFromFilePath(context: Context, filePath: String): String? {
 
 private val controlCharsRegEx = Regex("""[\u0000-\u001F\u007F]""")
 
+private val redirectSafeHeaders = setOf(
+    "accept",
+    "accept-charset",
+    "accept-encoding",
+    "accept-language",
+    "cache-control",
+    "content-encoding",
+    "content-language",
+    "content-length",
+    "content-type",
+    "if-match",
+    "if-modified-since",
+    "if-none-match",
+    "if-range",
+    "if-unmodified-since",
+    "pragma",
+    "range",
+    "user-agent",
+)
+
+/**
+ * Returns `true` if [urlString] parses as an `http` or `https` URL with a non-empty host.
+ */
+fun isValidHttpUrl(urlString: String): Boolean {
+    return try {
+        val parsed = java.net.URL(urlString)
+        val scheme = parsed.protocol?.lowercase()
+        (scheme == "http" || scheme == "https") && !parsed.host.isNullOrEmpty()
+    } catch (_: Exception) {
+        false
+    }
+}
+
+private fun effectivePort(url: java.net.URL): Int =
+    if (url.port != -1) url.port else url.defaultPort
+
+/**
+ * Returns `true` if [a] and [b] share the same scheme, host, and effective port (RFC 6454).
+ */
+fun isSameOrigin(a: java.net.URL, b: java.net.URL): Boolean =
+    a.protocol.equals(b.protocol, ignoreCase = true) &&
+        a.host.equals(b.host, ignoreCase = true) &&
+        effectivePort(a) == effectivePort(b)
+
+/**
+ * Returns `true` if [headerName] is a standard non-credential header safe to forward across
+ * cross-origin redirects.
+ */
+fun isRedirectSafeHeader(headerName: String): Boolean =
+    redirectSafeHeaders.contains(headerName.lowercase())
+
+/**
+ * Strips `Authorization`, `Cookie`, and custom authentication headers when crossing origins.
+ */
+fun filterCrossOriginRedirectHeaders(headers: Map<String, String>): Map<String, String> =
+    headers.filterKeys { isRedirectSafeHeader(it) }
+
 const val maxErrorBodyBytes = 256 * 1024 // 256 KB
 const val maxResponseBodyBytes = 10 * 1024 * 1024 // 10 MB
 

@@ -44,6 +44,13 @@ final class const MTLSConfig({
 
   /// Optional bytes of trusted server / CA certificate file.
   final List<int>? serverCertificateBytes,
+
+  /// Whether to trust system root CA certificates in addition to any configured
+  /// [serverCertificatePath] or [serverCertificateBytes].
+  ///
+  /// Defaults to `true`. Set to `false` when supplying a custom server/CA
+  /// certificate to enforce strict server certificate pinning.
+  final bool withTrustedRoots = true,
 }) {
   this
     : assert(
@@ -66,10 +73,13 @@ final class const MTLSConfig({
         'Both certificate and privateKey must be provided together, or both omitted for reset',
       );
 
-  /// Returns true if client certificate and key credentials are specified.
+  /// Returns true if client certificate/key credentials or custom server CA
+  /// certificates are specified.
   bool get hasCredentials =>
-      (certificatePath != null || certificateBytes != null) &&
-      (privateKeyPath != null || privateKeyBytes != null);
+      ((certificatePath != null || certificateBytes != null) &&
+          (privateKeyPath != null || privateKeyBytes != null)) ||
+      serverCertificatePath != null ||
+      serverCertificateBytes != null;
 
   /// Returns true if this configuration is a reset configuration (no credentials).
   bool get isReset => !hasCredentials;
@@ -89,15 +99,9 @@ final class const MTLSConfig({
     }
 
     if (serverCertificatePath != null) {
-      context.setTrustedCertificates(
-        serverCertificatePath!,
-        password: password,
-      );
+      context.setTrustedCertificates(serverCertificatePath!);
     } else if (serverCertificateBytes != null) {
-      context.setTrustedCertificatesBytes(
-        serverCertificateBytes!,
-        password: password,
-      );
+      context.setTrustedCertificatesBytes(serverCertificateBytes!);
     }
   }
 
@@ -113,7 +117,8 @@ final class const MTLSConfig({
           _listEquals(privateKeyBytes, other.privateKeyBytes) &&
           password == other.password &&
           serverCertificatePath == other.serverCertificatePath &&
-          _listEquals(serverCertificateBytes, other.serverCertificateBytes);
+          _listEquals(serverCertificateBytes, other.serverCertificateBytes) &&
+          withTrustedRoots == other.withTrustedRoots;
 
   @override
   int get hashCode =>
@@ -124,7 +129,8 @@ final class const MTLSConfig({
       Object.hashAll(privateKeyBytes ?? []) ^
       password.hashCode ^
       serverCertificatePath.hashCode ^
-      Object.hashAll(serverCertificateBytes ?? []);
+      Object.hashAll(serverCertificateBytes ?? []) ^
+      withTrustedRoots.hashCode;
 }
 
 bool _listEquals(List<int>? a, List<int>? b) {

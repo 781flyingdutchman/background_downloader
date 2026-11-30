@@ -583,4 +583,174 @@ void main() {
       }
     });
   });
+
+  group('SEC-09: Redirect Credential Stripping, Downgrade Blocking, URL Schemes, & mTLS Pinning', () {
+    test('Cross-origin redirects strip Authorization, Cookie, and custom X-API-Key headers while preserving same-origin and Range', () async {
+      final originServer = await HttpServer.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      final cdnServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final Map<String, String> sameOriginRedirectHeaders = {};
+      final Map<String, String> crossOriginHeaders = {};
+
+      originServer.listen((req) async {
+        if (req.uri.path == '/same-hop') {
+          req.response.redirect(
+            Uri.parse('http://127.0.0.1:${originServer.port}/same-dest'),
+          );
+        } else if (req.uri.path == '/same-dest') {
+          req.headers.forEach((name, values) {
+            sameOriginRedirectHeaders[name.toLowerCase()] = values.join(',');
+          });
+          req.response
+            ..statusCode = 200
+            ..write('same-ok');
+          await req.response.close();
+        } else if (req.uri.path == '/cross-hop') {
+          req.response.redirect(
+            Uri.parse('http://127.0.0.1:${cdnServer.port}/cdn-file'),
+          );
+        }
+      });
+
+      cdnServer.listen((req) async {
+        req.headers.forEach((name, values) {
+          crossOriginHeaders[name.toLowerCase()] = values.join(',');
+        });
+        req.response
+          ..statusCode = 206
+          ..write('cdn-ok');
+        await req.response.close();
+      });
+
+      try {
+        final client = DesktopDownloader.httpClient;
+        final sensitiveHeaders = {
+          'Authorization': 'Bearer top-secret',
+          'Authentication': 'Bearer typo-secret',
+          'X-API-Key': 'custom-api-key',
+          'Cookie': 'sid=abc',
+          'Range': 'bytes=0-99',
+        };
+
+        // 1. Same-origin redirect keeps auth headers
+        final resSame = await client.get(
+          Uri.parse('http://127.0.0.1:${originServer.port}/same-hop'),
+          headers: sensitiveHeaders,
+        );
+        expect(resSame.statusCode, equals(200));
+        expect(
+          sameOriginRedirectHeaders['authorization'],
+          equals('Bearer top-secret'),
+        );
+        expect(
+          sameOriginRedirectHeaders['x-api-key'],
+          equals('custom-api-key'),
+        );
+        expect(sameOriginRedirectHeaders['cookie'], equals('sid=abc'));
+
+        // 2. Cross-origin (different port) redirect strips all auth/cookie headers, keeps Range
+        final resCross = await client.get(
+          Uri.parse('http://127.0.0.1:${originServer.port}/cross-hop'),
+          headers: sensitiveHeaders,
+        );
+        expect(resCross.statusCode, equals(206));
+        expect(crossOriginHeaders.containsKey('authorization'), isFalse);
+        expect(crossOriginHeaders.containsKey('authentication'), isFalse);
+        expect(crossOriginHeaders.containsKey('x-api-key'), isFalse);
+        expect(crossOriginHeaders.containsKey('cookie'), isFalse);
+        expect(crossOriginHeaders['range'], equals('bytes=0-99'));
+      } finally {
+        await originServer.close(force: true);
+        await cdnServer.close(force: true);
+      }
+    });
+
+    test(
+      'Refuses HTTPS -> HTTP downgrade redirects and non-HTTP(S) URL schemes',
+      () async {
+        // Mock inner client returning an https -> http redirect
+        final downgradeMock = http.Client();
+        addTearDown(downgradeMock.close);
+
+        DesktopDownloader.httpClient = _MockRedirectSourceClient(
+          (req) async => http.StreamedResponse(
+            const Stream.empty(),
+            302,
+            headers: {'location': 'http://example.com/insecure'},
+          ),
+        );
+        try {
+          await expectLater(
+            DesktopDownloader.httpClient.get(
+              Uri.parse('https://example.com/secure'),
+            ),
+            throwsA(isA<http.ClientException>()),
+          );
+          await expectLater(
+            DesktopDownloader.httpClient.get(Uri.parse('file:///etc/passwd')),
+            throwsA(isA<http.ClientException>()),
+          );
+        } finally {
+          DesktopDownloader.resetMtlsConfig(); // restores default client
+        }
+
+        // DesktopDownloader.enqueue rejects non-HTTP(S) schemes
+        final badTask = DownloadTask(
+          url: 'file:///etc/passwd',
+          filename: 'passwd.txt',
+        );
+        expect(await DesktopDownloader().enqueue(badTask), isFalse);
+
+        // Auth.refreshAccessToken rejects non-HTTP(S) refresh URLs
+        final badAuth = Auth(
+          accessToken: 'tok',
+          refreshToken: 'ref',
+          refreshUrl: 'file:///etc/passwd',
+        );
+        await expectLater(badAuth.refreshAccessToken(), throwsArgumentError);
+      },
+    );
+
+    test('MTLSConfig supports strict pinning (withTrustedRoots: false) and ignores client key password on server CA cert', () {
+      const caPem = '''-----BEGIN CERTIFICATE-----
+MIIC/zCCAeegAwIBAgIUDIdgj9t+yWcM0e7PNwvQgNH2ZlUwDQYJKoZIhvcNAQEL
+BQAwDzENMAsGA1UEAwwEdGVzdDAeFw0yNjA4MzAxMjU1NTBaFw0yNzA4MzAxMjU1
+NTBaMA8xDTALBgNVBAMMBHRlc3QwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEK
+AoIBAQC0vxJQCL6EIg2doEk8d37KnWBKiA6mPYulfgYlrinZ06rMywrED0vCBUYA
+PGFkFS57/2YUX+KKXu02iQ8mslSkqIBH6eN0Mh3sFpLxxIf85tUbtD2lx6jUepi8
+VF+6ScXntRry62TURtaoBHAFMFqQ4m41fjLHyy2/Tp/D5uM1ayd4lriyYacrsVMP
+d2oErYhyQTSLZn3gYYM6+QKOwTqVeeFcxuuj9x1NBMwpsVrrBGtNCosaA+W/RMgU
+HYXh2ryIddORzSwa46DBL8YIK7pP9Q+1YXYi0f5Hllu7m2THPgTnHWKLGvncKWc/
+nzjhssWFRw4hc/9Rgd9BhPu8dqPVAgMBAAGjUzBRMB0GA1UdDgQWBBT4LZDJGIHX
+cYxczolDjxlOmSt4pzAfBgNVHSMEGDAWgBT4LZDJGIHXcYxczolDjxlOmSt4pzAP
+BgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBAQCdjmpBmwh+hVnm61aG
+8ssTiCuhBu8cDlOjSftP7X4zLGWdTYQIOW1sWof1tLR398nKq9KGVGiI6maF2JwH
+N+hKB7SpOtZ5Jexc4e1BW8ShBnltrJi0tiPcY8WyTqodUulKZQd/pYiaxRPZmRoO
+qMxG1OXU93GFWAnqrfJj5iq1wURYikhj4bAeIkWaaENedAp8UO2H18ZxhZsLAfbi
+ADLNjWd9Ug9ohP1DBWtljwwiNkhMnqjVtT6OGeacWMGgAa9evGHFei2pppyg9Wdj
+SFJA0W9rymfQCTZmKf4nnRios4BdsCFOrYZ3bjOHkVhrRNuTh56ATQ35zyFTslcj
+7xB5
+-----END CERTIFICATE-----''';
+      final config = MTLSConfig(
+        host: 'pinned.example.com',
+        serverCertificateBytes: utf8.encode(caPem),
+        password: 'unused-client-key-password',
+        withTrustedRoots: false,
+      );
+      expect(config.hasCredentials, isTrue);
+      expect(config.withTrustedRoots, isFalse);
+      final ctx = SecurityContext(withTrustedRoots: config.withTrustedRoots);
+      expect(() => config.applyToSecurityContext(ctx), returnsNormally);
+    });
+  });
+}
+
+final class _MockRedirectSourceClient(
+  final Future<http.StreamedResponse> Function(http.BaseRequest) _handler,
+) extends http.BaseClient {
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) =>
+      _handler(request);
 }

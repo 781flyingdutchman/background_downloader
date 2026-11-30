@@ -13,35 +13,74 @@ let chunkGroup = "chunk"
 func scheduleParallelDownload(task: Task, taskDescription: String, baseRequest: URLRequest, resumeData: String) async -> Bool
 {
     let isResume = !resumeData.isEmpty
-    let parallelDownload = ParallelDownloader(task: task)
     if !isResume {
+        var effectiveTask = task
+        var request = baseRequest
+        if effectiveTask.options?.hasBeforeStartCallback() == true {
+            if let statusUpdate = await invokeBeforeTaskStartCallback(task: effectiveTask) {
+                os_log("TaskId %@ interrupted by beforeTaskStart callback", log: log, type: .info, effectiveTask.taskId)
+                processStatusUpdate(task: effectiveTask,
+                                    status: statusUpdate.taskStatus,
+                                    taskException: statusUpdate.exception,
+                                    responseBody: statusUpdate.responseBody,
+                                    responseHeaders: statusUpdate.responseHeaders,
+                                    responseStatusCode: statusUpdate.responseStatusCode)
+                return true
+            }
+        }
+        if effectiveTask.options?.hasOnStartCallback() == true || effectiveTask.options?.auth != nil {
+            let (modifiedTask, taskWasModified) = await UrlSessionDelegate.instance.getModifiedTask(task: effectiveTask)
+            if taskWasModified {
+                guard let modifiedUrl = validateUrl(modifiedTask) else {
+                    os_log("Invalid url in modified parallel download task", log: log, type: .info)
+                    return false
+                }
+                effectiveTask = modifiedTask
+                var updatedRequest = URLRequest(url: modifiedUrl)
+                if let existingHeaders = request.allHTTPHeaderFields {
+                    for (key, value) in existingHeaders {
+                        updatedRequest.setValue(value, forHTTPHeaderField: key)
+                    }
+                }
+                for (key, value) in effectiveTask.headers {
+                    updatedRequest.setValue(value, forHTTPHeaderField: key)
+                }
+                updatedRequest.httpMethod = request.httpMethod
+                updatedRequest.allowsCellularAccess = request.allowsCellularAccess
+                request = updatedRequest
+            }
+        }
+        let parallelDownload = ParallelDownloader(task: effectiveTask)
+        let session = UrlSessionDelegate.createConfiguredForegroundSession()
         return await withCheckedContinuation { continuation in
-            let dataTask = URLSession.shared.dataTask(with: baseRequest) { (data, response, error) in
+            let dataTask = session.dataTask(with: request) { (data, response, error) in
                 if let httpResponse = response as? HTTPURLResponse, error == nil {
                     if httpResponse.statusCode == 404 {
-                        os_log("URL not found for taskId %@", log: log, type: .info, task.taskId)
+                        os_log("URL not found for taskId %@", log: log, type: .info, effectiveTask.taskId)
                     }
                     else if !parallelDownload.start(responseStatusCode: httpResponse.statusCode, contentLengthFromHeader: Int64(httpResponse.value(forHTTPHeaderField: "Content-Length") ?? "-1") ?? -1, responseHeaders: httpResponse.allHeaderFields ) {
                         os_log("Cannot chunk or enqueue download", log: log, type: .info)
                     } else {
-                        if BDPlugin.holdingQueue?.enqueuedTaskIds.contains(task.taskId) != true {
+                        if BDPlugin.holdingQueue?.enqueuedTaskIds.contains(effectiveTask.taskId) != true {
                             // only send .enqueued if we didn't already do that when
                             // enqueueing with the holdingQueue
-                            processStatusUpdate(task: task, status: TaskStatus.enqueued)
+                            processStatusUpdate(task: effectiveTask, status: TaskStatus.enqueued)
                         }
                         continuation.resume(returning: true)
                         return
                     }
                 } else {
-                    os_log("Error making HEAD request for taskId %@", log: log, type: .info, task.taskId)
+                    os_log("Error making HEAD request for taskId %@", log: log, type: .info, effectiveTask.taskId)
                 }
                 continuation.resume(returning: false)
             }
-            dataTask.priority = 1 - Float(task.priority) / 10
+            dataTask.priority = 1 - Float(effectiveTask.priority) / 10
             dataTask.resume()
+            session.finishTasksAndInvalidate()
         }
     } else {
         // resume
+        let parallelDownload = ParallelDownloader(task: task)
         return parallelDownload.resume(resumeData: resumeData)
     }
 }

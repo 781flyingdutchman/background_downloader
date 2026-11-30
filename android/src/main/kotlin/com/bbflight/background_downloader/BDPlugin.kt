@@ -761,10 +761,16 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             } else {
                 null
             }
-            // validate the task.url
+            // validate the task.url and any ParallelDownloadTask urls
             try {
-                URL(task.url)
+                if (!isValidHttpUrl(task.url) || !task.urls.all { isValidHttpUrl(it) }) {
+                    Log.i(TAG, "Invalid or unsupported URL scheme for taskId ${task.taskId}")
+                    return@withContext false
+                }
                 URLDecoder.decode(task.url, "UTF-8")
+                for (chunkUrl in task.urls) {
+                    URLDecoder.decode(chunkUrl, "UTF-8")
+                }
             } catch (_: MalformedURLException) {
                 Log.i(TAG, "MalformedURLException for taskId ${task.taskId}")
                 return@withContext false

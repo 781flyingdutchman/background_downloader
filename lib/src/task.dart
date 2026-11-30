@@ -999,10 +999,8 @@ final class DownloadTask extends Task {
         taskWithSuggestedFilename,
   }) async {
     try {
-      final response = await DesktopDownloader.httpClient.head(
-        Uri.parse(url),
-        headers: headers,
-      );
+      final response = await DesktopDownloader.httpClientForUrl(url)
+          .head(Uri.parse(url), headers: headers);
       if ([200, 201, 202, 203, 204, 205, 206].contains(response.statusCode)) {
         return await taskWithFilenameBuilder(this, response.headers, unique);
       }
@@ -1018,10 +1016,8 @@ final class DownloadTask extends Task {
   /// represented by the [DownloadTask], including urlQueryParameters and headers
   Future<int> expectedFileSize() async {
     try {
-      final response = await DesktopDownloader.httpClient.head(
-        Uri.parse(url),
-        headers: headers,
-      );
+      final response = await DesktopDownloader.httpClientForUrl(url)
+          .head(Uri.parse(url), headers: headers);
       if ([200, 201, 202, 203, 204, 205, 206].contains(response.statusCode)) {
         return getContentLength(response.headers, this);
       }

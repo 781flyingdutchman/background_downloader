@@ -18,6 +18,70 @@ final _windowsReservedNameRegExp = RegExp(
   caseSensitive: false,
 );
 
+const _redirectSafeHeaders = {
+  'accept',
+  'accept-charset',
+  'accept-encoding',
+  'accept-language',
+  'cache-control',
+  'content-encoding',
+  'content-language',
+  'content-length',
+  'content-type',
+  'if-match',
+  'if-modified-since',
+  'if-none-match',
+  'if-range',
+  'if-unmodified-since',
+  'pragma',
+  'range',
+  'user-agent',
+};
+
+/// Returns `true` if [uri] uses `http` or `https` and includes a non-empty host.
+bool isValidHttpUri(Uri uri) {
+  final scheme = uri.scheme.toLowerCase();
+  return (scheme == 'http' || scheme == 'https') &&
+      uri.hasAuthority &&
+      uri.host.isNotEmpty;
+}
+
+/// Returns `true` if [url] can be parsed as an `http` or `https` URI with a
+/// non-empty host.
+bool isValidHttpUrl(String url) {
+  final uri = Uri.tryParse(url);
+  return uri != null && isValidHttpUri(uri);
+}
+
+int _effectivePort(Uri uri) => uri.hasPort
+    ? uri.port
+    : switch (uri.scheme.toLowerCase()) {
+        'https' => 443,
+        'http' => 80,
+        _ => -1,
+      };
+
+/// Returns `true` if [a] and [b] share the same scheme, host, and effective
+/// port (RFC 6454 origin comparison).
+bool isSameOrigin(Uri a, Uri b) =>
+    a.scheme.toLowerCase() == b.scheme.toLowerCase() &&
+    a.host.toLowerCase() == b.host.toLowerCase() &&
+    _effectivePort(a) == _effectivePort(b);
+
+/// Returns `true` if [headerName] is a standard non-credential header safe to
+/// forward across cross-origin HTTP redirects.
+bool isRedirectSafeHeader(String headerName) =>
+    _redirectSafeHeaders.contains(headerName.toLowerCase());
+
+/// Filters [headers] for a cross-origin redirect, stripping `Authorization`,
+/// `Cookie`, and any custom authentication headers (such as `X-API-Key`).
+Map<String, String> filterCrossOriginRedirectHeaders(
+  Map<String, String> headers,
+) => {
+  for (final entry in headers.entries)
+    if (isRedirectSafeHeader(entry.key)) entry.key: entry.value,
+};
+
 /// Strips ASCII control characters (`0x00`–`0x1F`, `0x7F`), including CR (`\r`)
 /// and LF (`\n`), to prevent HTTP / multipart header injection.
 String sanitizeHeaderValue(String value) =>

@@ -30,6 +30,7 @@ import java.lang.Double.min as doubleMin
 import java.lang.System.currentTimeMillis
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
+import java.net.ProtocolException
 import java.net.Proxy
 import java.net.SocketException
 import java.net.SocketTimeoutException
@@ -684,6 +685,37 @@ open class TaskRunner(
         return false
     }
 
+    private var configuredProxy: Proxy = Proxy.NO_PROXY
+    private var configuredTimeoutMs: Int = 60_000
+
+    private suspend fun openConfiguredConnection(
+        url: URL,
+        method: String,
+        headers: Map<String, String>
+    ): HttpURLConnection {
+        val conn = withContext(Dispatchers.IO) {
+            url.openConnection(configuredProxy)
+        } as HttpURLConnection
+        conn.instanceFollowRedirects = false
+        if (conn is HttpsURLConnection && isDebuggableApp(context.appContext)) {
+            BDPlugin.customSslSocketFactory?.let { customFactory ->
+                conn.sslSocketFactory = customFactory
+            }
+        }
+        conn.requestMethod = method
+        conn.connectTimeout = configuredTimeoutMs
+        conn.readTimeout = configuredTimeoutMs
+        for ((key, value) in headers) {
+            if (!task.isUploadTask() ||
+                (!key.equals("Range", ignoreCase = true) &&
+                    !key.equals("Content-Disposition", ignoreCase = true))
+            ) {
+                conn.setRequestProperty(key, value)
+            }
+        }
+        return conn
+    }
+
     /**
      * Do the task
      *
@@ -695,16 +727,21 @@ open class TaskRunner(
     private suspend fun doTask(): TaskStatus {
         try {
             val urlString = task.url
+            if (!isValidHttpUrl(urlString)) {
+                throw MalformedURLException("Invalid or unsupported URL scheme")
+            }
             val url = URL(urlString)
             val requestTimeoutSeconds =
                 prefs.getInt(BDPlugin.keyConfigRequestTimeout, 60)
+            configuredTimeoutMs = requestTimeoutSeconds * 1000
             val proxyAddress =
                 prefs.getString(BDPlugin.keyConfigProxyAddress, null)
             val proxyPort = prefs.getInt(BDPlugin.keyConfigProxyPort, 0)
-            val proxy = if (proxyAddress != null && proxyPort != 0) Proxy(
+            val proxy = if (!proxyAddress.isNullOrBlank() && proxyPort in 1..65535) Proxy(
                 Proxy.Type.HTTP,
                 InetSocketAddress(proxyAddress, proxyPort)
             ) else null
+            configuredProxy = proxy ?: Proxy.NO_PROXY
             if (!BDPlugin.haveLoggedProxyMessage) {
                 Log.i(
                     TAG,
@@ -713,33 +750,17 @@ open class TaskRunner(
                 )
                 BDPlugin.haveLoggedProxyMessage = true
             }
-            with(withContext(Dispatchers.IO) {
-                url.openConnection(proxy ?: Proxy.NO_PROXY)
-            } as HttpURLConnection) {
-                activeConnection = this
-                try {
-                    if (this is HttpsURLConnection && isDebuggableApp(context.appContext)) {
-                        BDPlugin.customSslSocketFactory?.let { customFactory ->
-                            this.sslSocketFactory = customFactory
-                        }
-                    }
-                    requestMethod = task.httpRequestMethod
-                    connectTimeout = requestTimeoutSeconds * 1000
-                    readTimeout = requestTimeoutSeconds * 1000
-                    for (header in task.headers) {
-                        // For UploadTask, copy headers unless it's "Range" or "Content-Disposition".
-                        // For other task types, copy all headers.
-                        if (!task.isUploadTask() ||
-                            (!header.key.equals("Range", ignoreCase = true) &&
-                                    !header.key.equals("Content-Disposition", ignoreCase = true))
-                        ) {
-                            setRequestProperty(header.key, header.value)
-                        }
-                    }
-                    return connectAndProcessUntilCanceled(this)
-                } finally {
-                    activeConnection = null
-                }
+            val initialConnection = openConfiguredConnection(
+                url = url,
+                method = task.httpRequestMethod,
+                headers = task.headers
+            )
+            activeConnection = initialConnection
+            try {
+                return connectAndProcessUntilCanceled(initialConnection)
+            } finally {
+                activeConnection?.disconnect()
+                activeConnection = null
             }
         } catch (e: Exception) {
             Log.w(
@@ -768,7 +789,7 @@ open class TaskRunner(
                 awaitCancellation()
             } finally {
                 if (!finished) {
-                    connection.disconnect()
+                    (activeConnection ?: connection).disconnect()
                 }
             }
         }
@@ -787,19 +808,97 @@ open class TaskRunner(
      * Returns the [TaskStatus]
      * */
     open suspend fun connectAndProcess(connection: HttpURLConnection): TaskStatus {
+        var currentConnection = connection
         try {
-            if ((task.isDownloadTask() || task.isDataTask()) && task.post != null) {
-                // binary post holds one byte per character, so encode as Latin-1
-                val bytes =
-                    task.post!!.toByteArray(if (task.postIsBinary) Charsets.ISO_8859_1 else Charsets.UTF_8)
-                connection.doOutput = true
-                connection.setFixedLengthStreamingMode(bytes.size)
-                DataOutputStream(connection.outputStream).use {
-                    it.write(bytes)
-                    it.flush()
+            if (!task.isUploadTask() && !(task.isParallelDownloadTask() && isResume)) {
+                var currentMethod = currentConnection.requestMethod
+                var currentHeaders = currentConnection.requestProperties
+                    .mapValues { it.value.lastOrNull() ?: "" }
+                    .toMutableMap()
+                var currentPostBytes =
+                    if ((task.isDownloadTask() || task.isDataTask()) && task.post != null) {
+                        // binary post holds one byte per character, so encode as Latin-1
+                        task.post!!.toByteArray(
+                            if (task.postIsBinary) Charsets.ISO_8859_1 else Charsets.UTF_8
+                        )
+                    } else {
+                        null
+                    }
+                var redirects = 0
+                val maxRedirects = 20
+                while (true) {
+                    if (currentPostBytes != null) {
+                        val bytes = currentPostBytes
+                        currentConnection.doOutput = true
+                        currentConnection.setFixedLengthStreamingMode(bytes.size)
+                        withContext(Dispatchers.IO) {
+                            DataOutputStream(currentConnection.outputStream).use {
+                                it.write(bytes)
+                                it.flush()
+                            }
+                        }
+                    }
+                    val code = withContext(Dispatchers.IO) {
+                        currentConnection.responseCode
+                    }
+                    if (code !in listOf(301, 302, 303, 307, 308)) {
+                        break
+                    }
+                    val location = currentConnection.getHeaderField("Location")
+                    if (location.isNullOrBlank()) {
+                        break
+                    }
+                    val nextUrl = URL(currentConnection.url, location)
+                    if (!isValidHttpUrl(nextUrl.toString())) {
+                        currentConnection.disconnect()
+                        throw MalformedURLException("Unsupported redirect URL scheme: ${nextUrl.protocol}")
+                    }
+                    if (currentConnection.url.protocol.equals("https", ignoreCase = true) &&
+                        nextUrl.protocol.equals("http", ignoreCase = true)
+                    ) {
+                        currentConnection.disconnect()
+                        throw ProtocolException("Refusing HTTPS to HTTP downgrade redirect")
+                    }
+                    redirects++
+                    if (redirects > maxRedirects) {
+                        currentConnection.disconnect()
+                        throw ProtocolException("Too many follow-up requests: $redirects")
+                    }
+                    val convertToGet = when (code) {
+                        303 -> !currentMethod.equals("GET", ignoreCase = true) &&
+                            !currentMethod.equals("HEAD", ignoreCase = true)
+                        301, 302 -> currentMethod.equals("POST", ignoreCase = true)
+                        else -> false
+                    }
+                    if (convertToGet) {
+                        currentMethod = "GET"
+                        currentPostBytes = null
+                        val iter = currentHeaders.keys.iterator()
+                        while (iter.hasNext()) {
+                            val k = iter.next()
+                            if (k.equals("Content-Length", ignoreCase = true) ||
+                                k.equals("Content-Type", ignoreCase = true) ||
+                                k.equals("Content-Encoding", ignoreCase = true) ||
+                                k.equals("Transfer-Encoding", ignoreCase = true)
+                            ) {
+                                iter.remove()
+                            }
+                        }
+                    }
+                    if (!isSameOrigin(currentConnection.url, nextUrl)) {
+                        currentHeaders =
+                            filterCrossOriginRedirectHeaders(currentHeaders).toMutableMap()
+                    }
+                    currentConnection.disconnect()
+                    currentConnection = openConfiguredConnection(
+                        url = nextUrl,
+                        method = currentMethod,
+                        headers = currentHeaders
+                    )
+                    activeConnection = currentConnection
                 }
             }
-            return process(connection)
+            return process(currentConnection)
         } catch (e: Exception) {
             if (BDPlugin.canceledTaskIds.contains(task.taskId)) {
                 Log.i(TAG, "Task ${task.taskId} was canceled, ignoring exception: ${e.message}")

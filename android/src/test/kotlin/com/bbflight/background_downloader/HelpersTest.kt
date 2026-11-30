@@ -122,4 +122,47 @@ class HelpersTest {
         assertTrue(result!!.contains("ABC"))
         assertFalse(result.contains("DEF"))
     }
+
+    @Test
+    fun redirectHelpersValidateUrlSchemesOriginsAndStripCrossOriginAuthHeaders() {
+        assertTrue(isValidHttpUrl("https://example.com/file.zip"))
+        assertTrue(isValidHttpUrl("http://127.0.0.1:8080/test"))
+        assertFalse(isValidHttpUrl("file:///etc/passwd"))
+        assertFalse(isValidHttpUrl("ftp://example.com/file"))
+        assertFalse(isValidHttpUrl("javascript:alert(1)"))
+
+        assertTrue(
+            isSameOrigin(
+                java.net.URL("https://Example.com/a"),
+                java.net.URL("https://example.com:443/b")
+            )
+        )
+        assertFalse(
+            isSameOrigin(
+                java.net.URL("https://example.com/a"),
+                java.net.URL("http://example.com/a")
+            )
+        )
+        assertFalse(
+            isSameOrigin(
+                java.net.URL("https://api.example.com/a"),
+                java.net.URL("https://cdn.example.com/a")
+            )
+        )
+
+        val filtered = filterCrossOriginRedirectHeaders(
+            mapOf(
+                "Authorization" to "Bearer secret",
+                "X-API-Key" to "k123",
+                "Cookie" to "sid=1",
+                "Range" to "bytes=0-99",
+                "User-Agent" to "TestAgent"
+            )
+        )
+        assertFalse(filtered.containsKey("Authorization"))
+        assertFalse(filtered.containsKey("X-API-Key"))
+        assertFalse(filtered.containsKey("Cookie"))
+        assertEquals("bytes=0-99", filtered["Range"])
+        assertEquals("TestAgent", filtered["User-Agent"])
+    }
 }

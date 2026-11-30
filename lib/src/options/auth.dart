@@ -6,6 +6,8 @@ import 'dart:ui';
 import 'package:http/http.dart' as http;
 import 'package:logging/logging.dart';
 
+import '../desktop/desktop_downloader.dart';
+import '../utils.dart';
 import 'auth_callback.dart';
 
 /// Provides an authentication handler for HTTP requests with support for access
@@ -28,7 +30,7 @@ import 'auth_callback.dart';
 ///   token to the ur query parameter auth
 /// - Add [accessHeaders] containing all headers required for the task. If your
 ///   auth uses headers, then use `{accessToken}` to indicate where the token
-///   should go, eg `{"Authentication":" Bearer {accessToken}"}` will add a
+///   should go, eg `{"Authorization": "Bearer {accessToken}"}` will add a
 ///   typical authentication header for OAuth or JWT based requests.
 /// - Add information for refresh, eg [refreshToken], [refreshUrl] if you want
 ///   to use the default handler
@@ -259,26 +261,39 @@ class Auth {
         'refreshUrl, refreshUri or Auth object refreshUrl required',
       );
     }
+    final selectedRefreshUri =
+        refreshUri ?? Uri.parse(refreshUrl ?? this.refreshUrl!);
+    if (!isValidHttpUri(selectedRefreshUri)) {
+      throw ArgumentError.value(
+        selectedRefreshUri.toString(),
+        'refreshUrl',
+        'Refresh URL must use http or https scheme and include a host',
+      );
+    }
     var updatedAccessToken = false;
     var updatedRefreshToken = false;
-    final client = httpClient ?? http.Client();
+    final client =
+        httpClient ??
+        DesktopDownloader.httpClientForUrl(selectedRefreshUri.toString());
     try {
-      final selectedRefreshUri =
-          refreshUri ?? Uri.parse(refreshUrl ?? this.refreshUrl!);
       final uri = addOrUpdateQueryParams(
         uri: selectedRefreshUri,
         queryParams: expandMap(refreshQueryParams),
       );
       final headers = expandMap(refreshHeaders);
       headers['Content-type'] = 'application/json';
-      final response = await client.post(
-        uri,
-        headers: headers,
-        body: jsonEncode({
-          'grant_type': 'refresh_token',
-          'refresh_token': refreshToken,
-        }),
-      );
+      final timeout =
+          DesktopDownloader.requestTimeout ?? const Duration(seconds: 60);
+      final response = await client
+          .post(
+            uri,
+            headers: headers,
+            body: jsonEncode({
+              'grant_type': 'refresh_token',
+              'refresh_token': refreshToken,
+            }),
+          )
+          .timeout(timeout);
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
         final newAuthToken = data['access_token'];

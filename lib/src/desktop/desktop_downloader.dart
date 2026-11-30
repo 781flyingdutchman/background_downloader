@@ -45,7 +45,9 @@ final class DesktopDownloader._internal() extends BaseDownloader {
   final _isolateSendPorts =
       <Task, SendPort?>{}; // isolate SendPort for running task
   static final Map<String, http.Client> _clientsCache = {};
+  static final Map<String, http.Client> _rawClientsCache = {};
   static http.Client? _defaultClient;
+  static http.Client? _defaultRawClient;
   static Duration? _requestTimeout;
   static var _proxy = <String, dynamic>{}; // 'address' and 'port'
   static var _bypassTLSCertificateValidation = false;
@@ -59,8 +61,25 @@ final class DesktopDownloader._internal() extends BaseDownloader {
   Future<bool> enqueue(Task task) async {
     try {
       Uri.decodeFull(task.url);
+      if (!isValidHttpUrl(task.url)) {
+        _log.fine(
+          'Invalid or unsupported url scheme for taskId ${task.taskId}',
+        );
+        return false;
+      }
+      if (task case ParallelDownloadTask(:final urls)) {
+        for (final chunkUrl in urls) {
+          Uri.decodeFull(chunkUrl);
+          if (!isValidHttpUrl(chunkUrl)) {
+            _log.fine(
+              'Invalid or unsupported url scheme in ParallelDownloadTask ${task.taskId}',
+            );
+            return false;
+          }
+        }
+      }
     } catch (e) {
-      _log.fine('Invalid url: ${task.url} error: $e');
+      _log.fine('Invalid url for taskId ${task.taskId} error: $e');
       return false;
     }
     super.enqueue(task);
@@ -903,15 +922,12 @@ final class DesktopDownloader._internal() extends BaseDownloader {
     return httpClientForHost(host);
   }
 
-  /// Returns an [http.Client] configured for the given [host].
-  static http.Client httpClientForHost(String? host) {
+  static MTLSConfig? _matchMtlsConfig(String? host) {
     if (_mtlsConfigs.isEmpty) {
-      return _defaultClient ??= _createRawClient(null);
+      return null;
     }
-
     final normHost = host?.toLowerCase();
-    final matchedConfig =
-        (normHost != null
+    return (normHost != null
             ? _mtlsConfigs.firstWhereOrNull(
                 (c) => c.host?.toLowerCase() == normHost && c.hasCredentials,
               )
@@ -919,15 +935,34 @@ final class DesktopDownloader._internal() extends BaseDownloader {
         _mtlsConfigs.firstWhereOrNull(
           (c) => c.host == null && c.hasCredentials,
         );
+  }
 
+  static http.Client _rawClientForHost(String? host) {
+    final matchedConfig = _matchMtlsConfig(host);
     if (matchedConfig == null) {
-      return _defaultClient ??= _createRawClient(null);
+      return _defaultRawClient ??= _createRawIoClient(null);
+    }
+    final cacheKey = matchedConfig.host?.toLowerCase() ?? '*';
+    return _rawClientsCache.putIfAbsent(
+      cacheKey,
+      () => _createRawIoClient(matchedConfig),
+    );
+  }
+
+  /// Returns an [http.Client] configured for the given [host].
+  static http.Client httpClientForHost(String? host) {
+    final matchedConfig = _matchMtlsConfig(host);
+    if (matchedConfig == null) {
+      return _defaultClient ??= _RedirectClient(
+        _rawClientForHost(null),
+        _rawClientForHost,
+      );
     }
 
     final cacheKey = matchedConfig.host?.toLowerCase() ?? '*';
     return _clientsCache.putIfAbsent(
       cacheKey,
-      () => _createRawClient(matchedConfig),
+      () => _RedirectClient(_rawClientForHost(host), _rawClientForHost),
     );
   }
 
@@ -943,25 +978,48 @@ final class DesktopDownloader._internal() extends BaseDownloader {
         : _RedirectClient(client);
   }
 
-  static http.Client _createRawClient(MTLSConfig? mtlsConfig) {
+  static String? _validatedProxyDirective(Map<String, dynamic> proxyConfig) {
+    if (proxyConfig.isEmpty) {
+      return null;
+    }
+    final address = proxyConfig['address'];
+    final rawPort = proxyConfig['port'];
+    final port = switch (rawPort) {
+      final int p => p,
+      final String s => int.tryParse(s),
+      _ => null,
+    };
+    if (address is! String ||
+        address.isEmpty ||
+        RegExp(r'[\s;\x00-\x1F\x7F]').hasMatch(address) ||
+        port == null ||
+        port < 1 ||
+        port > 65535) {
+      throw ArgumentError('Invalid proxy configuration: $proxyConfig');
+    }
+    return 'PROXY $address:$port';
+  }
+
+  static http.Client _createRawIoClient(MTLSConfig? mtlsConfig) {
     SecurityContext? securityContext;
     if (mtlsConfig != null && mtlsConfig.hasCredentials) {
       _log.finest(
         'Creating HTTP client with mTLS configuration for host: ${mtlsConfig.host ?? "all hosts"}',
       );
-      securityContext = SecurityContext(withTrustedRoots: true);
+      securityContext = SecurityContext(
+        withTrustedRoots: mtlsConfig.withTrustedRoots,
+      );
       mtlsConfig.applyToSecurityContext(securityContext);
     }
+    final proxyDirective = _validatedProxyDirective(proxy);
     final client = HttpClient(context: securityContext);
     client.connectionTimeout = requestTimeout;
-    client.findProxy = proxy.isNotEmpty
-        ? (_) => 'PROXY ${_proxy['address']}:${_proxy['port']}'
-        : null;
+    client.findProxy = proxyDirective != null ? (_) => proxyDirective : null;
     client.badCertificateCallback =
         bypassTLSCertificateValidation && !kReleaseMode
         ? (X509Certificate cert, String host, int port) => true
         : null;
-    return _RedirectClient(IOClient(client));
+    return IOClient(client);
   }
 
   /// Recreates the HTTP client instances used for Requests and isolate downloads/uploads
@@ -972,6 +1030,12 @@ final class DesktopDownloader._internal() extends BaseDownloader {
     _clientsCache.clear();
     _defaultClient?.close();
     _defaultClient = null;
+    for (final rawClient in _rawClientsCache.values) {
+      rawClient.close();
+    }
+    _rawClientsCache.clear();
+    _defaultRawClient?.close();
+    _defaultRawClient = null;
     if (bypassTLSCertificateValidation) {
       if (kReleaseMode) {
         throw ArgumentError(
@@ -1012,15 +1076,176 @@ final class DesktopDownloader._internal() extends BaseDownloader {
 /// (iOS allows up to 16, Android allows up to 20).
 const defaultMaxRedirects = DesktopDownloader.defaultMaxRedirects;
 
-/// Wrapper around [http.Client] that raises [http.BaseRequest.maxRedirects] to
-/// [defaultMaxRedirects] if it is still at the Dart default of 5.
-final class _RedirectClient(final http.Client _inner) extends http.BaseClient {
+/// Wrapper around [http.Client] that intercepts HTTP redirects manually to:
+/// - Enforce `http`/`https` URL schemes,
+/// - Raise [http.BaseRequest.maxRedirects] to [defaultMaxRedirects] when left at
+///   the Dart default of 5,
+/// - Refuse `https` -> `http` plaintext scheme downgrades,
+/// - Strip `Authorization`, `Cookie`, and custom authentication headers on
+///   cross-origin redirects, and
+/// - Re-select the destination host's configured client so host-scoped mTLS
+///   client certificates are never presented to cross-host redirect targets.
+final class _RedirectClient(
+  final http.Client _inner, [
+  final http.Client Function(String? host)? _hostClientResolver,
+]) extends http.BaseClient {
+  static bool _isRedirectStatus(int statusCode) => switch (statusCode) {
+    301 || 302 || 303 || 307 || 308 => true,
+    _ => false,
+  };
+
   @override
-  Future<http.StreamedResponse> send(http.BaseRequest request) {
-    if (request.maxRedirects == 5) {
-      request.maxRedirects = defaultMaxRedirects;
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    if (!isValidHttpUri(request.url)) {
+      throw http.ClientException(
+        'Invalid or unsupported URL scheme: ${request.url.scheme}',
+        request.url,
+      );
     }
-    return _inner.send(request);
+    final effectiveMaxRedirects = request.maxRedirects == 5
+        ? defaultMaxRedirects
+        : request.maxRedirects;
+    if (!request.followRedirects) {
+      request.followRedirects = false;
+      return _inner.send(request);
+    }
+
+    final initialHost = request.url.host.toLowerCase();
+    var currentUri = request.url;
+    var currentMethod = request.method;
+    var currentHeaders = Map<String, String>.from(request.headers);
+    var redirects = 0;
+
+    if (request is! http.Request) {
+      request.followRedirects = false;
+      final firstResponse = await _inner.send(request);
+      final location = firstResponse.headers['location'];
+      final canFollowAsGet = switch (firstResponse.statusCode) {
+        301 || 302 => currentMethod.toUpperCase() == 'POST',
+        303 => true,
+        _ => false,
+      };
+      if (!canFollowAsGet || location == null || location.isEmpty) {
+        return firstResponse;
+      }
+      final nextUri = currentUri.resolve(location);
+      if (!isValidHttpUri(nextUri)) {
+        await firstResponse.stream.drain<void>();
+        throw http.ClientException(
+          'Redirect to invalid or unsupported URL scheme: ${nextUri.scheme}',
+          nextUri,
+        );
+      }
+      if (currentUri.scheme.toLowerCase() == 'https' &&
+          nextUri.scheme.toLowerCase() == 'http') {
+        await firstResponse.stream.drain<void>();
+        throw http.ClientException(
+          'Refusing HTTPS to HTTP downgrade redirect',
+          currentUri,
+        );
+      }
+      redirects++;
+      if (redirects > effectiveMaxRedirects) {
+        await firstResponse.stream.drain<void>();
+        throw http.ClientException('Redirect limit exceeded', currentUri);
+      }
+      await firstResponse.stream.drain<void>();
+      if (currentMethod.toUpperCase() != 'HEAD') {
+        currentMethod = 'GET';
+      }
+      currentHeaders.removeWhere(
+        (k, _) => switch (k.toLowerCase()) {
+          'content-length' ||
+          'content-type' ||
+          'content-encoding' ||
+          'transfer-encoding' => true,
+          _ => false,
+        },
+      );
+      if (!isSameOrigin(currentUri, nextUri)) {
+        currentHeaders = filterCrossOriginRedirectHeaders(currentHeaders);
+      }
+      currentUri = nextUri;
+    }
+
+    var currentBodyBytes = request is http.Request
+        ? request.bodyBytes
+        : const <int>[];
+
+    while (true) {
+      final hopRequest = http.Request(currentMethod, currentUri)
+        ..followRedirects = false
+        ..persistentConnection = request.persistentConnection;
+      if (currentBodyBytes.isNotEmpty) {
+        hopRequest.bodyBytes = currentBodyBytes;
+      }
+      for (final entry in currentHeaders.entries) {
+        if (entry.key.toLowerCase() != 'content-length') {
+          hopRequest.headers[entry.key] = entry.value;
+        }
+      }
+
+      final hopClient =
+          (_hostClientResolver != null &&
+              currentUri.host.toLowerCase() != initialHost)
+          ? _hostClientResolver(currentUri.host)
+          : _inner;
+      final response = await hopClient.send(hopRequest);
+
+      if (!_isRedirectStatus(response.statusCode)) {
+        return response;
+      }
+      final location = response.headers['location'];
+      if (location == null || location.isEmpty) {
+        return response;
+      }
+      final nextUri = currentUri.resolve(location);
+      if (!isValidHttpUri(nextUri)) {
+        await response.stream.drain<void>();
+        throw http.ClientException(
+          'Redirect to invalid or unsupported URL scheme: ${nextUri.scheme}',
+          nextUri,
+        );
+      }
+      if (currentUri.scheme.toLowerCase() == 'https' &&
+          nextUri.scheme.toLowerCase() == 'http') {
+        await response.stream.drain<void>();
+        throw http.ClientException(
+          'Refusing HTTPS to HTTP downgrade redirect',
+          currentUri,
+        );
+      }
+      redirects++;
+      if (redirects > effectiveMaxRedirects) {
+        await response.stream.drain<void>();
+        throw http.ClientException('Redirect limit exceeded', currentUri);
+      }
+      await response.stream.drain<void>();
+
+      final upperMethod = currentMethod.toUpperCase();
+      final convertToGet = switch (response.statusCode) {
+        303 => upperMethod != 'GET' && upperMethod != 'HEAD',
+        301 || 302 => upperMethod == 'POST',
+        _ => false,
+      };
+      if (convertToGet) {
+        currentMethod = 'GET';
+        currentBodyBytes = const <int>[];
+        currentHeaders.removeWhere(
+          (k, _) => switch (k.toLowerCase()) {
+            'content-length' ||
+            'content-type' ||
+            'content-encoding' ||
+            'transfer-encoding' => true,
+            _ => false,
+          },
+        );
+      }
+      if (!isSameOrigin(currentUri, nextUri)) {
+        currentHeaders = filterCrossOriginRedirectHeaders(currentHeaders);
+      }
+      currentUri = nextUri;
+    }
   }
 
   @override

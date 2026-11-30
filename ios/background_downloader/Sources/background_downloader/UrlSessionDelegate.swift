@@ -40,8 +40,8 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                 return (.cancel, nil)
             }
         }
-        // check & process onStartCalback and onAuthCallback
-        guard bgdTask.options?.hasOnStartCallback() == true || bgdTask.options?.auth?.hasOnAuthCallback() == true
+        // check & process onStartCallback and Auth options
+        guard bgdTask.options?.hasOnStartCallback() == true || bgdTask.options?.auth != nil
         else {
             return (.continueLoading, nil)
         }
@@ -69,6 +69,43 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         newRequest.httpBody = request.httpBody
         newRequest.allowsCellularAccess = request.allowsCellularAccess
         return (URLSession.DelayedRequestDisposition.useNewRequest, newRequest)
+    }
+
+    /// Intercepts HTTP redirects to block non-HTTP(S) schemes, refuse HTTPS -> HTTP downgrades,
+    /// and strip custom authentication headers on cross-origin redirects.
+    public func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let nextUrl = request.url,
+              let nextScheme = nextUrl.scheme?.lowercased(),
+              (nextScheme == "http" || nextScheme == "https"),
+              let nextHost = nextUrl.host,
+              !nextHost.isEmpty
+        else {
+            os_log("Blocking redirect to invalid or non-HTTP(S) URL", log: log, type: .info)
+            completionHandler(nil)
+            return
+        }
+        let previousUrl = response.url ?? task.originalRequest?.url
+        if let prevScheme = previousUrl?.scheme?.lowercased(),
+           prevScheme == "https" && nextScheme == "http" {
+            os_log("Blocking HTTPS to HTTP downgrade redirect", log: log, type: .info)
+            completionHandler(nil)
+            return
+        }
+        var sanitizedRequest = request
+        if let prevUrl = previousUrl, !isSameOrigin(prevUrl, nextUrl) {
+            if let allHeaders = sanitizedRequest.allHTTPHeaderFields {
+                for key in allHeaders.keys where !isRedirectSafeHeader(key) {
+                    sanitizedRequest.setValue(nil, forHTTPHeaderField: key)
+                }
+            }
+        }
+        completionHandler(sanitizedRequest)
     }
     
     /// Handle task completion
@@ -547,6 +584,38 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
     
     //MARK: UrlSession and related Task helpers
     
+    /// Applies shared timeout and proxy configuration to `config`.
+    private static func applyConfiguredSessionSettings(to config: URLSessionConfiguration, logSettings: Bool) {
+        let defaults = UserDefaults.standard
+        let storedTimeoutIntervalForResource = defaults.double(forKey: BDPlugin.keyConfigResourceTimeout) // seconds
+        let timeOutIntervalForResource = storedTimeoutIntervalForResource > 0 ? storedTimeoutIntervalForResource : BDPlugin.defaultResourceTimeout
+        config.timeoutIntervalForResource = timeOutIntervalForResource
+        let storedTimeoutIntervalForRequest = defaults.double(forKey: BDPlugin.keyConfigRequestTimeout) // seconds
+        let timeoutIntervalForRequest = storedTimeoutIntervalForRequest > 0 ? storedTimeoutIntervalForRequest : BDPlugin.defaultRequestTimeout
+        config.timeoutIntervalForRequest = timeoutIntervalForRequest
+        let proxyAddress = defaults.string(forKey: BDPlugin.keyConfigProxyAdress)
+        let proxyPort = defaults.integer(forKey: BDPlugin.keyConfigProxyPort)
+        if let address = proxyAddress, !address.isEmpty, (1...65535).contains(proxyPort) {
+            config.connectionProxyDictionary = [
+                kCFNetworkProxiesHTTPEnable: true,
+                kCFNetworkProxiesHTTPProxy: address,
+                kCFNetworkProxiesHTTPPort: proxyPort,
+                "HTTPSEnable": true,
+                "HTTPSProxy": address,
+                "HTTPSPort": proxyPort
+            ]
+            if logSettings {
+                os_log("Using proxy %@:%d for all tasks", log: log, type: .info, address, proxyPort)
+            }
+        } else if logSettings {
+            os_log("Not using proxy for any task", log: log, type: .info)
+        }
+        if logSettings {
+            os_log("timeoutIntervalForResource = %d seconds", log: log, type: .info, Int(timeOutIntervalForResource))
+            os_log("timeoutIntervalForRequest = %d seconds", log: log, type: .info, Int(timeoutIntervalForRequest))
+        }
+    }
+
     /// Creates a urlSession
     ///
     /// Configures defaultResourceTimeout, defaultRequestTimeout and proxy based on configuration parameters,
@@ -556,31 +625,17 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
             return
         }
         let config = URLSessionConfiguration.background(withIdentifier: UrlSessionDelegate.sessionIdentifier)
-        let defaults = UserDefaults.standard
-        let storedTimeoutIntervalForResource = defaults.double(forKey: BDPlugin.keyConfigResourceTimeout) // seconds
-        let timeOutIntervalForResource = storedTimeoutIntervalForResource > 0 ? storedTimeoutIntervalForResource : BDPlugin.defaultResourceTimeout
-        os_log("timeoutIntervalForResource = %d seconds", log: log, type: .info, Int(timeOutIntervalForResource))
-        config.timeoutIntervalForResource = timeOutIntervalForResource
-        let storedTimeoutIntervalForRequest = defaults.double(forKey: BDPlugin.keyConfigRequestTimeout) // seconds
-        let timeoutIntervalForRequest = storedTimeoutIntervalForRequest > 0 ? storedTimeoutIntervalForRequest : BDPlugin.defaultRequestTimeout
-        os_log("timeoutIntervalForRequest = %d seconds", log: log, type: .info, Int(timeoutIntervalForRequest))
-        config.timeoutIntervalForRequest = timeoutIntervalForRequest
-        let proxyAddress = defaults.string(forKey: BDPlugin.keyConfigProxyAdress)
-        let proxyPort = defaults.integer(forKey: BDPlugin.keyConfigProxyPort)
-        if (proxyAddress != nil && proxyPort != 0) {
-            config.connectionProxyDictionary = [
-                kCFNetworkProxiesHTTPEnable: true,
-                kCFNetworkProxiesHTTPProxy: proxyAddress!,
-                kCFNetworkProxiesHTTPPort: proxyPort,
-                "HTTPSEnable": true,
-                "HTTPSProxy": proxyAddress!,
-                "HTTPSPort": proxyPort
-            ]
-            os_log("Using proxy %@:%d for all tasks", log: log, type: .info, proxyAddress!, proxyPort)
-        } else {
-            os_log("Not using proxy for any task", log: log, type: .info)
-        }
+        applyConfiguredSessionSettings(to: config, logSettings: true)
         UrlSessionDelegate.urlSession = URLSession(configuration: config, delegate: UrlSessionDelegate.instance, delegateQueue: nil)
+    }
+
+    /// Creates a foreground ephemeral `URLSession` sharing the plugin's timeout, proxy, and redirect delegate
+    /// settings (used for HEAD probes in `ParallelDownloader`, since background `URLSession` forbids
+    /// completion-handler data tasks).
+    static func createConfiguredForegroundSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        applyConfiguredSessionSettings(to: config, logSettings: false)
+        return URLSession(configuration: config, delegate: UrlSessionDelegate.instance, delegateQueue: nil)
     }
     
     /// Return all tasks in this urlSession

@@ -35,12 +35,31 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
     private var taskRangeStartByte = 0L // Start of the Task's download range
     private var eTag: String? = null
 
+    private fun shouldSkipExistingFile(): Boolean {
+        val skipThreshold = prefs.getInt(BDPlugin.keyConfigSkipExistingFiles, -1)
+        if (skipThreshold != -1 && task.filename != "?") {
+            val filePath = task.filePath(context.appContext)
+            val file = File(filePath)
+            if (file.exists()) {
+                val fileSize = file.length()
+                if (skipThreshold == 0 || fileSize > skipThreshold * 1024L * 1024L) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     /**
      * Make the request to the [connection] and process the [Task]
      *
      * Returns the [TaskStatus]
      * */
     override suspend fun connectAndProcess(connection: HttpURLConnection): TaskStatus {
+        if (!isResume && shouldSkipExistingFile()) {
+            responseStatusCode = 304
+            return TaskStatus.complete
+        }
         if (isResume) {
             val taskRangeHeader = task.headers["Range"] ?: ""
             val taskRange = parseRange(taskRangeHeader)
@@ -66,20 +85,9 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
     override suspend fun process(
         connection: HttpURLConnection,
     ): TaskStatus {
-        // Check if the file should be skipped
-        // (not possible if the filename will be suggested by the server)
-        val skipThreshold = prefs.getInt(BDPlugin.keyConfigSkipExistingFiles, -1)
-        if (skipThreshold != -1 && task.filename != "?") {
-            val filePath = task.filePath(context.appContext)
-            val file = File(filePath)
-            if (file.exists()) {
-                val fileSize = file.length()
-                // threshold 0 skips any existing file, including an empty one
-                if (skipThreshold == 0 || fileSize > skipThreshold * 1024L * 1024L) {
-                    responseStatusCode = 304
-                    return TaskStatus.complete
-                }
-            }
+        if (!isResume && shouldSkipExistingFile()) {
+            responseStatusCode = 304
+            return TaskStatus.complete
         }
 
         responseStatusCode = connection.responseCode
