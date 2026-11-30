@@ -162,6 +162,8 @@ public class UriUtilsMethodCallHelper: NSObject,
      * cancelled the picker) or an error
      */
     private func pickMedia(startLocation: SharedStorage) {
+        self.allowVideos = (startLocation == .video)
+        self.localFileUrls = []
         var configuration = PHPickerConfiguration()
         configuration.filter = startLocation == .images ? .images : .videos
         configuration.selectionLimit = multipleAllowed ? 0 : 1  // 0 means unlimited

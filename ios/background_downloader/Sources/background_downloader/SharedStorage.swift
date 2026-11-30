@@ -67,10 +67,7 @@ private func moveToPhotoLibrary(filePath: String, destination: SharedStorage) as
 #if BYPASS_PERMISSION_IOSADDTOPHOTOLIBRARY
     return nil
 #else
-    guard let fileURL = URL(string: filePath) else {
-        os_log("filePath invalid: %@", log: log, type: .info, filePath)
-        return nil
-    }
+    let fileURL = URL(fileURLWithPath: filePath)
     let result = await withCheckedContinuation { continuation in
         PHPhotoLibrary.shared().performChanges({
             let assetChangeRequest = destination == .video ? PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileURL) :
