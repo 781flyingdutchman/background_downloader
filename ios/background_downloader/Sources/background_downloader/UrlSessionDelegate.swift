@@ -364,7 +364,7 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
             return}
         let responseHeaders = response.allHeaderFields
         let taskId = task.taskId
-        let (mimeType, charSet) = BDPlugin.propertyLock.withLock({
+        var (mimeType, charSet) = BDPlugin.propertyLock.withLock({
             let mimeType = BDPlugin.mimeTypes.removeValue(forKey: taskId)
             let charSet = BDPlugin.charSets.removeValue(forKey: taskId)
             BDPlugin.tasksWithModifications.removeValue(forKey: taskId)
@@ -372,6 +372,12 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
             BDPlugin.initialResponseDataProcessed.remove(taskId)
             return (mimeType, charSet)
         })
+        if mimeType == nil && charSet == nil {
+            extractContentType(responseHeaders: responseHeaders, task: task)
+            (mimeType, charSet) = BDPlugin.propertyLock.withLock({
+                (BDPlugin.mimeTypes.removeValue(forKey: taskId), BDPlugin.charSets.removeValue(forKey: taskId))
+            })
+        }
         let notificationConfig = getNotificationConfigFrom(urlSessionTask: downloadTask)
         if response.statusCode == 404 {
             let responseBody = readFile(url: location, maxBytes: UrlSessionDelegate.maxErrorBodyBytes)
@@ -416,8 +422,23 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                 let unpackedFilename = isUriTask(task: task)
                     ? unpack(packedString: task.filename)
                     : (filename: task.filename, uri: nil)
-                let sanitized = sanitizeFilename(unpackedFilename.filename ?? "")
+                var resolvedFilename = unpackedFilename.filename ?? ""
+                if resolvedFilename == "?" {
+                    if isUriTask(task: task) {
+                        resolvedFilename = suggestFilename(responseHeaders: responseHeaders, urlString: task.url)
+                    } else {
+                        let newTask = taskWithSuggestedFilenameFromResponseHeaders(task: task, responseHeaders: responseHeaders)
+                        if newTask.filename != task.filename {
+                            task = newTask
+                            resolvedFilename = newTask.filename
+                        }
+                    }
+                }
+                let sanitized = sanitizeFilename(resolvedFilename)
                 let filename = sanitized.isEmpty ? String(UInt32.random(in: 1...UInt32.max)) : sanitized
+                if !isUriTask(task: task) && task.filename == "?" {
+                    task = task.copyWith(filename: filename)
+                }
                 fileUrl = unpackedFilename.uri
                 // directory may contain a path or a Uri representing the full destination directory
                 if let directoryUri = uriFromStringValue(maybePacked: task.directory) {
