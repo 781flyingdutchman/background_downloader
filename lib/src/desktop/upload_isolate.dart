@@ -28,7 +28,7 @@ Future<void> doUploadTask(
   final (updatedTask, resultStatus) = task.post == 'binary'
       ? await binaryUpload(task, sendPort, requestTimeout: requestTimeout)
       : await multipartUpload(task, sendPort, requestTimeout: requestTimeout);
-  processStatusUpdateInIsolate(updatedTask, resultStatus, sendPort);
+  await processStatusUpdateInIsolate(updatedTask, resultStatus, sendPort);
 }
 
 /// Do the binary upload and return the TaskStatus

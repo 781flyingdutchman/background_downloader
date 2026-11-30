@@ -61,5 +61,5 @@ Future<void> doDataTask(
     // cancellation overrides other results
     resultStatus = TaskStatus.canceled;
   }
-  processStatusUpdateInIsolate(task, resultStatus, sendPort);
+  await processStatusUpdateInIsolate(task, resultStatus, sendPort);
 }

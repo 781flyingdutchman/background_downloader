@@ -158,7 +158,7 @@ Future<void> doDownloadTask(
     // cancellation overrides other results
     resultStatus = TaskStatus.canceled;
   }
-  processStatusUpdateInIsolate(downloadTask, resultStatus, sendPort);
+  await processStatusUpdateInIsolate(downloadTask, resultStatus, sendPort);
 }
 
 /// Return true if resume is possible

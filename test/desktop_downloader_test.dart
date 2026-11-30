@@ -22,6 +22,29 @@ class ThrowingStorage extends LocalStorePersistentStorage {
   Future<void> removeResumeData(String? taskId) async {}
 }
 
+@pragma('vm:entry-point')
+Future<TaskStatusUpdate?> _h3BeforeTaskStart(Task task) async =>
+    TaskStatusUpdate(
+      task.copyWith(metaData: 'intercepted'),
+      TaskStatus.complete,
+      null,
+      'cached-body',
+      const {'x-test': '1'},
+      200,
+      'text/plain',
+      'utf-8',
+    );
+
+@pragma('vm:entry-point')
+Future<void> _h3OnTaskFinished(TaskStatusUpdate statusUpdate) async {
+  await Future.delayed(const Duration(milliseconds: 100));
+  final markerPath = statusUpdate.task.metaData;
+  if (markerPath.isNotEmpty) {
+    await File(markerPath)
+        .writeAsString('finished:${statusUpdate.status.name}');
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -193,6 +216,59 @@ void main() {
       expect(multiRes.responseStatusCode, equals(200));
       expect(multiRes.responseBody, equals('ok'));
     } finally {
+      await serverSub.cancel();
+      await server.close(force: true);
+      await tempDir.delete(recursive: true);
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
+  test('H3: beforeTaskStart frees holding queue slot and preserves mimeType/charSet, and async onTaskFinished is awaited', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    final tempDir = await Directory.systemTemp.createTemp('bgd_h3_');
+    final markerFile = File('${tempDir.path}/finished_marker.txt');
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final serverSub = server.listen((request) async {
+      request.response.statusCode = 200;
+      request.response.write('done');
+      await request.response.close();
+    });
+    try {
+      await FileDownloader().configure(
+        globalConfig: (Config.holdingQueue, (1, null, null)),
+      );
+      final interceptedTask = DownloadTask(
+        url: 'http://127.0.0.1:${server.port}/never-hit',
+        directory: tempDir.path,
+        baseDirectory: BaseDirectory.root,
+        filename: 'intercepted.txt',
+        options: TaskOptions(beforeTaskStart: _h3BeforeTaskStart),
+      );
+      final interceptedResult = await FileDownloader()
+          .download(interceptedTask)
+          .timeout(const Duration(seconds: 5));
+      expect(interceptedResult.status, equals(TaskStatus.complete));
+      expect(interceptedResult.task.metaData, equals('intercepted'));
+      expect(interceptedResult.responseBody, equals('cached-body'));
+      expect(interceptedResult.mimeType, equals('text/plain'));
+      expect(interceptedResult.charSet, equals('utf-8'));
+
+      final nextTask = DataTask(
+        url: 'http://127.0.0.1:${server.port}/ok',
+        metaData: markerFile.path,
+        options: TaskOptions(onTaskFinished: _h3OnTaskFinished),
+      );
+      final nextResult = await FileDownloader()
+          .transmit(nextTask)
+          .timeout(const Duration(seconds: 5));
+      expect(nextResult.status, equals(TaskStatus.complete));
+      await Future.delayed(const Duration(milliseconds: 250));
+      expect(markerFile.existsSync(), isTrue);
+      expect(markerFile.readAsStringSync(), equals('finished:complete'));
+    } finally {
+      await FileDownloader().configure(
+        globalConfig: (Config.holdingQueue, (10, null, null)),
+      );
       await serverSub.cancel();
       await server.close(force: true);
       await tempDir.delete(recursive: true);

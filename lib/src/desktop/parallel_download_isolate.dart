@@ -94,7 +94,7 @@ Future<void> doParallelDownloadTask(
         }
         // wait for all chunk tasks to complete
         final statusUpdate = await parallelTaskStatusUpdateCompleter.future;
-        processStatusUpdateInIsolate(task, statusUpdate.status, sendPort);
+        await processStatusUpdateInIsolate(task, statusUpdate.status, sendPort);
       } else {
         log.fine(
           'TaskId ${task.taskId}: Invalid server response code ${response.statusCode}',
@@ -102,7 +102,11 @@ Future<void> doParallelDownloadTask(
         // not an OK response
         responseBody = response.body;
         if (response.statusCode == 404) {
-          processStatusUpdateInIsolate(task, TaskStatus.notFound, sendPort);
+          await processStatusUpdateInIsolate(
+            task,
+            TaskStatus.notFound,
+            sendPort,
+          );
         } else {
           taskException = TaskHttpException(
             responseBody?.isNotEmpty == true
@@ -110,13 +114,13 @@ Future<void> doParallelDownloadTask(
                 : response.reasonPhrase ?? 'Invalid HTTP Request',
             response.statusCode,
           );
-          processStatusUpdateInIsolate(task, TaskStatus.failed, sendPort);
+          await processStatusUpdateInIsolate(task, TaskStatus.failed, sendPort);
         }
       }
     } catch (e) {
       logError(task, e.toString());
       setTaskError(e);
-      processStatusUpdateInIsolate(task, TaskStatus.failed, sendPort);
+      await processStatusUpdateInIsolate(task, TaskStatus.failed, sendPort);
     }
   } else {
     // resume: reconstruct [chunks] and wait for all chunk tasks to complete
@@ -129,7 +133,7 @@ Future<void> doParallelDownloadTask(
           previousValue + chunk.toByte - chunk.fromByte + 1,
     );
     final statusUpdate = await parallelTaskStatusUpdateCompleter.future;
-    processStatusUpdateInIsolate(task, statusUpdate.status, sendPort);
+    await processStatusUpdateInIsolate(task, statusUpdate.status, sendPort);
   }
 }
 

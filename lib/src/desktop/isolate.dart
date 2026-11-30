@@ -79,70 +79,79 @@ Future<void> doTask((RootIsolateToken, SendPort) isolateArguments) async {
       sendPort.send(('log', (rec.message)));
     }
   });
-  // process native callbacks beforeTaskStart, onTaskStart and onAuth
-  final statusUpdate = await originalTask.options?.beforeTaskStartCallBack
-      ?.call(originalTask);
-  if (statusUpdate != null) {
-    log.fine(
-      'TaskId ${originalTask.taskId} interrupted by beforeTaskStart callback',
-    );
-    // set global vars for final TaskStatusUpdate
-    taskException = statusUpdate.exception;
-    responseBody = statusUpdate.responseBody;
-    responseHeaders = statusUpdate.responseHeaders;
-    responseStatusCode = statusUpdate.responseStatusCode;
-    processStatusUpdateInIsolate(originalTask, statusUpdate.status, sendPort);
-    return;
+  try {
+    // process native callbacks beforeTaskStart, onTaskStart and onAuth
+    final statusUpdate = await originalTask.options?.beforeTaskStartCallBack
+        ?.call(originalTask);
+    if (statusUpdate != null) {
+      log.fine(
+        'TaskId ${originalTask.taskId} interrupted by beforeTaskStart callback',
+      );
+      // set global vars for final TaskStatusUpdate
+      taskException = statusUpdate.exception;
+      responseBody = statusUpdate.responseBody;
+      responseHeaders = statusUpdate.responseHeaders;
+      responseStatusCode = statusUpdate.responseStatusCode;
+      mimeType = statusUpdate.mimeType;
+      charSet = statusUpdate.charSet;
+      await processStatusUpdateInIsolate(
+        statusUpdate.task,
+        statusUpdate.status,
+        sendPort,
+      );
+      return;
+    }
+    final task = await getModifiedTask(
+      originalTask,
+    ); // processes onStart and onAuth
+    // start listener/processor for incoming messages
+    unawaited(listenToIncomingMessages(task, messagesToIsolate, sendPort));
+    await processStatusUpdateInIsolate(task, TaskStatus.running, sendPort);
+    if (!isResume) {
+      processProgressUpdateInIsolate(task, 0.0, sendPort);
+    }
+    if (task.retriesRemaining < 0) {
+      const message = 'Task has negative retries remaining';
+      logError(task, message);
+      taskException = TaskException(message);
+      await processStatusUpdateInIsolate(task, TaskStatus.failed, sendPort);
+    } else {
+      // allow immediate cancel message to come through
+      await Future.delayed(const Duration(milliseconds: 0));
+      await switch (task) {
+        ParallelDownloadTask() => doParallelDownloadTask(
+          task,
+          resumeData,
+          isResume,
+          requestTimeout ?? const Duration(seconds: 60),
+          sendPort,
+        ),
+        DownloadTask() => doDownloadTask(
+          task,
+          resumeData,
+          isResume,
+          requestTimeout ?? const Duration(seconds: 60),
+          tempFilePathConfig,
+          sendPort,
+        ),
+        UploadTask() => doUploadTask(
+          task,
+          sendPort,
+          requestTimeout: requestTimeout ?? const Duration(seconds: 60),
+        ),
+        DataTask() => doDataTask(
+          task,
+          requestTimeout ?? const Duration(seconds: 60),
+          sendPort,
+        ),
+        _ => throw UnimplementedError(),
+      };
+    }
+  } finally {
+    DesktopDownloader.httpClient.close();
+    receivePort.close();
+    sendPort.send('done'); // signals end
   }
-  final task = await getModifiedTask(
-    originalTask,
-  ); // processes onStart and onAuth
-  // start listener/processor for incoming messages
-  unawaited(listenToIncomingMessages(task, messagesToIsolate, sendPort));
-  processStatusUpdateInIsolate(task, TaskStatus.running, sendPort);
-  if (!isResume) {
-    processProgressUpdateInIsolate(task, 0.0, sendPort);
-  }
-  if (task.retriesRemaining < 0) {
-    const message = 'Task has negative retries remaining';
-    logError(task, message);
-    taskException = TaskException(message);
-    processStatusUpdateInIsolate(task, TaskStatus.failed, sendPort);
-  } else {
-    // allow immediate cancel message to come through
-    await Future.delayed(const Duration(milliseconds: 0));
-    await switch (task) {
-      ParallelDownloadTask() => doParallelDownloadTask(
-        task,
-        resumeData,
-        isResume,
-        requestTimeout ?? const Duration(seconds: 60),
-        sendPort,
-      ),
-      DownloadTask() => doDownloadTask(
-        task,
-        resumeData,
-        isResume,
-        requestTimeout ?? const Duration(seconds: 60),
-        tempFilePathConfig,
-        sendPort,
-      ),
-      UploadTask() => doUploadTask(
-        task,
-        sendPort,
-        requestTimeout: requestTimeout ?? const Duration(seconds: 60),
-      ),
-      DataTask() => doDataTask(
-        task,
-        requestTimeout ?? const Duration(seconds: 60),
-        sendPort,
-      ),
-      _ => throw UnimplementedError(),
-    };
-  }
-  DesktopDownloader.httpClient.close();
-  receivePort.close();
-  sendPort.send('done'); // signals end
   Isolate.exit();
 }
 
@@ -263,11 +272,11 @@ Future<TaskStatus> transferBytes(
 ///
 /// Sends status update via the [sendPort], if requested
 /// If the task is finished, processes a final progressUpdate update
-void processStatusUpdateInIsolate(
+Future<void> processStatusUpdateInIsolate(
   Task task,
   TaskStatus status,
   SendPort sendPort,
-) {
+) async {
   final retryNeeded = status == TaskStatus.failed && task.retriesRemaining > 0;
   // if task is in final state, process a final progressUpdate
   // A 'failed' progress update is only provided if
@@ -319,7 +328,7 @@ void processStatusUpdateInIsolate(
     ));
   }
   if (status.isFinalState) {
-    task.options?.onTaskFinishedCallBack?.call(statusUpdate);
+    await task.options?.onTaskFinishedCallBack?.call(statusUpdate);
   }
 }
 
