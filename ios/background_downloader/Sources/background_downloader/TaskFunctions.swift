@@ -368,14 +368,21 @@ func uniqueFilename(task: Task, unique: Bool) -> Task {
  */
 func parseRange(rangeStr: String) -> (Int64, Int64?) {
     let regex = try! NSRegularExpression(pattern: #"bytes=(\d*)-(\d*)"#)
-    let range = NSMakeRange(0, rangeStr.utf16.count)
-    if let match = regex.firstMatch(in: rangeStr, options: [], range: range) {
-        let start = Int64(String(rangeStr[Range(match.range(at: 1), in: rangeStr)!]))
-        let end = Int64(String(rangeStr[Range(match.range(at: 2), in: rangeStr)!]))
-        return (start!, end!)
-    } else {
+    let range = NSRange(location: 0, length: rangeStr.utf16.count)
+    guard let match = regex.firstMatch(in: rangeStr, options: [], range: range) else {
         return (0, nil)
     }
+    let start: Int64 = if let startRange = Range(match.range(at: 1), in: rangeStr), !startRange.isEmpty {
+        Int64(rangeStr[startRange]) ?? 0
+    } else {
+        0
+    }
+    let end: Int64? = if let endRange = Range(match.range(at: 2), in: rangeStr), !endRange.isEmpty {
+        Int64(rangeStr[endRange])
+    } else {
+        nil
+    }
+    return (start, end)
 }
 
 /// Returns the content length extracted from the [responseHeaders], or from
