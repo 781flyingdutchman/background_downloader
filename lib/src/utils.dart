@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
@@ -277,9 +278,62 @@ Future<void> verifyTaskDestinationPath(
   }
 }
 
+final _percentHexTripletRegExp = RegExp(r'%[0-9A-Fa-f]{2}');
+
+bool _isSafeQueryByte(int b) =>
+    (b >= 0x41 && b <= 0x5A) || // A-Z
+    (b >= 0x61 && b <= 0x7A) || // a-z
+    (b >= 0x30 && b <= 0x39) || // 0-9
+    switch (b) {
+      0x2D || // -
+      0x2E || // .
+      0x5F || // _
+      0x7E || // ~
+      0x21 || // !
+      0x24 || // $
+      0x27 || // '
+      0x28 || // (
+      0x29 || // )
+      0x2A || // *
+      0x2B || // +
+      0x2C || // ,
+      0x3B || // ;
+      0x3A || // :
+      0x40 || // @
+      0x2F || // /
+      0x3F => true, // ?
+      _ => false,
+    };
+
+/// Idempotently percent-encodes a query key or value: preserves existing valid
+/// `%XX` hex triplets (and `+`) for backward compatibility, while encoding raw
+/// `&`, `=`, `#`, spaces (`%20`), control characters, stray `%`, and non-ASCII
+/// UTF-8 bytes to prevent HTTP Parameter Pollution and URL corruption.
+String _encodeQueryComponentIdempotent(String component) =>
+    component.splitMapJoin(
+      _percentHexTripletRegExp,
+      onMatch: (m) => m[0]!,
+      onNonMatch: (segment) {
+        if (segment.isEmpty) {
+          return '';
+        }
+        final sb = StringBuffer();
+        for (final b in utf8.encode(segment)) {
+          if (_isSafeQueryByte(b)) {
+            sb.writeCharCode(b);
+          } else {
+            sb.write('%');
+            sb.write(b.toRadixString(16).toUpperCase().padLeft(2, '0'));
+          }
+        }
+        return sb.toString();
+      },
+    );
+
 /// Return url String composed of the [url] and the
-/// [urlQueryParameters], if given, encoding query keys and values with
-/// [Uri.encodeQueryComponent] and preserving any `#fragment` at the end.
+/// [urlQueryParameters], if given, preserving existing `%XX` escapes while
+/// percent-encoding raw structural/unsafe characters and keeping any
+/// `#fragment` at the end.
 String urlWithQueryParameters(
   String url,
   Map<String, String>? urlQueryParameters,
@@ -293,7 +347,7 @@ String urlWithQueryParameters(
   final encodedParams = urlQueryParameters.entries
       .map(
         (e) =>
-            '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(e.value)}',
+            '${_encodeQueryComponentIdempotent(e.key)}=${_encodeQueryComponentIdempotent(e.value)}',
       )
       .join('&');
   final separator = baseUrl.contains('?')

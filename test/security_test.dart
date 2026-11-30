@@ -920,21 +920,28 @@ SFJA0W9rymfQCTZmKf4nnRios4BdsCFOrYZ3bjOHkVhrRNuTh56ATQ35zyFTslcj
       }
     });
 
-    test('urlWithQueryParameters encodes parameter keys/values and preserves #fragment placement', () {
+    test('urlWithQueryParameters idempotently preserves %XX escapes while encoding raw structural/unsafe chars and preserving #fragment', () {
       final encoded = urlWithQueryParameters(
         'https://example.com/search#results',
-        {'q': 'a&role=admin#x', 'filter+type': '1=2'},
+        {
+          'q': 'a&role=admin#x',
+          'pre': 'with%20space',
+          'pct': '100%raw',
+          'crlf': 'a\r\nb',
+        },
       );
       expect(
         encoded,
         equals(
-          'https://example.com/search?q=a%26role%3Dadmin%23x&filter%2Btype=1%3D2#results',
+          'https://example.com/search?q=a%26role%3Dadmin%23x&pre=with%20space&pct=100%25raw&crlf=a%0D%0Ab#results',
         ),
       );
       final parsed = Uri.parse(encoded);
       expect(parsed.fragment, equals('results'));
       expect(parsed.queryParameters['q'], equals('a&role=admin#x'));
-      expect(parsed.queryParameters['filter+type'], equals('1=2'));
+      expect(parsed.queryParameters['pre'], equals('with space'));
+      expect(parsed.queryParameters['pct'], equals('100%raw'));
+      expect(parsed.queryParameters['crlf'], equals('a\r\nb'));
       expect(parsed.queryParameters.containsKey('role'), isFalse);
     });
 
