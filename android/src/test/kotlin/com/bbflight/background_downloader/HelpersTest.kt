@@ -2,6 +2,7 @@ package com.bbflight.background_downloader
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -98,5 +99,18 @@ class HelpersTest {
         assertTrue(isProtectedProviderUriPath("/files_path/backgroundDownloaderPausedTasks/t1"))
         assertTrue(isProtectedProviderUriPath("/files_path/../shared_prefs/prefs.xml"))
         assertFalse(isProtectedProviderUriPath("/files_path/downloads/report.pdf"))
+    }
+
+    @Test
+    fun multipartBoundaryIsRandomAndHeaderSanitizerStripsControlCharacters() {
+        val b1 = generateMultipartBoundary()
+        val b2 = generateMultipartBoundary()
+        assertNotEquals("-----background_downloader-akjhfw281onqciyhnIk", b1)
+        assertNotEquals(b1, b2)
+        assertTrue(b1.length >= 75)
+        assertEquals(
+            "text/plainX-Injected: 1",
+            sanitizeHeaderValue("text/plain\r\nX-Injected: 1\u0000\u007f")
+        )
     }
 }

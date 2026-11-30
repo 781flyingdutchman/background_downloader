@@ -389,9 +389,11 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 os_log("Could not find file %@ for taskId %@", log: log, type: .info, fileUrl.path, task.taskId)
                 return false
             }
-            let resolvedMimeType = task.mimeType?.isEmpty == true
+            let rawMimeType = task.mimeType?.isEmpty == true
                 ? getMimeType(fromFilename: fileUrl.path)
                 : task.mimeType ?? "application/octet-stream"
+            let sanitizedMimeType = sanitizeHeaderValue(rawMimeType)
+            let resolvedMimeType = sanitizedMimeType.isEmpty ? "application/octet-stream" : sanitizedMimeType
             request.setValue(resolvedMimeType, forHTTPHeaderField: "Content-Type")
             let taskContentDisposition = task.headers["Content-Disposition"] ?? task.headers["content-disposition"]
             if (taskContentDisposition != "") {
@@ -403,7 +405,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                         return false
                     }
                 } else {
-                    request.setValue(taskContentDisposition!, forHTTPHeaderField: "Content-Disposition")
+                    request.setValue(sanitizeHeaderValue(taskContentDisposition!), forHTTPHeaderField: "Content-Disposition")
                 }
             }
             var uploadFileUrl = fileUrl // if no range given
@@ -465,7 +467,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             if !uploader.createMultipartFile() {
                 return false
             }
-            request.setValue("multipart/form-data; boundary=\(Uploader.boundary)", forHTTPHeaderField: "Content-Type")
+            request.setValue("multipart/form-data; boundary=\(uploader.boundary)", forHTTPHeaderField: "Content-Type")
             request.setValue("UTF-8", forHTTPHeaderField: "Accept-Charset")
             request.setValue("Keep-Alive", forHTTPHeaderField: "Connection")
             request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")

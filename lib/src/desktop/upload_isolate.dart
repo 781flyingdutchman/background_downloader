@@ -10,10 +10,10 @@ import 'package:path/path.dart' as p;
 import '../exceptions.dart';
 import '../models.dart';
 import '../task.dart';
+import '../utils.dart';
 import 'desktop_downloader.dart';
 import 'isolate.dart';
 
-const boundary = '-----background_downloader-akjhfw281onqciyhnIk';
 const lineFeed = '\r\n';
 
 /// Do the binary or multi-part upload task
@@ -94,16 +94,20 @@ Future<(Task, TaskStatus)> binaryUpload(
     request.maxRedirects = defaultMaxRedirects;
     request.headers.addAll(task.headers);
     request.contentLength = contentLength;
-    request.headers['Content-Type'] = task.mimeType;
+    final cleanMimeType = sanitizeHeaderValue(task.mimeType);
+    request.headers['Content-Type'] = cleanMimeType.isEmpty
+        ? 'application/octet-stream'
+        : cleanMimeType;
     final taskContentDisposition =
         task.headers['Content-Disposition'] ??
         task.headers['content-disposition'];
     if (taskContentDisposition != '') {
-      request.headers['Content-Disposition'] =
-          taskContentDisposition ??
-          'attachment; filename="${Uri.encodeComponent(task.filename)}"';
+      request.headers['Content-Disposition'] = taskContentDisposition != null
+          ? sanitizeHeaderValue(taskContentDisposition)
+          : 'attachment; filename="${Uri.encodeComponent(task.filename)}"';
     } else {
       request.headers.remove('Content-Disposition');
+      request.headers.remove('content-disposition');
     }
     request.persistentConnection = false;
     // initiate the request and handle completion async
@@ -161,6 +165,7 @@ Future<(Task, TaskStatus)> multipartUpload(
   UploadTask task,
   SendPort sendPort,
 ) async {
+  final boundary = generateMultipartBoundary();
   // field portion of the multipart, all in one string
   // multiple values should be encoded as '"value1", "value2", ...'
   final multiValueRegEx = RegExp(r'^(?:"[^"]+"\s*,\s*)+"[^"]+"$');
@@ -169,12 +174,17 @@ Future<(Task, TaskStatus)> multipartUpload(
     if (multiValueRegEx.hasMatch(entry.value)) {
       // extract multiple values from entry.value
       for (final match in RegExp(r'"([^"]+)"').allMatches(entry.value)) {
-        fieldsString += fieldEntry(entry.key, match.group(1) ?? 'error');
+        fieldsString += fieldEntry(
+          entry.key,
+          match.group(1) ?? 'error',
+          boundary,
+        );
       }
     } else {
       fieldsString += fieldEntry(
         entry.key,
         entry.value,
+        boundary,
       ); // single value for key
     }
   }
@@ -182,8 +192,8 @@ Future<(Task, TaskStatus)> multipartUpload(
   // Assumes list of files. If only one file, that becomes a list of length one.
   // For each file, determine contentDispositionString, contentTypeString
   // and file length, so that we can calculate total size of upload
-  const separator = '$lineFeed--$boundary$lineFeed'; // between files
-  const terminator = '$lineFeed--$boundary--$lineFeed'; // after last file
+  final separator = '$lineFeed--$boundary$lineFeed'; // between files
+  final terminator = '$lineFeed--$boundary--$lineFeed'; // after last file
   final filesData = (task is MultiUploadTask)
       ? await task
             .extractFilesData() // MultiUpload case
@@ -202,7 +212,11 @@ Future<(Task, TaskStatus)> multipartUpload(
       );
       return (task, TaskStatus.failed);
     }
-    final resolvedMimeType = mimeType.isEmpty ? lookupMimeType(path) : mimeType;
+    final rawMimeType = mimeType.isEmpty ? lookupMimeType(path) : mimeType;
+    final sanitizedMimeType = sanitizeHeaderValue(rawMimeType ?? '');
+    final resolvedMimeType = sanitizedMimeType.isEmpty
+        ? 'application/octet-stream'
+        : sanitizedMimeType;
     final derivedFilename = p.basename(file.path);
     if (filesData.length == 1) {
       // only for single file uploads do we set the task's filename property
@@ -224,13 +238,16 @@ Future<(Task, TaskStatus)> multipartUpload(
         0,
         (sum, string) => sum + lengthInBytes(string),
       ) +
-      contentTypeStrings.fold<int>(0, (sum, string) => sum + string.length) +
+      contentTypeStrings.fold<int>(
+        0,
+        (sum, string) => sum + lengthInBytes(string),
+      ) +
       fileLengths.fold<int>(0, (sum, length) => sum + length) +
-      separator.length * contentDispositionStrings.length +
+      lengthInBytes(separator) * contentDispositionStrings.length +
       2;
   final contentLength =
       lengthInBytes(fieldsString) +
-      '--$boundary$lineFeed'.length +
+      lengthInBytes('--$boundary$lineFeed') +
       fileDataLength;
   var resultStatus = TaskStatus.failed;
   try {

@@ -247,6 +247,23 @@ fun getUriFromFilePath(context: Context, filePath: String): String? {
 }
 
 private val controlCharsRegEx = Regex("""[\u0000-\u001F\u007F]""")
+
+/**
+ * Strips ASCII control characters (`0x00`–`0x1F`, `0x7F`), including `\r` and `\n`,
+ * to prevent HTTP / multipart header injection.
+ */
+fun sanitizeHeaderValue(value: String): String =
+    controlCharsRegEx.replace(value, "").trim()
+
+/**
+ * Generates an unpredictable per-request multipart boundary using [java.security.SecureRandom].
+ */
+fun generateMultipartBoundary(): String {
+    val bytes = ByteArray(24)
+    java.security.SecureRandom().nextBytes(bytes)
+    val hex = bytes.joinToString("") { "%02x".format(it) }
+    return "-----background_downloader-$hex"
+}
 private val illegalFilenameCharsRegEx = Regex("""[:<>"|?*]""")
 private val trailingDotsAndSpacesRegEx = Regex("""[. ]+$""")
 private val onlyUnderscoresOrDotsRegEx = Regex("""^[_.]+$""")

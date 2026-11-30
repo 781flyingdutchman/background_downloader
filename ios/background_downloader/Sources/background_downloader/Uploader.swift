@@ -23,7 +23,7 @@ public class Uploader : NSObject, URLSessionTaskDelegate, StreamDelegate {
     var contentTypeString = ""
     var fieldsString = ""
     var totalBytesWritten: Int64 = 0
-    static let boundary = "-----background_downloader-akjhfw281onqciyhnIk"
+    let boundary: String
     let lineFeed = "\r\n"
     let asciiOnly = try! NSRegularExpression(pattern: "^[\\x00-\\x7F]+$")
     let jsonString = try! NSRegularExpression(pattern: "^\\s*(\\{.*\\}|\\[.*\\])\\s*$")
@@ -35,6 +35,10 @@ public class Uploader : NSObject, URLSessionTaskDelegate, StreamDelegate {
     init(task: Task) {
         self.task = task
         outputFilename = NSUUID().uuidString
+        let randomHex = (UUID().uuidString + UUID().uuidString)
+            .replacingOccurrences(of: "-", with: "")
+            .lowercased()
+        boundary = "-----background_downloader-\(randomHex)"
     }
     
     
@@ -87,8 +91,8 @@ public class Uploader : NSObject, URLSessionTaskDelegate, StreamDelegate {
         // Assumes list of files. If only one file, that becomes a list of length one.
         // For each file, determine contentDispositionString, contentTypeString
         // and file length, so that we can calculate total size of upload
-        let separator = "\(lineFeed)--\(Uploader.boundary)\(lineFeed)" // between files
-        let terminator = "\(lineFeed)--\(Uploader.boundary)--\(lineFeed)" // after last file
+        let separator = "\(lineFeed)--\(boundary)\(lineFeed)" // between files
+        let terminator = "\(lineFeed)--\(boundary)--\(lineFeed)" // after last file
         let maybeFileUri = uriFromStringValue(maybePacked: task.filename)
         let maybeDecodedFileUri = maybeFileUri != nil ? decodeToFileUrl(uri: maybeFileUri!) : nil
         guard let filePath = getFilePath(for: task) else {return false}
@@ -111,7 +115,9 @@ public class Uploader : NSObject, URLSessionTaskDelegate, StreamDelegate {
             let contentDispositionString =
             "Content-Disposition: form-data; name=\"\(browserEncode(fileField))\"; "
             + "filename=\"\(browserEncode(derivedFilename))\"\(lineFeed)"
-            let resolvedMimeType = mimeType.isEmpty ? getMimeType(fromFilename: path) : mimeType
+            let rawMimeType = mimeType.isEmpty ? getMimeType(fromFilename: path) : mimeType
+            let sanitizedMimeType = sanitizeHeaderValue(rawMimeType)
+            let resolvedMimeType = sanitizedMimeType.isEmpty ? "application/octet-stream" : sanitizedMimeType
             let contentTypeString = "Content-Type: \(resolvedMimeType)\(lineFeed)\(lineFeed)"
             let fileUrl = URL(fileURLWithPath: path)
             guard let inputStream = InputStream(url: fileUrl) else {
@@ -144,7 +150,7 @@ public class Uploader : NSObject, URLSessionTaskDelegate, StreamDelegate {
     /// Returns true if successful, false otherwise
     private func writeFields(fileHandle: FileHandle) -> Bool {
         // construct the preamble
-        return writeText(fileHandle: fileHandle, text: "\(fieldsString)--\(Uploader.boundary)\(lineFeed)")
+        return writeText(fileHandle: fileHandle, text: "\(fieldsString)--\(boundary)\(lineFeed)")
     }
     
     /// Write the data bytes from the provided inputStream to the fileHandle
@@ -204,7 +210,7 @@ public class Uploader : NSObject, URLSessionTaskDelegate, StreamDelegate {
     
     /// Returns the multipart entry for one field name/value pair
     private func fieldEntry(name: String, value: String) -> String {
-        return "--\(Uploader.boundary)\(lineFeed)\(headerForField(name: name, value: value))\(value)\(lineFeed)"
+        return "--\(boundary)\(lineFeed)\(headerForField(name: name, value: value))\(value)\(lineFeed)"
     }
     
     /// Returns the header string for a field

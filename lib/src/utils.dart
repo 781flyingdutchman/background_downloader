@@ -18,6 +18,22 @@ final _windowsReservedNameRegExp = RegExp(
   caseSensitive: false,
 );
 
+/// Strips ASCII control characters (`0x00`–`0x1F`, `0x7F`), including CR (`\r`)
+/// and LF (`\n`), to prevent HTTP / multipart header injection.
+String sanitizeHeaderValue(String value) =>
+    value.replaceAll(_controlCharsRegExp, '').trim();
+
+/// Generates an unpredictable per-request multipart boundary using
+/// [Random.secure].
+String generateMultipartBoundary() {
+  final rng = Random.secure();
+  final hex = List.generate(
+    24,
+    (_) => rng.nextInt(256).toRadixString(16).padLeft(2, '0'),
+  ).join();
+  return '-----background_downloader-$hex';
+}
+
 /// Sanitizes an untrusted [rawFilename] (e.g. from `Content-Disposition` or a
 /// URL path) into a safe single-segment filename.
 ///

@@ -21,7 +21,6 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
         private val asciiOnlyRegEx = Regex("^[\\x00-\\x7F]+$")
         private val jsonStringRegEx = Regex("^\\s*(\\{.*\\}|\\[.*\\])\\s*$")
         private val newlineRegEx = Regex("\r\n|\r|\n")
-        const val boundary = "-----background_downloader-akjhfw281onqciyhnIk"
         const val lineFeed = "\r\n"
     }
 
@@ -230,14 +229,17 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
             determineRunInForeground(task, contentLength)
             context.updateEstimatedNetworkBytes(0L, contentLength)
             Log.d(TAG, "Binary upload for taskId ${task.taskId}")
-            connection.setRequestProperty("Content-Type", resolvedMimeType)
+            val safeBinaryMimeType = sanitizeHeaderValue(resolvedMimeType).ifEmpty {
+                "application/octet-stream"
+            }
+            connection.setRequestProperty("Content-Type", safeBinaryMimeType)
             val taskContentDisposition =
                 task.headers["Content-Disposition"] ?: task.headers["content-disposition"]
             if (taskContentDisposition != "") {
                 connection.setRequestProperty(
                     "Content-Disposition",
-                    taskContentDisposition
-                        ?: ("attachment; filename=\"" + Uri.encode(task.filename) + "\"")
+                    if (taskContentDisposition != null) sanitizeHeaderValue(taskContentDisposition)
+                    else ("attachment; filename=\"" + Uri.encode(task.filename) + "\"")
                 )
             }
             connection.setRequestProperty("Content-Length", contentLength.toString())
@@ -284,6 +286,7 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
     private suspend fun processMultipartUpload(
         connection: HttpURLConnection,
     ): TaskStatus {
+        val boundary = generateMultipartBoundary()
         // field portion of the multipart, all in one string
         // multiple values should be encoded as '"value1", "value2", ...'
         val multiValueRegEx = Regex("""^(?:"[^"]+"\s*,\s*)+"[^"]+"$""")
@@ -294,11 +297,11 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                 // Extract multiple values from entry.value
                 val valueMatches = Regex(""""([^"]+)"""").findAll(entry.value)
                 for (match in valueMatches) {
-                    fieldsString += fieldEntry(entry.key, match.groupValues[1])
+                    fieldsString += fieldEntry(entry.key, match.groupValues[1], boundary)
                 }
             } else {
                 // Handle single value for key
-                fieldsString += fieldEntry(entry.key, entry.value)
+                fieldsString += fieldEntry(entry.key, entry.value, boundary)
             }
         }
         // File portion of the multi-part
@@ -411,7 +414,10 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                             ) else name
                         )
                     }
-                    contentTypeStrings.add("Content-Type: $resolvedMimeType$lineFeed$lineFeed")
+                    val safeMimeType = sanitizeHeaderValue(resolvedMimeType).ifEmpty {
+                        "application/octet-stream"
+                    }
+                    contentTypeStrings.add("Content-Type: $safeMimeType$lineFeed$lineFeed")
                     fileLengthsOrStreams.add(Pair(fileSize, inputStream))
                 } catch (_: Exception) {
                     val message =
@@ -436,12 +442,12 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                 // Calculate total content length only if not using chunked encoding
                 val fileDataLength =
                     contentDispositionStrings.sumOf { string: String -> lengthInBytes(string) } +
-                            contentTypeStrings.sumOf { string: String -> string.length } +
+                            contentTypeStrings.sumOf { string: String -> lengthInBytes(string) } +
                             fileLengthsOrStreams.sumOf { pair ->
                                 pair.first ?: 0
-                            } + separator.length * contentDispositionStrings.size + 2
+                            } + lengthInBytes(separator) * contentDispositionStrings.size + 2
                 val contentLength =
-                    lengthInBytes(fieldsString) + "--$boundary$lineFeed".length + fileDataLength
+                    lengthInBytes(fieldsString) + lengthInBytes("--$boundary$lineFeed") + fileDataLength
                 determineRunInForeground(task, contentLength)
                 context.updateEstimatedNetworkBytes(0L, contentLength)
                 connection.setRequestProperty("Content-Length", contentLength.toString())
@@ -565,7 +571,7 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
     /**
      * Returns the multipart entry for one field name/value pair
      */
-    private fun fieldEntry(name: String, value: String): String {
+    private fun fieldEntry(name: String, value: String, boundary: String): String {
         return "--$boundary$lineFeed${headerForField(name, value)}$value$lineFeed"
     }
 

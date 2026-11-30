@@ -115,6 +115,17 @@ private let windowsReservedNameRegEx = try! NSRegularExpression(
     options: .caseInsensitive
 )
 
+/// Strips ASCII control characters (`0x00`–`0x1F`, `0x7F`), including `\r` and `\n`,
+/// to prevent HTTP / multipart header injection.
+func sanitizeHeaderValue(_ value: String) -> String {
+    return controlCharsRegEx.stringByReplacingMatches(
+        in: value,
+        options: [],
+        range: NSRange(value.startIndex..<value.endIndex, in: value),
+        withTemplate: ""
+    ).trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
 /// Sanitizes an untrusted `rawFilename` into a safe single-segment filename.
 func sanitizeFilename(_ rawFilename: String) -> String {
     if rawFilename == "?" {

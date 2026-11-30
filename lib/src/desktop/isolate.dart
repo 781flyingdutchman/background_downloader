@@ -443,7 +443,7 @@ Future<Task> getModifiedTask(Task task) async {
 // in Kotlin and Swift are translations of the same code
 
 /// Returns the multipart entry for one field name/value pair
-String fieldEntry(String name, String value) =>
+String fieldEntry(String name, String value, String boundary) =>
     '--$boundary$lineFeed${headerForField(name, value)}$value$lineFeed';
 
 /// Returns the header string for a field.

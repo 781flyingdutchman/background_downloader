@@ -1113,8 +1113,7 @@ final class UploadTask extends Task {
          'fields only allowed for multi-part uploads',
        ),
        fields = fields ?? {},
-       mimeType =
-           mimeType ?? lookupMimeType(filename) ?? 'application/octet-stream',
+       mimeType = _resolveMimeType(mimeType, filename),
        super(
          post:
              post ??
@@ -1124,6 +1123,13 @@ final class UploadTask extends Task {
          httpRequestMethod: httpRequestMethod ?? 'POST',
          allowPause: false,
        );
+
+  static String _resolveMimeType(String? mimeType, String filename) {
+    final cleaned = sanitizeHeaderValue(
+      mimeType ?? lookupMimeType(filename) ?? 'application/octet-stream',
+    );
+    return cleaned.isEmpty ? 'application/octet-stream' : cleaned;
+  }
 
   /// Creates [UploadTask] from a [File] object, using the [file] absolute path.
   ///

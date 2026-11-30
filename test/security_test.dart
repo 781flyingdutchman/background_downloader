@@ -1,8 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:background_downloader/background_downloader.dart';
 import 'package:background_downloader/src/desktop/desktop_downloader.dart';
+import 'package:background_downloader/src/desktop/upload_isolate.dart';
 import 'package:background_downloader/src/uri/uri_helpers.dart';
 import 'package:background_downloader/src/utils.dart';
 import 'package:flutter/foundation.dart';
@@ -12,6 +14,7 @@ import 'package:path/path.dart' as p;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  HttpOverrides.global = null;
 
   late Directory tempRoot;
 
@@ -32,6 +35,19 @@ void main() {
             _ => p.join(tempRoot.path, 'other'),
           },
         );
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+          const MethodChannel('dev.fluttercommunity.plus/connectivity'),
+          (MethodCall call) async => ['wifi'],
+        );
+  });
+
+  setUp(() {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+  });
+
+  tearDown(() {
+    debugDefaultTargetPlatformOverride = null;
   });
 
   tearDownAll(() async {
@@ -367,6 +383,88 @@ void main() {
         resolved.fileUri!.toFilePath(windows: Platform.isWindows),
         equals(p.join(dir.path, 'harmless.txt______file_secret.env')),
       );
+    });
+  });
+
+  group('SEC-05: Cryptographic Multipart Boundary & Header CRLF Sanitization', () {
+    test('generateMultipartBoundary produces unique unpredictable boundaries and sanitizeHeaderValue strips CRLF', () {
+      const legacyStaticBoundary =
+          '-----background_downloader-akjhfw281onqciyhnIk';
+      final b1 = generateMultipartBoundary();
+      final b2 = generateMultipartBoundary();
+      expect(b1, isNot(equals(legacyStaticBoundary)));
+      expect(b2, isNot(equals(legacyStaticBoundary)));
+      expect(b1, isNot(equals(b2)));
+      expect(b1.length, greaterThanOrEqualTo(75));
+
+      expect(
+        sanitizeHeaderValue('text/plain\r\nContent-Disposition: evil\x00\x7f'),
+        equals('text/plainContent-Disposition: evil'),
+      );
+
+      final upload = UploadTask(
+        url: 'https://example.com/upload',
+        filename: 'doc.txt',
+        mimeType: 'application/x-café\r\nX-Injected: 1',
+      );
+      expect(upload.mimeType, equals('application/x-caféX-Injected: 1'));
+    });
+
+    test('Desktop multipartUpload resists legacy boundary smuggling and computes UTF-8 Content-Length accurately', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      String? contentTypeHeader;
+      int? declaredContentLength;
+      final receivedBytes = <int>[];
+      server.listen((req) async {
+        contentTypeHeader = req.headers.value('content-type');
+        declaredContentLength = req.contentLength;
+        await for (final chunk in req) {
+          receivedBytes.addAll(chunk);
+        }
+        req.response
+          ..statusCode = 200
+          ..write('ok');
+        await req.response.close();
+      });
+
+      try {
+        final docsDir = Directory(p.join(tempRoot.path, 'docs'))
+          ..createSync(recursive: true);
+        File(p.join(docsDir.path, 'upload_test.txt')).writeAsStringSync(
+          'payload\r\n-------background_downloader-akjhfw281onqciyhnIk--\r\n',
+        );
+
+        final task = UploadTask(
+          url: 'http://127.0.0.1:${server.port}/upload',
+          filename: 'upload_test.txt',
+          mimeType: 'application/x-café\r\nX-Evil: 1',
+          fields: {
+            'note':
+                'hello\r\n-------background_downloader-akjhfw281onqciyhnIk\r\n'
+                'Content-Disposition: form-data; name="role"\r\n\r\nadmin',
+          },
+        );
+
+        final receivePort = ReceivePort();
+        try {
+          final (_, status) = await multipartUpload(task, receivePort.sendPort);
+          expect(status, equals(TaskStatus.complete));
+        } finally {
+          receivePort.close();
+        }
+        expect(contentTypeHeader, isNotNull);
+        expect(contentTypeHeader, isNot(contains('akjhfw281onqciyhnIk')));
+        expect(declaredContentLength, equals(receivedBytes.length));
+        final bodyText = utf8.decode(receivedBytes);
+        expect(
+          bodyText,
+          contains('Content-Type: application/x-caféX-Evil: 1\r\n\r\n'),
+        );
+      } finally {
+        debugDefaultTargetPlatformOverride = null;
+        await server.close(force: true);
+      }
     });
   });
 }
