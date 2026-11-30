@@ -279,6 +279,7 @@ class UriUtilsMethodCallHelper(private val plugin: BDPlugin) : MethodCallHandler
 
                 if (!doOpenFile(activity, uriString, mimeType ?: getMimeType(uriString))) {
                     result.error("OPEN_FILE_FAILED", "Failed to open file", null)
+                    return
                 }
                 result.success(true)
             }
@@ -328,12 +329,18 @@ class UriUtilsMethodCallHelper(private val plugin: BDPlugin) : MethodCallHandler
             activity.contentResolver?.openInputStream(sourceUri)?.use { input ->
                 activity.contentResolver?.openOutputStream(destinationUri)?.use { output ->
                     input.copyTo(output)
-                } ?: result.error(
-                    "COPY_FAILED",
-                    "Failed to open output stream for destination URI",
-                    null
-                )
-            } ?: result.error("COPY_FAILED", "Failed to open input stream for source URI", null)
+                } ?: run {
+                    result.error(
+                        "COPY_FAILED",
+                        "Failed to open output stream for destination URI",
+                        null
+                    )
+                    return
+                }
+            } ?: run {
+                result.error("COPY_FAILED", "Failed to open input stream for source URI", null)
+                return
+            }
 
             result.success(destinationUriString) // Return the destination URI as a String
         } catch (e: Exception) {
