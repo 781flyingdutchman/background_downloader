@@ -50,6 +50,11 @@ func isBinaryUploadTask(task: Task) -> Bool {
     return isUploadTask(task: task) && task.post?.lowercased() == "binary"
 }
 
+/// True if this task is a UriDownloadTask or UriUploadTask
+func isUriTask(task: Task) -> Bool {
+    return task.taskType == "UriDownloadTask" || task.taskType == "UriUploadTask"
+}
+
 /// True if this is a DataTask
 func isDataTask(task: Task) -> Bool {
     return task.taskType == "DataTask"

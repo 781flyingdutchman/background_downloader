@@ -764,9 +764,21 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             else {
                 return
             }
-            let unpacked = unpack(packedString: task.filename)
-            if let uri = unpacked.uri {
-                filePath = decodeToFileUrl(uri: uri)?.path
+            if isUriTask(task: task) {
+                let unpacked = unpack(packedString: task.filename)
+                if let uri = unpacked.uri {
+                    let resolvedFileUrl = decodeToFileUrl(uri: uri)
+                    if let directoryUri = uriFromStringValue(maybePacked: task.directory),
+                       let resolvedDirUrl = decodeToFileUrl(uri: directoryUri),
+                       let resolvedFileUrl = resolvedFileUrl,
+                       !isFileURL(resolvedFileUrl, within: resolvedDirUrl) {
+                        os_log("Refusing to open file outside task directoryUri: %@", log: log, type: .error, resolvedFileUrl.path)
+                        return
+                    }
+                    filePath = resolvedFileUrl?.path
+                } else {
+                    filePath = getFilePath(for: task)
+                }
             } else {
                 filePath = getFilePath(for: task)
             }
@@ -1015,10 +1027,22 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                         return
                     }
                     if notificationConfig.tapOpensFile {
-                        let unpacked = unpack(packedString: task.filename)
                         var filePath: String? = nil
-                        if let uri = unpacked.uri {
-                            filePath = decodeToFileUrl(uri: uri)?.path
+                        if isUriTask(task: task) {
+                            let unpacked = unpack(packedString: task.filename)
+                            if let uri = unpacked.uri {
+                                let resolvedFileUrl = decodeToFileUrl(uri: uri)
+                                if let directoryUri = uriFromStringValue(maybePacked: task.directory),
+                                   let resolvedDirUrl = decodeToFileUrl(uri: directoryUri),
+                                   let resolvedFileUrl = resolvedFileUrl,
+                                   !isFileURL(resolvedFileUrl, within: resolvedDirUrl) {
+                                    os_log("Refusing to open notification file outside task directoryUri: %@", log: log, type: .error, resolvedFileUrl.path)
+                                } else {
+                                    filePath = resolvedFileUrl?.path
+                                }
+                            } else {
+                                filePath = getFilePath(for: task)
+                            }
                         } else {
                             filePath = getFilePath(for: task)
                         }

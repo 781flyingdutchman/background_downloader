@@ -219,7 +219,9 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                     BDPlugin.initialResponseDataProcessed.insert(task.taskId)
                 })
                 // get suggested filename if needed
-                let (filename, uri) = unpack(packedString: task.filename)
+                let (filename, uri) = isUriTask(task: task)
+                    ? unpack(packedString: task.filename)
+                    : (filename: task.filename, uri: nil)
                 if filename == "?" {
                     if (uri == nil) {
                         let newTask = taskWithSuggestedFilenameFromResponseHeaders(task: task, responseHeaders: response.allHeaderFields)
@@ -374,7 +376,9 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                 var fileUrl: URL?
                 
                 // filename field can contain filename and/or a file url (if already started)
-                let unpackedFilename = unpack(packedString: task.filename)
+                let unpackedFilename = isUriTask(task: task)
+                    ? unpack(packedString: task.filename)
+                    : (filename: task.filename, uri: nil)
                 let sanitized = sanitizeFilename(unpackedFilename.filename ?? "")
                 let filename = sanitized.isEmpty ? String(UInt32.random(in: 1...UInt32.max)) : sanitized
                 fileUrl = unpackedFilename.uri

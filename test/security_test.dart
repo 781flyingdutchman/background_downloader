@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:background_downloader/background_downloader.dart';
 import 'package:background_downloader/src/desktop/desktop_downloader.dart';
+import 'package:background_downloader/src/uri/uri_helpers.dart';
 import 'package:background_downloader/src/utils.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -329,6 +330,43 @@ void main() {
       expect(launchedPlatform, equals(TargetPlatform.macOS));
       expect(launchedPath, equals(trickyFile.absolute.path));
       expect(p.isAbsolute(launchedPath!), isTrue);
+    });
+  });
+
+  group('SEC-04: URI Packing Delimiter Injection Prevention', () {
+    test('pack rejects colons/delimiters in filename while preserving normal pack/unpack', () {
+      final targetUri = Uri.file(p.join(tempRoot.path, 'docs', 'report.pdf'));
+      final packed = pack('report.pdf', targetUri);
+      final (:filename, :uri) = unpack(packed);
+      expect(filename, equals('report.pdf'));
+      expect(uri, equals(targetUri));
+
+      expect(
+        () => pack('report.pdf::::::file:secret.env', targetUri),
+        throwsArgumentError,
+      );
+      expect(() => pack('file:secret.env', targetUri), throwsArgumentError);
+    });
+
+    test('UriDownloadTask with suggestedFilename neutralizes delimiter injection in Content-Disposition', () async {
+      final dir = Directory(p.join(tempRoot.path, 'uri_dl'))
+        ..createSync(recursive: true);
+      final uriTask = UriDownloadTask(
+        url: 'https://example.com/download',
+        directoryUri: dir.uri,
+        filename: DownloadTask.suggestedFilename,
+      );
+
+      final resolved = await taskWithSuggestedFilename(uriTask, {
+        'Content-Disposition':
+            'attachment; filename="harmless.txt::::::file:secret.env"',
+      }, false) as UriDownloadTask;
+
+      expect(resolved.filename, equals('harmless.txt______file_secret.env'));
+      expect(
+        resolved.fileUri!.toFilePath(windows: Platform.isWindows),
+        equals(p.join(dir.path, 'harmless.txt______file_secret.env')),
+      );
     });
   });
 }

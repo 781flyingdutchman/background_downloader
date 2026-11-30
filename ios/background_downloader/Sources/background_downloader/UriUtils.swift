@@ -655,7 +655,8 @@ public class UriUtilsMethodCallHelper: NSObject,
 ///
 /// use `unpack` to retrieve the filename and uri from the packed String
 func pack(filename: String, uri: URL) -> String {
-    return ":::\(filename)::::::\(uri.absoluteString):::"
+    let safeFilename = filename.replacingOccurrences(of: ":", with: "_")
+    return ":::\(safeFilename)::::::\(uri.absoluteString):::"
 }
 
 /// Unpacks `packedString` into a (filename, uri) tuple. If this is not a packed

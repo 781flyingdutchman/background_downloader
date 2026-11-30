@@ -220,6 +220,11 @@ class Task(
         return taskType == "MultiUploadTask"
     }
 
+    /** True if this task is a UriDownloadTask or UriUploadTask */
+    fun isUriTask(): Boolean {
+        return taskType == "UriDownloadTask" || taskType == "UriUploadTask"
+    }
+
     /** True if this task is a DataTask */
     fun isDataTask(): Boolean {
         return taskType == "DataTask"
@@ -238,7 +243,11 @@ class Task(
         if (isMultiUploadTask() && withFilename == null) {
             return ""
         }
-        val rawFilename = withFilename ?: filename
+        val rawFilename = withFilename ?: if (isUriTask()) {
+            UriUtils.unpack(filename).first ?: ""
+        } else {
+            filename
+        }
         val safeFilename = if (rawFilename == "?") rawFilename else sanitizeFilename(rawFilename).ifEmpty {
             throw SecurityException("Invalid filename: $rawFilename")
         }

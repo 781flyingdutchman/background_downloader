@@ -1,8 +1,12 @@
 /// Packs [filename] and [uri] into a single String
 ///
 /// use [unpack] to retrieve the filename and uri from the packed String
-String pack(String filename, Uri uri) =>
-    ':::$filename::::::${uri.toString()}:::';
+String pack(String filename, Uri uri) {
+  if (filename.contains(':')) {
+    throw ArgumentError('Packed filename cannot contain ":": $filename');
+  }
+  return ':::$filename::::::${uri.toString()}:::';
+}
 
 /// Unpacks [packedString] into a (filename, uri). If this is not a packed
 /// string, returns the original [packedString] as (filename and null) or,

@@ -97,10 +97,13 @@ final class UriDownloadTask extends DownloadTask with _UriTaskMixin {
              DownloadTask.suggestedFilename,
            (null, Uri(scheme: 'file')) => () {
              final randomFilename = Random().nextInt(1 << 32).toString();
+             final basePath = directoryUri.path.endsWith('/')
+                 ? directoryUri.path
+                 : '${directoryUri.path}/';
              return pack(
                randomFilename,
                Uri.file(
-                 '${directoryUri.path}/$randomFilename',
+                 '$basePath$randomFilename',
                  windows: Platform.isWindows,
                ),
              );
@@ -110,7 +113,7 @@ final class UriDownloadTask extends DownloadTask with _UriTaskMixin {
                  ? pack(
                      filename,
                      Uri.file(
-                       '${directoryUri.path}/$filename',
+                       '${directoryUri.path.endsWith('/') ? directoryUri.path : '${directoryUri.path}/'}$filename',
                        windows: Platform.isWindows,
                      ),
                    )

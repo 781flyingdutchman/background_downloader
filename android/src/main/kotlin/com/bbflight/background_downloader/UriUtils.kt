@@ -27,7 +27,10 @@ object UriUtils {
      *
      * Use [unpack] to retrieve the filename and uri from the packed String.
      */
-    fun pack(filename: String, uri: Uri): String = ":::$filename::::::$uri:::"
+    fun pack(filename: String, uri: Uri): String {
+        require(!filename.contains(":")) { "Packed filename cannot contain ':'" }
+        return ":::$filename::::::$uri:::"
+    }
 
     /**
      * Unpacks [packedString] into a filename and uri. If this is not a packed

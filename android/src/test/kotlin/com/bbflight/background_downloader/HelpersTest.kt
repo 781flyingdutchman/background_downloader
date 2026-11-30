@@ -78,4 +78,25 @@ class HelpersTest {
         assertNotNull(debugFactory)
         assertSame(originalDefault, HttpsURLConnection.getDefaultSSLSocketFactory())
     }
+
+    @Test
+    fun openFileProtectionBlocksInternalAppAndPluginPaths() {
+        val dataDir = "/data/user/0/com.example.app"
+        assertTrue(isProtectedInternalPath("$dataDir/shared_prefs/prefs.xml", dataDir))
+        assertTrue(isProtectedInternalPath("$dataDir/databases/app.db", dataDir))
+        assertTrue(isProtectedInternalPath("$dataDir/code_cache/x", dataDir))
+        assertTrue(isProtectedInternalPath("$dataDir/no_backup/secret.key", dataDir))
+        assertTrue(
+            isProtectedInternalPath(
+                "$dataDir/files/backgroundDownloaderTaskRecords/t1",
+                dataDir
+            )
+        )
+        assertFalse(isProtectedInternalPath("$dataDir/files/downloads/report.pdf", dataDir))
+        assertFalse(isProtectedInternalPath("$dataDir/cache/report.pdf", dataDir))
+
+        assertTrue(isProtectedProviderUriPath("/files_path/backgroundDownloaderPausedTasks/t1"))
+        assertTrue(isProtectedProviderUriPath("/files_path/../shared_prefs/prefs.xml"))
+        assertFalse(isProtectedProviderUriPath("/files_path/downloads/report.pdf"))
+    }
 }

@@ -114,8 +114,8 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
             }
             // Determine destination - either [destFilePath] or [destUri]
             // If no filename is set, get from headers or url, and update the task
-            var destFilePath = task.filePath(context.appContext)
-            var (uriFilename, destUri) = unpack(task.filename)
+            var destFilePath = if (usesUri) "" else task.filePath(context.appContext)
+            var (uriFilename, destUri) = if (task.isUriTask()) unpack(task.filename) else Pair(task.filename, null)
             if (!task.hasFilename()) {
                 // If no filename is set, get from headers or url, and update the task
                 if (usesUri) {
