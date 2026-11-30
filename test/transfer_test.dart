@@ -88,6 +88,7 @@ class InMemoryPersistentStorage implements PersistentStorage {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late InMemoryPersistentStorage testStorage;
+  final List<String> methodCalls = [];
 
   setUpAll(() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -106,6 +107,7 @@ void main() {
         .setMockMethodCallHandler(
           const MethodChannel('com.bbflight.background_downloader'),
           (MethodCall call) async {
+            methodCalls.add(call.method);
             switch (call.method) {
               case 'enqueue':
                 if ((call.arguments as List).first.toString().contains(
@@ -141,6 +143,7 @@ void main() {
 
   setUp(() {
     testStorage.records.clear();
+    methodCalls.clear();
   });
 
   tearDown(() {
@@ -1743,6 +1746,49 @@ void main() {
 
       await scopedA.transfers.clear();
       await scopedB.transfers.clear();
+    });
+
+    test('H10: stall watchdog only runs while running, waits for pause before resume, and cancels on dispose', () async {
+      final task = DownloadTask(
+        taskId: 'h10_stall_task',
+        url: 'https://example.com/stall.bin',
+        allowPause: true,
+        stallTimeout: const Duration(milliseconds: 100),
+      );
+      final transfer = await FileDownloader().transfers.start(task);
+      methodCalls.clear();
+
+      // 1. While enqueued (not running), watchdog must NOT fire
+      await Future.delayed(const Duration(milliseconds: 220));
+      expect(methodCalls, isEmpty);
+
+      // 2. Store resumeData & transition to running -> watchdog should call pause,
+      // wait until paused arrives, then resume
+      await testStorage.storeResumeData(ResumeData(task, 'resume-h10', 42));
+      FileDownloader().downloaderForTesting.processStatusUpdate(
+        TaskStatusUpdate(task, TaskStatus.running),
+      );
+
+      await Future.delayed(const Duration(milliseconds: 220));
+      expect(methodCalls, equals(['pause']));
+
+      // Emit paused -> unblocks stall recovery to call resume (NativeDownloader invokes 'enqueue' with resumeData)
+      FileDownloader().downloaderForTesting.processStatusUpdate(
+        TaskStatusUpdate(task, TaskStatus.paused),
+      );
+      await Future.delayed(const Duration(milliseconds: 50));
+      expect(methodCalls, equals(['pause', 'enqueue']));
+
+      // 3. Disposing stops timer and guards late updates without error
+      transfer.dispose();
+      methodCalls.clear();
+      transfer.updateStatus(TaskStatusUpdate(task, TaskStatus.running));
+      transfer.updateProgress(TaskProgressUpdate(task, 0.9));
+      await Future.delayed(const Duration(milliseconds: 180));
+      expect(methodCalls, isEmpty);
+
+      FileDownloader().transfers.remove(task.taskId, dispose: false);
+      await testStorage.removeResumeData(null);
     });
   });
 }
