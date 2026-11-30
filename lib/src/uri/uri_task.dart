@@ -92,38 +92,47 @@ final class UriDownloadTask extends DownloadTask with _UriTaskMixin {
   }) : super(
          baseDirectory: BaseDirectory.root,
          directory: directoryUri.toString(),
-         filename: switch ((filename, directoryUri)) {
-           (DownloadTask.suggestedFilename, _) =>
-             DownloadTask.suggestedFilename,
-           (null, Uri(scheme: 'file')) => () {
-             final randomFilename = Random().nextInt(1 << 32).toString();
-             final basePath = directoryUri.path.endsWith('/')
-                 ? directoryUri.path
-                 : '${directoryUri.path}/';
-             return pack(
-               randomFilename,
-               Uri.file(
-                 '$basePath$randomFilename',
-                 windows: Platform.isWindows,
-               ),
-             );
-           }(),
-           (String filename, Uri(scheme: 'file')) =>
-             isValidFilename(filename)
-                 ? pack(
-                     filename,
-                     Uri.file(
-                       '${directoryUri.path.endsWith('/') ? directoryUri.path : '${directoryUri.path}/'}$filename',
-                       windows: Platform.isWindows,
-                     ),
-                   )
-                 : throw ArgumentError('Invalid filename: $filename'),
-           _ => filename,
-         },
+         filename: _resolveUriDownloadFilename(
+           filename,
+           directoryUri,
+           transferHints,
+         ),
        ) {
     assert(
       Task.allowedUriSchemes.contains(directoryUri.scheme),
       'Directory URI scheme must be one of ${Task.allowedUriSchemes}',
+    );
+  }
+
+  static String? _resolveUriDownloadFilename(
+    String? filename,
+    Uri directoryUri,
+    Set<TransferHint>? transferHints,
+  ) {
+    final effectiveFilename =
+        filename ??
+        ((transferHints?.contains(TransferHint.useSuggestedFilename) == true)
+            ? DownloadTask.suggestedFilename
+            : null);
+    return switch ((effectiveFilename, directoryUri)) {
+      (DownloadTask.suggestedFilename, _) => DownloadTask.suggestedFilename,
+      (null, Uri(scheme: 'file')) => _packFileUri(
+        directoryUri,
+        _random.nextInt(1 << 32).toString(),
+      ),
+      (String name, Uri(scheme: 'file')) =>
+        isValidFilename(name)
+            ? _packFileUri(directoryUri, name)
+            : throw ArgumentError('Invalid filename: $name'),
+      _ => effectiveFilename,
+    };
+  }
+
+  static String _packFileUri(Uri directoryUri, String name) {
+    final basePath = directoryUri.toFilePath(windows: Platform.isWindows);
+    return pack(
+      name,
+      Uri.file(p.join(basePath, name), windows: Platform.isWindows),
     );
   }
 
@@ -202,13 +211,7 @@ final class UriDownloadTask extends DownloadTask with _UriTaskMixin {
               if (!isValidFilename(name)) {
                 throw ArgumentError('Invalid filename: $name');
               }
-              final basePath = targetDirUri.path.endsWith('/')
-                  ? targetDirUri.path
-                  : '${targetDirUri.path}/';
-              return pack(
-                name,
-                Uri.file('$basePath$name', windows: Platform.isWindows),
-              );
+              return _packFileUri(targetDirUri, name);
             }
             return name;
           }();
