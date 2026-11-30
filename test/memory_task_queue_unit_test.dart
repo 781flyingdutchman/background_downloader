@@ -4,15 +4,18 @@ import 'package:flutter_test/flutter_test.dart';
 final class _FakeTaskQueue extends MemoryTaskQueue {
   bool nextEnqueueResult = true;
   Object? nextEnqueueError;
+  final Map<String, bool> resultById = {};
+  final Map<String, Object> errorById = {};
   final List<Task> enqueuedCalls = [];
 
   @override
   Future<bool> enqueue(Task task) async {
     enqueuedCalls.add(task);
-    if (nextEnqueueError != null) {
-      throw nextEnqueueError!;
+    final err = errorById[task.taskId] ?? nextEnqueueError;
+    if (err != null) {
+      throw err;
     }
-    return nextEnqueueResult;
+    return resultById[task.taskId] ?? nextEnqueueResult;
   }
 }
 
@@ -49,5 +52,61 @@ void main() {
     expect(queue.numActive, equals(1));
     expect(queue.numActiveWithGroup('A'), equals(0));
     expect(queue.numActiveWithGroup('B'), equals(1));
+  });
+
+  test('H11: failed or throwing enqueue rolls back counts and unblocks queue; getNextTask guards hostName', () async {
+    final queue = _FakeTaskQueue()
+      ..minInterval = Duration.zero
+      ..maxConcurrent = 1;
+
+    final errors = <Task>[];
+    final sub = queue.enqueueErrors.listen(errors.add);
+
+    final failTask = DownloadTask(
+      taskId: 'fail_enqueue',
+      url: 'https://example.com/fail.bin',
+      group: 'G',
+    );
+    final throwTask = DownloadTask(
+      taskId: 'throw_enqueue',
+      url: 'https://example.com/throw.bin',
+      group: 'G',
+    );
+    final badHostTask = DownloadTask(
+      taskId: 'bad_host',
+      url: 'https://[::1/bad',
+      group: 'G',
+    );
+    final goodTask = DownloadTask(
+      taskId: 'good_task',
+      url: 'https://example.com/good.bin',
+      group: 'G',
+    );
+
+    queue.resultById['fail_enqueue'] = false;
+    queue.errorById['throw_enqueue'] = StateError('boom');
+
+    queue.addAll([failTask, throwTask, badHostTask, goodTask]);
+    await pumpEventQueue();
+    await Future.delayed(const Duration(milliseconds: 50));
+
+    // Only badHostTask remains active; failTask and throwTask rolled back counts
+    // and badHostTask's invalid URL didn't crash getNextTask
+    expect(
+      errors.map((t) => t.taskId),
+      containsAll(['fail_enqueue', 'throw_enqueue']),
+    );
+    expect(queue.enqueued.map((t) => t.taskId), equals(['bad_host']));
+    expect(queue.numActiveWithGroup('G'), equals(1));
+
+    // Finishing badHostTask advances goodTask
+    queue.taskFinished(badHostTask);
+    await pumpEventQueue();
+    await Future.delayed(const Duration(milliseconds: 50));
+    expect(queue.enqueued.map((t) => t.taskId), equals(['good_task']));
+    expect(queue.numActiveWithGroup('G'), equals(1));
+    expect(queue.numActiveWithHostname('example.com'), equals(1));
+
+    await sub.cancel();
   });
 }

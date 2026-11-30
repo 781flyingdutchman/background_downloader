@@ -191,31 +191,40 @@ class MemoryTaskQueue implements TaskQueue {
   /// next item in the queue is enqueued, so the queue keeps going until
   /// empty, or until it cannot enqueue another task
   void advanceQueue() async {
-    if (_paused) {
+    if (_paused || !_readyForEnqueue.isCompleted) {
       return;
     }
-    if (_readyForEnqueue.isCompleted) {
-      final task = getNextTask();
-      if (task == null) {
-        return;
-      }
-      _readyForEnqueue = Completer();
-      enqueued.add(task);
-      _incrementCounts(task);
-      enqueue(task).then((success) async {
-        if (!success) {
-          _log.warning(
-            'TaskId ${task.taskId} did not enqueue successfully and will be ignored',
-          );
-          if (_enqueueErrorsStreamController.hasListener) {
-            _enqueueErrorsStreamController.add(task);
-          }
-        }
-        await Future.delayed(minInterval);
-        _readyForEnqueue.complete();
-      });
-      _readyForEnqueue.future.then((_) => advanceQueue());
+    final task = getNextTask();
+    if (task == null) {
+      return;
     }
+    _readyForEnqueue = Completer();
+    enqueued.add(task);
+    _incrementCounts(task);
+    var enqueueSucceeded = false;
+    try {
+      enqueueSucceeded = await enqueue(task);
+    } catch (e, st) {
+      _log.warning('Error enqueuing taskId ${task.taskId}: $e\n$st');
+    } finally {
+      if (!enqueueSucceeded) {
+        if (enqueued.remove(task)) {
+          _decrementCounts(task);
+        }
+        _log.warning(
+          'TaskId ${task.taskId} did not enqueue successfully and will be ignored',
+        );
+        if (_enqueueErrorsStreamController.hasListener &&
+            !_enqueueErrorsStreamController.isClosed) {
+          _enqueueErrorsStreamController.add(task);
+        }
+      }
+    }
+    await Future.delayed(minInterval);
+    if (!_readyForEnqueue.isCompleted) {
+      _readyForEnqueue.complete();
+    }
+    advanceQueue();
   }
 
   /// Get the next waiting task from the queue, or null if not available
@@ -224,20 +233,28 @@ class MemoryTaskQueue implements TaskQueue {
       return null;
     }
     final tasksThatHaveToWait = <Task>[];
-    while (waiting.isNotEmpty) {
-      final task = waiting.removeFirst();
-      if (_pausedTaskIds.contains(task.taskId)) {
+    try {
+      while (waiting.isNotEmpty) {
+        final task = waiting.removeFirst();
+        if (_pausedTaskIds.contains(task.taskId)) {
+          tasksThatHaveToWait.add(task);
+          continue;
+        }
+        int activeForHost;
+        try {
+          activeForHost = numActiveWithHostname(task.hostName);
+        } catch (_) {
+          activeForHost = 0;
+        }
+        if (activeForHost < maxConcurrentByHost &&
+            numActiveWithGroup(task.group) < maxConcurrentByGroup) {
+          return task;
+        }
         tasksThatHaveToWait.add(task);
-        continue;
       }
-      if (numActiveWithHostname(task.hostName) < maxConcurrentByHost &&
-          numActiveWithGroup(task.group) < maxConcurrentByGroup) {
-        waiting.addAll(tasksThatHaveToWait); // put back in queue
-        return task;
-      }
-      tasksThatHaveToWait.add(task);
+    } finally {
+      waiting.addAll(tasksThatHaveToWait); // put back in queue
     }
-    waiting.addAll(tasksThatHaveToWait); // put back in queue
     return null;
   }
 
