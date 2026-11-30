@@ -9,6 +9,8 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.InternalSerializationApi
 import kotlinx.serialization.Serializable
@@ -29,6 +31,7 @@ class ParallelDownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) 
     private var chunksJsonString = ""
     private var parallelTaskStatusUpdateCompleter = CompletableDeferred<TaskStatus>()
     private var lastTaskStatus = TaskStatus.enqueued
+    private val stateMutex = Mutex()
 
     override fun determineIfResume(): Boolean {
         chunksJsonString = context.getInputString(keyResumeDataData) ?: ""
@@ -73,8 +76,12 @@ class ParallelDownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) 
                             extractResponseHeaders(connection.headerFields)
                             responseStatusCode = connection.responseCode
                             extractContentType(connection.headerFields)
-                            chunks = createChunks(task, connection.headerFields)
-                            for (chunk in chunks) {
+                            val createdChunks = stateMutex.withLock {
+                                createChunks(task, connection.headerFields).also {
+                                    chunks = it
+                                }
+                            }
+                            for (chunk in createdChunks) {
                                 // Ask Dart side to enqueue the child task. Updates related to the child
                                 // will be sent to this (parent) task (the child's metaData is the parent taskId).
                                 postOnBackgroundChannel(
@@ -119,9 +126,12 @@ class ParallelDownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) 
                         // resume: reconstruct [chunks] and wait for all chunk tasks to complete.
                         // The Dart side will resume each chunk task, so we just wait for the
                         // completer to complete
-                        chunks = bdJson.decodeFromString(chunksJsonString)
-                        parallelDownloadContentLength = chunks.fold(0L) { acc, chunk ->
-                            acc + chunk.toByte - chunk.fromByte + 1
+                        val decoded = bdJson.decodeFromString<List<Chunk>>(chunksJsonString)
+                        stateMutex.withLock {
+                            chunks = decoded
+                            parallelDownloadContentLength = decoded.fold(0L) { acc, chunk ->
+                                acc + chunk.toByte - chunk.fromByte + 1
+                            }
                         }
                     }
                 }
@@ -138,10 +148,11 @@ class ParallelDownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) 
                         // 'pause' is signalled by adding the taskId to a static list
                         if (BDPlugin.pausedTaskIds.remove(task.taskId)) {
                             pauseAllChunkTasks()
+                            val chunksSnapshot = stateMutex.withLock { chunks.toList() }
                             postOnBackgroundChannel(
                                 "resumeData",
                                 task,
-                                bdJson.encodeToString<List<Chunk>>(chunks)
+                                bdJson.encodeToString<List<Chunk>>(chunksSnapshot)
                             )
                             parallelTaskStatusUpdateCompleter.complete(TaskStatus.paused)
                             break
@@ -177,8 +188,9 @@ class ParallelDownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) 
         taskException: TaskException?,
         responseBody: String?
     ) {
-        val chunk = chunks.firstOrNull { it.task.taskId == chunkTaskId }
-            ?: return // chunk is not part of this parent task
+        val chunk = stateMutex.withLock {
+            chunks.firstOrNull { it.task.taskId == chunkTaskId }
+        } ?: return // chunk is not part of this parent task
         val chunkTask = chunk.task
         // first check for fail -> retry
         if (status == TaskStatus.failed && chunkTask.retriesRemaining > 0) {
@@ -198,7 +210,7 @@ class ParallelDownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) 
                 })
         } else {
             // no retry
-            val newStatusUpdate = updateChunkStatus(chunk, status)
+            val newStatusUpdate = stateMutex.withLock { updateChunkStatus(chunk, status) }
             if (newStatusUpdate != null) {
                 when (newStatusUpdate) {
                     TaskStatus.complete -> {
@@ -236,12 +248,14 @@ class ParallelDownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) 
      * notification at the appropriate interval
      */
     suspend fun chunkProgressUpdate(chunkTaskId: String, progress: Double) {
-        val chunk = chunks.firstOrNull { it.task.taskId == chunkTaskId }
-            ?: return // chunk is not part of this parent task
         if (progress > 0 && progress < 1) {
-            val parentProgress = updateChunkProgress(chunk, progress)
+            val updateData = stateMutex.withLock {
+                val chunk = chunks.firstOrNull { it.task.taskId == chunkTaskId } ?: return@withLock null
+                Pair(updateChunkProgress(chunk, progress), parallelDownloadContentLength)
+            } ?: return
+            val (parentProgress, contentLen) = updateData
             if (shouldSendProgressUpdate(parentProgress, System.currentTimeMillis())) {
-                updateProgressAndNotify(parentProgress, parallelDownloadContentLength, task)
+                updateProgressAndNotify(parentProgress, contentLen, task)
             }
         }
     }
@@ -310,10 +324,11 @@ class ParallelDownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) 
      * Accomplished by sending list of taskIds to cancel to the NativeDownloader
      */
     suspend fun cancelAllChunkTasks() {
+        val chunkIds = stateMutex.withLock { chunks.map { it.task.taskId } }
         postOnBackgroundChannel(
             "cancelTasksWithId",
             task,
-            bdJson.encodeToString<List<String>>(chunks.map { it.task.taskId })
+            bdJson.encodeToString<List<String>>(chunkIds)
         )
     }
 
@@ -324,18 +339,20 @@ class ParallelDownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) 
      * to the NativeDownloader
      */
     private suspend fun pauseAllChunkTasks() {
-        postOnBackgroundChannel("pauseTasks", task, bdJson.encodeToString<List<Task>>(chunks.map { it.task }))
+        val chunkTasks = stateMutex.withLock { chunks.map { it.task } }
+        postOnBackgroundChannel("pauseTasks", task, bdJson.encodeToString<List<Task>>(chunkTasks))
     }
 
     /**
      * Stitch all chunks together into one file
      */
     private suspend fun stitchChunks(): TaskStatus {
+        val chunksSnapshot = stateMutex.withLock { chunks.toList() }
         return withContext(Dispatchers.IO) {
+            val outFile = File(task.filePath(context.appContext))
             try {
                 val dataBuffer = ByteArray(bufferSize)
                 var numBytes: Int
-                val outFile = File(task.filePath(context.appContext))
                 if (task.baseDirectory != BaseDirectory.root) {
                     val baseDir = baseDirPath(context.appContext, task.baseDirectory)
                         ?: throw IllegalStateException("External storage is requested but not available")
@@ -343,11 +360,12 @@ class ParallelDownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) 
                         throw SecurityException("Destination path escapes base directory: ${outFile.path}")
                     }
                 }
+                outFile.parentFile?.mkdirs()
                 if (outFile.exists()) {
                     outFile.delete()
                 }
                 FileOutputStream(outFile).use { outStream ->
-                    for (chunk in chunks.sortedBy { it.fromByte }) {
+                    for (chunk in chunksSnapshot.sortedBy { it.fromByte }) {
                         val inFile = File(chunk.task.filePath(context.appContext))
                         if (!inFile.exists()) {
                             throw java.io.FileNotFoundException("Missing chunk file: ${inFile.path}")
@@ -366,6 +384,11 @@ class ParallelDownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) 
                     outStream.flush()
                 }
             } catch (e: Exception) {
+                try {
+                    if (outFile.exists()) {
+                        outFile.delete()
+                    }
+                } catch (_: Exception) {}
                 Log.i(TAG, "Error stitching chunks: $e\n${e.stackTraceToString()}")
                 taskException = TaskException(
                     ExceptionType.fileSystem,
@@ -373,7 +396,7 @@ class ParallelDownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) 
                 )
                 return@withContext TaskStatus.failed
             } finally {
-                for (chunk in chunks) {
+                for (chunk in chunksSnapshot) {
                     try {
                         val file = File(chunk.task.filePath(context.appContext))
                         file.delete()

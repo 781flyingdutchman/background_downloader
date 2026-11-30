@@ -1,5 +1,7 @@
 package com.bbflight.background_downloader
 
+import android.app.job.JobInfo
+import android.app.job.JobScheduler
 import android.content.Context
 import android.net.NetworkCapabilities
 import android.os.Build
@@ -145,6 +147,35 @@ class RequireWiFiChange(
                             else -> {}
                         }
                     }
+                }
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 34) {
+            val jobScheduler =
+                applicationContext.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+            for (jobInfo in jobScheduler.allPendingJobs) {
+                val taskJson = jobInfo.extras.getString(TaskWorker.keyTask) ?: continue
+                try {
+                    val task = bdJson.decodeFromString<Task>(taskJson)
+                    if (task.isDownloadTask() || task.isUploadTask()) {
+                        val jobRequiresWifi =
+                            (Build.VERSION.SDK_INT >= 28 &&
+                                jobInfo.requiredNetwork?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) ||
+                                jobInfo.networkType == JobInfo.NETWORK_TYPE_UNMETERED
+                        if (BDPlugin.taskRequiresWifi(task) != jobRequiresWifi) {
+                            if (BDPlugin.activeUidtJobTaskIds.contains(task.taskId)) {
+                                if (rescheduleRunningTasks && task.isDownloadTask()) {
+                                    tasksToPause.add(task)
+                                } else if (alsoRestartUploads && task.isUploadTask()) {
+                                    tasksToCancel.add(task)
+                                }
+                            } else {
+                                tasksToCancel.add(task)
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w(BDPlugin.TAG, "Error decoding task from UIDT job during WiFi change: $e")
                 }
             }
         }

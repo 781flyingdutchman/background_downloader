@@ -14,6 +14,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlin.coroutines.coroutineContext
 
 class UIDTJobService : JobService() {
 
@@ -59,6 +60,7 @@ class UIDTJobService : JobService() {
         }
 
         jobContexts[params.jobId] = jobContext
+        BDPlugin.activeUidtJobTaskIds.add(jobContext.task.taskId)
         val job = CoroutineScope(Dispatchers.IO).launch {
             try {
                 runner.run()
@@ -67,9 +69,15 @@ class UIDTJobService : JobService() {
                 withContext(NonCancellable) {
                     NotificationService.beforeUIDTJobFinished(jobContext)
                 }
-                jobs.remove(params.jobId)
-                jobContexts.remove(params.jobId)
-                jobFinished(params, false) // retries managed internally
+                val currentJob = coroutineContext[Job]
+                if (currentJob != null) {
+                    jobs.remove(params.jobId, currentJob)
+                }
+                jobContexts.remove(params.jobId, jobContext)
+                BDPlugin.activeUidtJobTaskIds.remove(jobContext.task.taskId)
+                if (!jobContext.isStopped) {
+                    jobFinished(params, false) // retries managed internally
+                }
                 NotificationService.onUIDTJobFinished(jobContext)
             }
         }
@@ -221,8 +229,12 @@ class UIDTJobService : JobService() {
         }
 
         override fun updateEstimatedNetworkBytes(downloadBytes: Long, uploadBytes: Long) {
-            if (Build.VERSION.SDK_INT >= 34) {
-                service.updateEstimatedNetworkBytes(params, downloadBytes, uploadBytes)
+            if (Build.VERSION.SDK_INT >= 34 && !isStopped && !isFinishing) {
+                try {
+                    service.updateEstimatedNetworkBytes(params, downloadBytes, uploadBytes)
+                } catch (e: Exception) {
+                    Log.w(TaskRunner.TAG, "Could not update estimated network bytes: ${e.message}")
+                }
             }
         }
     }

@@ -129,6 +129,8 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             ConcurrentHashMap.newKeySet() // <runId> of canceled runs whose holding queue slot was released
         val startedRunIds: MutableSet<String> =
             ConcurrentHashMap.newKeySet() // <runId> of runs that release their own slot when they end
+        val activeUidtJobTaskIds: MutableSet<String> =
+            ConcurrentHashMap.newKeySet() // <taskId> of currently running UIDT jobs
         val notificationConfigJsonStrings =
             Collections.synchronizedMap(mutableMapOf<String, String>()) // by taskId
         var forceFailPostOnBackgroundChannel = false
@@ -186,6 +188,9 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             
             val prefs = PreferenceManager.getDefaultSharedPreferences(context)
             val runInForegroundFileSize = prefs.getInt(keyConfigForegroundFileSize, -1)
+            if (notificationConfigJsonString != null) {
+                notificationConfigJsonStrings[task.taskId] = notificationConfigJsonString
+            }
             // UIDT (JobScheduler) is used only if task priority is 0 (max priority),
             // notificationConfig has a running notification (required for foreground),
             // and API level is >= 34 (Upside Down Cake)
@@ -1088,6 +1093,22 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
     private suspend fun methodKillTaskWithId(call: MethodCall): Any? {
         val taskId = call.arguments as String
         withContext(defaultScope.coroutineContext) {
+            if (Build.VERSION.SDK_INT >= 34) {
+                val jobScheduler =
+                    applicationContext.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+                jobScheduler.getPendingJob(taskId.hashCode())?.let { jobInfo ->
+                    val taskJson = jobInfo.extras.getString(TaskWorker.keyTask)
+                    if (taskJson != null) {
+                        try {
+                            val task = bdJson.decodeFromString<Task>(taskJson)
+                            if (task.taskId == taskId) {
+                                jobScheduler.cancel(jobInfo.id)
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            }
             val workManager = WorkManager.getInstance(applicationContext)
             val operation = workManager.cancelAllWorkByTag("taskId=$taskId")
             try {
