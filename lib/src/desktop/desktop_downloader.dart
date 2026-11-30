@@ -82,7 +82,7 @@ final class DesktopDownloader._internal() extends BaseDownloader {
       _log.fine('Invalid url for taskId ${task.taskId} error: $e');
       return false;
     }
-    super.enqueue(task);
+    await super.enqueue(task);
     _queue.add(task);
     processStatusUpdate(TaskStatusUpdate(task, TaskStatus.enqueued));
     _advanceQueue();

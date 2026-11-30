@@ -431,18 +431,14 @@ abstract base class BaseDownloader {
     if (!enqueueSuccess) {
       log.warning('Could not enqueue taskId ${taskToEnqueue.taskId}');
       timer?.cancel();
-      awaitTasks.remove(taskToEnqueue);
-      _shortTaskStatusCallbacks.remove(task.taskId);
-      _shortTaskProgressCallbacks.remove(task.taskId);
-      _taskStatusCallbacks.remove(task.taskId);
-      _taskProgressCallbacks.remove(task.taskId);
-      return Future.value(
-        TaskStatusUpdate(
-          taskToEnqueue,
-          TaskStatus.failed,
-          TaskException('Could not enqueue taskId ${taskToEnqueue.taskId}'),
-        ),
+      clearCanResumeTask(taskToEnqueue);
+      final failedUpdate = TaskStatusUpdate(
+        taskToEnqueue,
+        TaskStatus.failed,
+        TaskException('Could not enqueue taskId ${taskToEnqueue.taskId}'),
       );
+      _awaitTaskStatusCallback(failedUpdate);
+      return taskCompleter.future;
     }
     if (timer != null) {
       taskCompleter.future.then((_) => timer?.cancel());
@@ -517,9 +513,28 @@ abstract base class BaseDownloader {
         .where((task) => task.group == group)
         .toList();
     for (final task in awaitTasksToRemove) {
-      awaitTasks.remove(task);
+      _awaitTaskStatusCallback(TaskStatusUpdate(task, TaskStatus.canceled));
     }
+    canResumeTask.removeWhere((task, completer) {
+      if (task.group == group) {
+        if (!completer.isCompleted) {
+          completer.complete(false);
+        }
+        return true;
+      }
+      return false;
+    });
     return retryCount + pausedCount + awaitTasksToRemove.length;
+  }
+
+  /// Removes any tracked [canResumeTask] entry for [task], completing an
+  /// incomplete completer with `false` so callers never hang.
+  @protected
+  void clearCanResumeTask(Task task) {
+    final completer = canResumeTask.remove(task);
+    if (completer != null && !completer.isCompleted) {
+      completer.complete(false);
+    }
   }
 
   /// Returns a list of all tasks in progress, filtered by [group] unless
@@ -1222,7 +1237,12 @@ abstract base class BaseDownloader {
         final existingRecord = await database.recordForId(task.taskId);
         if (existingRecord != null && progress != progressPaused) {
           await database.updateRecord(
-            existingRecord.copyWith(progress: progress),
+            existingRecord.copyWith(
+              progress: progress,
+              expectedFileSize: expectedFileSize > 0
+                  ? expectedFileSize
+                  : existingRecord.expectedFileSize,
+            ),
           );
         }
         return;
@@ -1239,23 +1259,24 @@ abstract base class BaseDownloader {
           .paused => progressPaused,
         };
       }
-      if (status != TaskStatus.paused) {
-        await database.updateRecord(
-          TaskRecord(task, status!, progress!, expectedFileSize, taskException),
-        );
-      } else {
-        // if paused, don't modify the stored progress
-        final existingRecord = await database.recordForId(task.taskId);
-        await database.updateRecord(
-          TaskRecord(
-            task,
-            status!,
-            existingRecord?.progress ?? 0,
-            expectedFileSize,
-            taskException,
-          ),
-        );
-      }
+      final existingRecord =
+          status == TaskStatus.paused || expectedFileSize <= 0
+          ? await database.recordForId(task.taskId)
+          : null;
+      final resolvedExpectedFileSize = expectedFileSize > 0
+          ? expectedFileSize
+          : existingRecord?.expectedFileSize ?? expectedFileSize;
+      await database.updateRecord(
+        TaskRecord(
+          task,
+          status!,
+          status == TaskStatus.paused
+              ? (existingRecord?.progress ?? 0)
+              : progress!,
+          resolvedExpectedFileSize,
+          taskException,
+        ),
+      );
     }
   }
 

@@ -252,7 +252,7 @@ void main() {
         TaskStatusUpdate(task, TaskStatus.complete),
       );
       await Future.delayed(const Duration(milliseconds: 50));
-      expect(statuses, isEmpty);
+      expect(statuses, equals([TaskStatus.failed]));
       expect(FileDownloader().downloaderForTesting.awaitTasks, isEmpty);
     });
   });
@@ -328,6 +328,75 @@ void main() {
       expect(config?.complete, isNull);
       expect(config?.error?.body, equals('Download failed'));
       expect(config?.progressBar, isTrue);
+    });
+  });
+
+  group('H12: expectedFileSize, reset, Batch failure, canResumeTask', () {
+    test(
+      'preserves expectedFileSize across progress and final status DB updates',
+      () async {
+        await FileDownloader().trackTasks(markDownloadedComplete: false);
+        final downloader = FileDownloader().downloaderForTesting;
+        final task = DownloadTask(
+          taskId: 'h12_size_task',
+          url: 'https://example.com/sized.bin',
+          updates: Updates.statusAndProgress,
+        );
+        downloader.processStatusUpdate(
+          TaskStatusUpdate(task, TaskStatus.running),
+        );
+        downloader.processProgressUpdate(TaskProgressUpdate(task, 0.5, 4096));
+        downloader.processStatusUpdate(
+          TaskStatusUpdate(task, TaskStatus.complete),
+        );
+        await downloader.flushDatabaseUpdates();
+        final record = await FileDownloader().database.recordForId(task.taskId);
+        expect(record?.expectedFileSize, equals(4096));
+      },
+    );
+
+    test('reset completes awaitTasks completers with canceled and clears callbacks', () async {
+      final task = DownloadTask(
+        taskId: 'h12_reset_task',
+        url: 'https://example.com/reset.bin',
+        group: 'h12_reset_group',
+        allowPause: true,
+      );
+      final statuses = <TaskStatus>[];
+      final future = FileDownloader().download(task, onStatus: statuses.add);
+      await Future.delayed(const Duration(milliseconds: 30));
+      await FileDownloader().reset(group: 'h12_reset_group');
+      final result = await future.timeout(const Duration(seconds: 2));
+      expect(result.status, equals(TaskStatus.canceled));
+      expect(statuses, equals([TaskStatus.canceled]));
+      expect(FileDownloader().downloaderForTesting.awaitTasks, isEmpty);
+      expect(
+        FileDownloader().downloaderForTesting.canResumeTask.containsKey(task),
+        isFalse,
+      );
+    });
+
+    test('downloadBatch counts enqueue failures in batch results and clears canResumeTask', () async {
+      enqueueResult = false;
+      final task = DownloadTask(
+        taskId: 'h12_batch_fail',
+        url: 'https://example.com/batch_fail.bin',
+        allowPause: true,
+      );
+      final progressCalls = <(int, int)>[];
+      final batch = await FileDownloader().downloadBatch(
+        [task],
+        batchProgressCallback: (succeeded, failed) {
+          progressCalls.add((succeeded, failed));
+        },
+      );
+      expect(batch.numFailed, equals(1));
+      expect(batch.numSucceeded, equals(0));
+      expect(progressCalls, contains((0, 1)));
+      expect(
+        FileDownloader().downloaderForTesting.canResumeTask.containsKey(task),
+        isFalse,
+      );
     });
   });
 }
