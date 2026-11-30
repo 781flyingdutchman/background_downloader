@@ -153,10 +153,17 @@ base class Request {
   /// Returns the cookie header appropriate for this [Request],
   /// taken from the [cookies] list.
   ///
-  /// [cookies] can be a `List<Cookie>` or the 'Set-Cookie' header value
+  /// [cookies] can be a `http.Response`, a `List<Cookie>`, or the `'Set-Cookie'`
+  /// header value.
   ///
-  /// The returned map is the 'Cookie:' header, with the
-  /// value=name; value2=name2 as the value.
+  /// Note: In `dart:io`, a [Cookie] parsed from a `Set-Cookie` header without an
+  /// explicit `Domain` attribute has `cookie.domain == null` and does not record
+  /// its origin host. Because no origin host is stored on [Cookie], cookies with
+  /// `domain == null` will match any [url] host; only pass cookies that
+  /// originated from (or are intended for) the target [url]'s host.
+  ///
+  /// The returned map is the `'Cookie:'` header, with
+  /// `name=value; name2=value2` as the value.
   static Map<String, String> cookieHeader(dynamic cookies, String url) {
     final Uri uri;
     try {
@@ -180,10 +187,8 @@ base class Request {
       (cookie) =>
           (cookie.maxAge == null || cookie.maxAge! > 0) &&
           (cookie.domain == null ||
-              uri.host.endsWith(cookie.domain!) ||
-              (cookie.domain!.startsWith('.') &&
-                  uri.host == cookie.domain!.substring(1))) &&
-          (cookie.path == null || path.startsWith(cookie.path!)) &&
+              _matchesCookieDomain(uri.host, cookie.domain!)) &&
+          (cookie.path == null || _matchesCookiePath(path, cookie.path!)) &&
           (cookie.expires == null || cookie.expires!.isAfter(DateTime.now())) &&
           (!cookie.secure || uri.scheme == 'https'),
     );
@@ -192,6 +197,26 @@ base class Request {
         .join('; ');
     return cookieHeaderValue.isNotEmpty ? {'Cookie': cookieHeaderValue} : {};
   }
+
+  /// RFC 6265 §5.1.3 domain matching (exact host match or label-bounded suffix
+  /// match on non-IP hostnames, case-insensitive).
+  static bool _matchesCookieDomain(String requestHost, String cookieDomain) {
+    final host = requestHost.toLowerCase();
+    final domain = cookieDomain.startsWith('.')
+        ? cookieDomain.substring(1).toLowerCase()
+        : cookieDomain.toLowerCase();
+    if (domain.isEmpty || host.isEmpty) {
+      return false;
+    }
+    final isIp = InternetAddress.tryParse(host) != null;
+    return host == domain || (!isIp && host.endsWith('.$domain'));
+  }
+
+  /// RFC 6265 §5.1.4 path matching (exact path match or `/` segment boundary).
+  static bool _matchesCookiePath(String requestPath, String cookiePath) =>
+      requestPath == cookiePath ||
+      (cookiePath.endsWith('/') && requestPath.startsWith(cookiePath)) ||
+      requestPath.startsWith('$cookiePath/');
 
   /// Returns a list of Cookies extracted from the [setCookie] string,
   /// which is the value of the 'Set-Cookie' header of a server response

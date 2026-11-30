@@ -467,4 +467,47 @@ void main() {
       }
     });
   });
+
+  group('SEC-06: RFC 6265 Cookie Domain & Path Matching', () {
+    test('cookieHeader blocks lookalike suffix domains, IP suffixes, and sibling path prefixes', () {
+      final cDomain = Cookie('sid', 'secret')..domain = 'example.com';
+      expect(
+        Request.cookieHeader([cDomain], 'https://evilexample.com/'),
+        isEmpty,
+      );
+      expect(
+        Request.cookieHeader([cDomain], 'https://phishing-example.com/'),
+        isEmpty,
+      );
+      expect(
+        Request.cookieHeader([cDomain], 'https://example.com/'),
+        equals({'Cookie': 'sid=secret'}),
+      );
+      expect(
+        Request.cookieHeader([cDomain], 'https://Sub.Example.COM/'),
+        equals({'Cookie': 'sid=secret'}),
+      );
+
+      final cIp = Cookie('ip', '1')..domain = '0.0.1';
+      expect(Request.cookieHeader([cIp], 'https://127.0.0.1/'), isEmpty);
+
+      final cPath = Cookie('admin', 'token')..path = '/admin';
+      expect(
+        Request.cookieHeader([cPath], 'https://example.com/admin-public'),
+        isEmpty,
+      );
+      expect(
+        Request.cookieHeader([cPath], 'https://example.com/administrator'),
+        isEmpty,
+      );
+      expect(
+        Request.cookieHeader([cPath], 'https://example.com/admin'),
+        equals({'Cookie': 'admin=token'}),
+      );
+      expect(
+        Request.cookieHeader([cPath], 'https://example.com/admin/users'),
+        equals({'Cookie': 'admin=token'}),
+      );
+    });
+  });
 }
