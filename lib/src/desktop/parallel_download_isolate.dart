@@ -5,6 +5,7 @@ import 'dart:isolate';
 import 'dart:math';
 
 import 'package:collection/collection.dart';
+import 'package:path/path.dart' as p;
 
 import '../chunk.dart';
 import '../exceptions.dart';
@@ -64,12 +65,20 @@ Future<void> doParallelDownloadTask(
   SendPort sendPort,
 ) async {
   parentTask = task;
+  if (isCanceled) {
+    await processStatusUpdateInIsolate(task, TaskStatus.canceled, sendPort);
+    return;
+  }
   if (!isResume) {
     try {
       // start the download by creating [Chunk]s and enqueuing chunk tasks
       final response = await DesktopDownloader.httpClientForUrl(task.url)
           .head(Uri.parse(task.url), headers: task.headers)
           .timeout(requestTimeout);
+      if (isCanceled) {
+        await processStatusUpdateInIsolate(task, TaskStatus.canceled, sendPort);
+        return;
+      }
       responseHeaders = response.headers;
       responseStatusCode = response.statusCode;
       if ([200, 201, 202, 203, 204, 205, 206].contains(response.statusCode)) {
@@ -123,7 +132,7 @@ Future<void> doParallelDownloadTask(
       await processStatusUpdateInIsolate(task, TaskStatus.failed, sendPort);
     }
   } else {
-    // resume: reconstruct [chunks] and wait for all chunk tasks to complete
+    // resume: reconstruct [chunks], resume unfinished chunks, and wait for completion
     chunks = List.from(
       jsonDecode(resumeData!.data, reviver: Chunk.listReviver),
     );
@@ -132,6 +141,25 @@ Future<void> doParallelDownloadTask(
       (previousValue, chunk) =>
           previousValue + chunk.toByte - chunk.fromByte + 1,
     );
+    if (chunks.every((chunk) => chunk.status == TaskStatus.complete)) {
+      final result = await stitchChunks();
+      _completeParallelTask(
+        TaskStatusUpdate(
+          task,
+          result,
+          null,
+          responseBody,
+          responseHeaders,
+          responseStatusCode,
+        ),
+      );
+    } else {
+      for (final chunk in chunks) {
+        if (chunk.status != TaskStatus.complete) {
+          sendPort.send(('resumeChild', chunk));
+        }
+      }
+    }
     final statusUpdate = await parallelTaskStatusUpdateCompleter.future;
     await processStatusUpdateInIsolate(task, statusUpdate.status, sendPort);
   }
@@ -166,7 +194,7 @@ Future<void> chunkStatusUpdate(
     switch (newStatusUpdate) {
       case TaskStatus.complete:
         final result = await stitchChunks();
-        parallelTaskStatusUpdateCompleter.complete(
+        _completeParallelTask(
           TaskStatusUpdate(
             task,
             result,
@@ -181,7 +209,7 @@ Future<void> chunkStatusUpdate(
         taskException = update.exception;
         responseBody = update.responseBody;
         cancelAllChunkTasks(sendPort);
-        parallelTaskStatusUpdateCompleter.complete(
+        _completeParallelTask(
           TaskStatusUpdate(
             task,
             TaskStatus.failed,
@@ -195,7 +223,7 @@ Future<void> chunkStatusUpdate(
       case TaskStatus.notFound:
         responseBody = update.responseBody;
         cancelAllChunkTasks(sendPort);
-        parallelTaskStatusUpdateCompleter.complete(
+        _completeParallelTask(
           TaskStatusUpdate(
             task,
             TaskStatus.notFound,
@@ -317,12 +345,17 @@ double parentTaskProgress() {
   return avgProgress;
 }
 
+void _completeParallelTask(TaskStatusUpdate update) {
+  if (!parallelTaskStatusUpdateCompleter.isCompleted) {
+    lastTaskStatus = update.status;
+    parallelTaskStatusUpdateCompleter.complete(update);
+  }
+}
+
 /// Cancel this [ParallelDownloadTask]
 void cancelParallelDownloadTask(ParallelDownloadTask task, SendPort sendPort) {
   cancelAllChunkTasks(sendPort);
-  parallelTaskStatusUpdateCompleter.complete(
-    TaskStatusUpdate(task, TaskStatus.canceled),
-  );
+  _completeParallelTask(TaskStatusUpdate(task, TaskStatus.canceled));
 }
 
 /// Cancel the tasks associated with each chunk
@@ -348,9 +381,7 @@ void cancelAllChunkTasks(SendPort sendPort) {
 void pauseParallelDownloadTask(ParallelDownloadTask task, SendPort sendPort) {
   pauseAllChunkTasks(sendPort);
   sendPort.send(('resumeData', jsonEncode(chunks), -1, null));
-  parallelTaskStatusUpdateCompleter.complete(
-    TaskStatusUpdate(task, TaskStatus.paused),
-  );
+  _completeParallelTask(TaskStatusUpdate(task, TaskStatus.paused));
 }
 
 /// Pause the tasks associated with each chunk
@@ -364,11 +395,13 @@ void pauseAllChunkTasks(SendPort sendPort) {
 /// Stitch all chunks together into one file, per the [parentTask]
 Future<TaskStatus> stitchChunks() async {
   IOSink? outStream;
-  StreamSubscription? subscription;
+  File? outFile;
+  var completed = false;
   try {
     final destPath = await parentTask.filePath();
     await verifyTaskDestinationPath(parentTask, destPath);
-    final outFile = File(destPath);
+    await Directory(p.dirname(destPath)).create(recursive: true);
+    outFile = File(destPath);
     if (await outFile.exists()) {
       await outFile.delete();
     }
@@ -378,34 +411,26 @@ Future<TaskStatus> stitchChunks() async {
       if (!await inFile.exists()) {
         throw const FileSystemException('Missing chunk file');
       }
-      final inStream = inFile.openRead();
-      final doneCompleter = Completer<bool>();
-      subscription = inStream.listen(
-        (bytes) {
-          outStream?.add(bytes);
-        },
-        onDone: () => doneCompleter.complete(true),
-        onError: (error) {
-          logError(parentTask, e.toString());
-          setTaskError(error);
-          doneCompleter.complete(false);
-        },
-      );
-      final success = await doneCompleter.future;
-      if (!success) {
-        return TaskStatus.failed;
-      }
-      subscription.cancel();
+      await outStream.addStream(inFile.openRead());
       await inFile.delete();
     }
     await outStream.flush();
+    completed = true;
   } catch (e) {
     logError(parentTask, e.toString());
     setTaskError(e);
     return TaskStatus.failed;
   } finally {
     await outStream?.close();
-    subscription?.cancel();
+    if (!completed && outFile != null) {
+      try {
+        if (await outFile.exists()) {
+          await outFile.delete();
+        }
+      } on FileSystemException {
+        // ignore
+      }
+    }
     for (final chunk in chunks) {
       try {
         final file = File(await chunk.task.filePath());

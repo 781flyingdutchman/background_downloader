@@ -25,6 +25,10 @@ Future<void> doDataTask(
     request.body = task.post!;
   }
   var resultStatus = TaskStatus.failed;
+  if (isCanceled) {
+    await processStatusUpdateInIsolate(task, TaskStatus.canceled, sendPort);
+    return;
+  }
   try {
     final response = await client.send(request).timeout(requestTimeout);
     if (!isCanceled) {

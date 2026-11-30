@@ -32,6 +32,7 @@ var bytesTotalAtLastProgressUpdate = 0;
 var networkSpeed = 0.0; // in MB/s
 var isPaused = false;
 var isCanceled = false;
+final cancelCompleter = Completer<void>();
 
 // additional parameters for final TaskStatusUpdate
 TaskException? taskException;
@@ -169,6 +170,9 @@ Future<void> listenToIncomingMessages(
     switch (message) {
       case 'cancel':
         isCanceled = true; // checked in loop elsewhere
+        if (!cancelCompleter.isCompleted) {
+          cancelCompleter.complete();
+        }
         if (task is ParallelDownloadTask) {
           cancelParallelDownloadTask(task, sendPort);
         }

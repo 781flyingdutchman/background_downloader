@@ -25,6 +25,10 @@ Future<void> doUploadTask(
   SendPort sendPort, {
   Duration requestTimeout = const Duration(seconds: 60),
 }) async {
+  if (isCanceled) {
+    await processStatusUpdateInIsolate(task, TaskStatus.canceled, sendPort);
+    return;
+  }
   final (updatedTask, resultStatus) = task.post == 'binary'
       ? await binaryUpload(task, sendPort, requestTimeout: requestTimeout)
       : await multipartUpload(task, sendPort, requestTimeout: requestTimeout);
@@ -182,20 +186,26 @@ Future<(Task, TaskStatus)> binaryUpload(
       // cancellation overrides other results
       resultStatus = TaskStatus.canceled;
     } else {
-      await requestCompleter.future.timeout(
-        requestTimeout,
-      ); // wait for request to complete
-      resultStatus = _resolveUploadResult(
-        transferBytesResult: transferBytesResult,
-        responseError: responseError,
-        statusCode: responseStatusCode,
-        responseBodyText: responseBody,
-        reasonPhrase: responseReasonPhrase,
-      );
+      await _waitForRequestOrCancel(requestCompleter.future, requestTimeout);
+      if (isCanceled) {
+        resultStatus = TaskStatus.canceled;
+      } else {
+        resultStatus = _resolveUploadResult(
+          transferBytesResult: transferBytesResult,
+          responseError: responseError,
+          statusCode: responseStatusCode,
+          responseBodyText: responseBody,
+          reasonPhrase: responseReasonPhrase,
+        );
+      }
     }
   } catch (e) {
     resultStatus = TaskStatus.failed;
     setTaskError(e);
+  }
+  if (isCanceled) {
+    // cancellation overrides other results
+    resultStatus = TaskStatus.canceled;
   }
   return (task, resultStatus);
 }
@@ -389,16 +399,23 @@ Future<(Task, TaskStatus)> multipartUpload(
     if (!requestCompleter.isCompleted) {
       unawaited(request.sink.close().catchError((_) {}));
     }
-    await requestCompleter.future.timeout(
-      requestTimeout,
-    ); // wait for request to complete
-    resultStatus = _resolveUploadResult(
-      transferBytesResult: transferBytesResult,
-      responseError: responseError,
-      statusCode: responseStatusCode,
-      responseBodyText: responseBody,
-      reasonPhrase: responseReasonPhrase,
-    );
+    if (isCanceled) {
+      // cancellation overrides other results
+      resultStatus = TaskStatus.canceled;
+    } else {
+      await _waitForRequestOrCancel(requestCompleter.future, requestTimeout);
+      if (isCanceled) {
+        resultStatus = TaskStatus.canceled;
+      } else {
+        resultStatus = _resolveUploadResult(
+          transferBytesResult: transferBytesResult,
+          responseError: responseError,
+          statusCode: responseStatusCode,
+          responseBodyText: responseBody,
+          reasonPhrase: responseReasonPhrase,
+        );
+      }
+    }
   } catch (e) {
     resultStatus = TaskStatus.failed;
     setTaskError(e);
@@ -408,6 +425,47 @@ Future<(Task, TaskStatus)> multipartUpload(
     resultStatus = TaskStatus.canceled;
   }
   return (task, resultStatus);
+}
+
+/// Waits for [requestFuture] to complete up to [timeout], or returns early if
+/// [cancelCompleter] fires. Always cancels the timer to avoid dangling timers
+/// or unhandled [TimeoutException]s after cancellation.
+Future<void> _waitForRequestOrCancel(
+  Future<void> requestFuture,
+  Duration timeout,
+) async {
+  final done = Completer<void>();
+  final timer = Timer(timeout, () {
+    if (!done.isCompleted) {
+      done.completeError(TimeoutException('Request timed out', timeout));
+    }
+  });
+  unawaited(
+    requestFuture.then(
+      (_) {
+        if (!done.isCompleted) {
+          done.complete();
+        }
+      },
+      onError: (Object e, StackTrace st) {
+        if (!done.isCompleted) {
+          done.completeError(e, st);
+        }
+      },
+    ),
+  );
+  unawaited(
+    cancelCompleter.future.then((_) {
+      if (!done.isCompleted) {
+        done.complete();
+      }
+    }),
+  );
+  try {
+    await done.future;
+  } finally {
+    timer.cancel();
+  }
 }
 
 /// Resolves the final upload [TaskStatus] and populates [taskException] once

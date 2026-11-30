@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -6,20 +7,91 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-/// Storage that throws when retrieving resume data for [failingTaskId]
-class ThrowingStorage extends LocalStorePersistentStorage {
+/// In-memory storage that avoids spawning LocalStore background isolates in
+/// `flutter_tester` and throws when retrieving resume data for [failingTaskId].
+class ThrowingStorage implements PersistentStorage {
   static const failingTaskId = 'storage_failure';
+
+  final Map<String, TaskRecord> _records = {};
+  final Map<String, Task> _paused = {};
+  final Map<String, ResumeData> _resume = {};
+
+  @override
+  (String, int) get currentDatabaseVersion => ('Test', 1);
+
+  @override
+  Future<(String, int)> get storedDatabaseVersion async => ('Test', 1);
+
+  @override
+  Future<void> initialize() async {}
+
+  @override
+  Future<void> storeTaskRecord(TaskRecord record) async {
+    _records[record.taskId] = record;
+  }
+
+  @override
+  Future<TaskRecord?> retrieveTaskRecord(String taskId) async =>
+      _records[taskId];
+
+  @override
+  Future<List<TaskRecord>> retrieveAllTaskRecords() async =>
+      _records.values.toList();
+
+  @override
+  Future<void> removeTaskRecord(String? taskId) async {
+    if (taskId == null) {
+      _records.clear();
+    } else {
+      _records.remove(taskId);
+    }
+  }
+
+  @override
+  Future<void> storePausedTask(Task task) async {
+    _paused[task.taskId] = task;
+  }
+
+  @override
+  Future<Task?> retrievePausedTask(String taskId) async => _paused[taskId];
+
+  @override
+  Future<List<Task>> retrieveAllPausedTasks() async => _paused.values.toList();
+
+  @override
+  Future<void> removePausedTask(String? taskId) async {
+    if (taskId == null) {
+      _paused.clear();
+    } else {
+      _paused.remove(taskId);
+    }
+  }
+
+  @override
+  Future<void> storeResumeData(ResumeData resumeData) async {
+    _resume[resumeData.taskId] = resumeData;
+  }
 
   @override
   Future<ResumeData?> retrieveResumeData(String taskId) async {
     if (taskId == failingTaskId) {
       throw StateError('Storage failure');
     }
-    return null;
+    return _resume[taskId];
   }
 
   @override
-  Future<void> removeResumeData(String? taskId) async {}
+  Future<List<ResumeData>> retrieveAllResumeData() async =>
+      _resume.values.toList();
+
+  @override
+  Future<void> removeResumeData(String? taskId) async {
+    if (taskId == null) {
+      _resume.clear();
+    } else {
+      _resume.remove(taskId);
+    }
+  }
 }
 
 @pragma('vm:entry-point')
@@ -59,6 +131,9 @@ void main() {
       const MethodChannel('dev.fluttercommunity.plus/connectivity'),
       (MethodCall call) async => ['wifi'],
     );
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    FileDownloader(persistentStorage: ThrowingStorage());
+    debugDefaultTargetPlatformOverride = null;
   });
 
   test(
@@ -66,7 +141,6 @@ void main() {
     () async {
       debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
       try {
-        FileDownloader(persistentStorage: ThrowingStorage());
         await FileDownloader().configure(
           globalConfig: (Config.holdingQueue, (1, null, null)),
         );
@@ -269,6 +343,40 @@ void main() {
       await FileDownloader().configure(
         globalConfig: (Config.holdingQueue, (10, null, null)),
       );
+      await serverSub.cancel();
+      await server.close(force: true);
+      await tempDir.delete(recursive: true);
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
+  test('H4: canceling multipartUpload returns canceled immediately without waiting for requestTimeout', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    final tempDir = await Directory.systemTemp.createTemp('bgd_h4_cancel_');
+    File('${tempDir.path}/h4.bin').writeAsBytesSync(List<int>.filled(64, 9));
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final holdCompleter = Completer<void>();
+    final serverSub = server.listen((request) async {
+      // Hold connection open without responding until test cleanup
+      await holdCompleter.future;
+      try {
+        await request.response.close();
+      } catch (_) {}
+    });
+    try {
+      final task = UploadTask(
+        url: 'http://127.0.0.1:${server.port}/slow-multi',
+        directory: tempDir.path,
+        baseDirectory: BaseDirectory.root,
+        filename: 'h4.bin',
+      );
+      final future = FileDownloader().upload(task);
+      await Future.delayed(const Duration(milliseconds: 100));
+      await FileDownloader().cancelTaskWithId(task.taskId);
+      final result = await future.timeout(const Duration(seconds: 3));
+      expect(result.status, equals(TaskStatus.canceled));
+    } finally {
+      if (!holdCompleter.isCompleted) holdCompleter.complete();
       await serverSub.cancel();
       await server.close(force: true);
       await tempDir.delete(recursive: true);

@@ -331,6 +331,17 @@ final class DesktopDownloader._internal() extends BaseDownloader {
             await FileDownloader().enqueue(childTask);
 
           // from [ParallelDownloadTask]
+          case ('resumeChild', final Chunk chunk):
+            final childTask = chunk.task;
+            final resumed =
+                (await getResumeData(childTask.taskId) != null &&
+                    await FileDownloader().resume(childTask)) ||
+                await FileDownloader().enqueue(childTask);
+            if (!resumed) {
+              await FileDownloader().cancelTaskWithId(task.taskId);
+            }
+
+          // from [ParallelDownloadTask]
           case ('cancelTasksWithId', final List<String> taskIds):
             await FileDownloader().cancelTasksWithIds(taskIds);
 
@@ -500,16 +511,7 @@ final class DesktopDownloader._internal() extends BaseDownloader {
             )
           : task;
       _resume.add(task);
-      if (await enqueue(task)) {
-        if (task is ParallelDownloadTask) {
-          final resumeData = await getResumeData(task.taskId);
-          if (resumeData == null) {
-            return false;
-          }
-          return resumeChunkTasks(task, resumeData);
-        }
-        return true;
-      }
+      return enqueue(task);
     }
     return false;
   }

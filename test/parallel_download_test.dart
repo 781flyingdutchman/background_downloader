@@ -1,11 +1,15 @@
 // ignore_for_file: avoid_print, empty_catches
 
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:isolate';
 
 import 'package:background_downloader/background_downloader.dart';
 import 'package:background_downloader/src/base_downloader.dart';
 import 'package:background_downloader/src/chunk.dart';
 import 'package:background_downloader/src/desktop/parallel_download_isolate.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 const urlWithContentLength =
@@ -210,4 +214,69 @@ void main() {
       expect(chunks[i].progress, equals(decodedChunks[i].progress));
     }
   });
+
+  test('H4: stitchChunks creates missing parent directories and cleans up on error', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final tempDir = await Directory.systemTemp.createTemp('bgd_h4_stitch_');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+          const MethodChannel('plugins.flutter.io/path_provider'),
+          (MethodCall call) async => tempDir.path,
+        );
+    try {
+      final nestedDestDir = '${tempDir.path}/nested/output';
+      final task = ParallelDownloadTask(
+        url: urlWithContentLength,
+        baseDirectory: BaseDirectory.root,
+        directory: nestedDestDir,
+        filename: 'stitched.bin',
+        chunks: 2,
+      );
+      parentTask = task;
+      chunks = createChunks(task, {
+        'content-length': '10',
+        'accept-ranges': 'bytes',
+      });
+      await File(await chunks[0].task.filePath()).writeAsBytes([1, 2, 3, 4, 5]);
+      await File(await chunks[1].task.filePath())
+          .writeAsBytes([6, 7, 8, 9, 10]);
+
+      final result = await stitchChunks();
+      expect(result, equals(TaskStatus.complete));
+      final outFile = File(await task.filePath());
+      expect(outFile.existsSync(), isTrue);
+      expect(
+        outFile.readAsBytesSync(),
+        equals([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+      );
+
+      // Missing second chunk fails and deletes partial outFile
+      await File(await chunks[0].task.filePath()).writeAsBytes([1, 2, 3]);
+      final failResult = await stitchChunks();
+      expect(failResult, equals(TaskStatus.failed));
+      expect(outFile.existsSync(), isFalse);
+    } finally {
+      await tempDir.delete(recursive: true);
+    }
+  });
+
+  test(
+    'H4: repeated cancel/pause/status updates do not double-complete completer',
+    () {
+      final task = ParallelDownloadTask(url: urlWithContentLength, chunks: 2);
+      parentTask = task;
+      lastTaskStatus = TaskStatus.running;
+      parallelTaskStatusUpdateCompleter = Completer<TaskStatusUpdate>();
+      chunks = createChunks(task, {
+        'content-length': '100',
+        'accept-ranges': 'bytes',
+      });
+      final rp = ReceivePort();
+      cancelParallelDownloadTask(task, rp.sendPort);
+      cancelParallelDownloadTask(task, rp.sendPort);
+      pauseParallelDownloadTask(task, rp.sendPort);
+      rp.close();
+      expect(parallelTaskStatusUpdateCompleter.isCompleted, isTrue);
+    },
+  );
 }

@@ -87,6 +87,14 @@ Future<void> doDownloadTask(
       request.body = post;
   }
   var resultStatus = TaskStatus.failed;
+  if (isCanceled) {
+    await processStatusUpdateInIsolate(
+      downloadTask,
+      TaskStatus.canceled,
+      sendPort,
+    );
+    return;
+  }
   try {
     final response = await client.send(request).timeout(requestTimeout);
     if (!isCanceled) {
