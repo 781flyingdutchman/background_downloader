@@ -18,15 +18,18 @@ show for the `running` notification, next to the 'Cancel' button. To open the do
 when the user taps the `complete` notification, add `tapOpensFile: true` to your call to
 `configureNotification`
 
-There are four possible substitutions of the text in the `title` or `body` of a `TaskNotification`:
-* {filename} is replaced with the `filename` field of the `Task`
-* {displayName} is replaced with the `displayName` field of the `Task`
-* {progress} is substituted by a progress percentage, or '--%' if progress is unknown
-* {metadata} is substituted by the `metaData` field of the `Task`
+The following substitution tokens can be used in the `title` or `body` of a `TaskNotification`:
+* `{filename}` is replaced with the `filename` field of the `Task`
+* `{displayName}` is replaced with the `displayName` field of the `Task`
+* `{progress}` is substituted by a progress percentage (`XX%`), or `""` (empty string) if progress is unknown
+* `{metadata}` is substituted by the `metaData` field of the `Task`
+* `{networkSpeed}` is substituted by the current network speed (e.g. `1.2 MB/s`), or `--` if unknown
+* `{timeRemaining}` is substituted by the estimated time remaining (`HH:MM:SS` or `MM:SS`), or `--:--` if unknown
+* For group notifications (`groupNotificationId`): `{numFinished}`, `{numFailed}`, and `{numTotal}` are substituted with the counts of finished, failed, and total tasks in the group
 
 Notifications on iOS follow Apple's [guidelines](https://developer.apple.com/design/human-interface-guidelines/components/system-experiences/notifications/), notably:
-* No progress bar is shown, and the {progress} substitution always substitutes to an empty string. In other words: only a single `running` notification is shown and it is not updated until the download/upload state changes
-* When the app is in the foreground, on iOS 14 and above the notification will not be shown but will appear in the NotificationCenter. On older iOS versions the notification will be shown also in the foreground. Apple suggests showing progress and download/upload controls within the app when it is in the foreground
+* No progress bar is shown. For individual task notifications, `{progress}` substitutes to an empty string (`""`) — only a single `running` notification is shown and it is not updated until the download/upload state changes. For group notifications, `{progress}` substitutes to the group's percentage (`XX%`)
+* When the app is in the foreground on iOS, the notification will not be shown as a banner/alert but will appear in NotificationCenter. Apple suggests showing progress and download/upload controls within the app when it is in the foreground
 
 No notifications will be generated:
 * On desktop platforms, as there is no true background mode, and progress updates and indicators can be shown within the app
@@ -60,7 +63,7 @@ await FileDownloader().enqueue(DownloadTask(
             group: 'bunchOfFiles'));
 ```
 
-All tasks in group `bunchOfFiles` will now use the notification group configuration with ID `myNotificationGroup`. Any other task that uses a configuration with `groupNotificationId` set to 'myGroupNotification' will also be added to that group notification. Notification tap detection is not implemented for notification groups.
+All tasks in group `bunchOfFiles` will now use the notification group configuration with ID `myGroupNotification`. Any other task that uses a configuration with `groupNotificationId` set to 'myGroupNotification' will also be added to that group notification. Notification tap detection is not implemented for notification groups.
 
 __On iOS__: If your `running` group notification contains a dynamic item (such as `{numFinished}` in the example above) then a new notification will be issued every time the notification message changes (different from Android, where the existing notification is updated so does not trigger a new one).
 

@@ -72,7 +72,7 @@ Instead of listening to the `updates` stream you can register a callback for sta
 ```dart
 // define callbacks
 void taskStatusCallback(TaskStatusUpdate update) {
-  print('taskStatusCallback for ${update.task) with status ${update.status}');
+  print('taskStatusCallback for ${update.task} with status ${update.status}');
 }
 
 void taskProgressCallback(TaskProgressUpdate update) {
@@ -129,20 +129,20 @@ A SQLite implementation is available in the [background_downloader_sql](https://
 
 ### Automated database cleanup
 
-When starting the downloader with `FileDownloader().start(autoCleanDatabase: true)`, the database is automatically cleaned up on launch (removing old completed/failed task records based on retention limits) to prevent the database from growing indefinitely. 
+When starting the downloader with `FileDownloader().start(autoCleanDatabase: true)`, the database is automatically cleaned up on launch (removing the oldest records based on retention limits, regardless of task status) to prevent the database from growing indefinitely. 
 
 > [!TIP]
 > **Always use `autoCleanDatabase: true`**: While `autoCleanDatabase` defaults to `false` solely to preserve backward compatibility for legacy workflows, calling `FileDownloader().start(autoCleanDatabase: true)` is typically recommended for all apps.
 
-You can also manually call `FileDownloader().database.cleanUp()`. The `cleanUp()` method takes optional parameters `maxAge` (defaults to 10 days) and `maxRecordCount` (defaults to 500 records). If the database exceeds these limits, the oldest records are removed.
+You can also manually call `FileDownloader().database.cleanUp()`. The `cleanUp()` method takes optional parameters `maxAge`, `maxRecordCount`, and `autoClean` (defaults to `true`, which automatically re-runs cleanup every 100 database updates). When both `maxAge` and `maxRecordCount` are `null`, they default to 10 days and 500 records respectively. Records are sorted by `creationTime`, and any exceeding the configured limits are removed regardless of status.
 
 ## Advanced: What `start()` does
 
 The `FileDownloader().start()` method is a convenience method that calls several others to initialize the downloader and ensure it is ready to handle background tasks. Specifically, it:
 
-1.  **Tracks tasks**: Calls `FileDownloader().trackTasks()` to enable database tracking (if `doTrackTasks` is true, which is the default).
-2.  **Resumes from background**: Calls `FileDownloader().resumeFromBackground()` to process any events that happened while the app was suspended.
-3.  **Reschedules killed tasks**: Calls `FileDownloader().rescheduleKilledTasks()` to retry tasks that may have been lost if the app was killed by the OS (if `doRescheduleKilledTasks` is true, which is the default).
-4.  **Database cleanup**: Calls `FileDownloader().database.cleanUp()` to remove old records (if `autoCleanDatabase` is true, which is recommended; default is `false` for backwards compatibility).
+1.  **Tracks tasks**: Calls `FileDownloader().trackTasks()` to enable database tracking (if `doTrackTasks` is true, which is the default), and rehydrates `transfers` via `transfers.rehydrateFromDatabase()`.
+2.  **Reschedules killed tasks**: If both `doTrackTasks` and `doRescheduleKilledTasks` are true (both default to `true`), schedules `FileDownloader().rescheduleKilledTasks()` after a 5-second delay to retry tasks that may have been lost if the app was killed by the OS.
+3.  **Resumes from background**: Calls `FileDownloader().resumeFromBackground()` to process any events that happened while the app was suspended.
+4.  **Database cleanup**: Calls `FileDownloader().database.cleanUp()` to purge old or excess records (if `autoCleanDatabase` is true, which is recommended; default is `false` for backwards compatibility).
 
 If you want more control, you can call these methods individually instead of calling `start()`.

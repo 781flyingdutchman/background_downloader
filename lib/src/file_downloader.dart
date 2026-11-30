@@ -164,7 +164,7 @@ interface class FileDownloader {
   /// which is empty if OK, 'not implemented' if the item could not be recognized and
   /// processed, or may contain other error/warning information
   ///
-  /// Please see [CONFIG.md](https://github.com/781flyingdutchman/background_downloader/blob/main/CONFIG.md)
+  /// Please see [CONFIG.md](https://github.com/781flyingdutchman/background_downloader/blob/main/doc/CONFIG.md)
   /// for more information
   Future<List<(String, String)>> configure({
     dynamic globalConfig,
@@ -211,6 +211,11 @@ interface class FileDownloader {
     return task.copyWith(group: originalGroup(task.group));
   }
 
+  static final _registeredStatusCallbacks = <String, TaskStatusCallback>{};
+  static final _registeredProgressCallbacks = <String, TaskProgressCallback>{};
+  static final _registeredNotificationTapCallbacks =
+      <String, TaskNotificationTapCallback>{};
+
   /// Register status or progress callbacks to monitor download progress, and
   /// [TaskNotificationTapCallback] to respond to user tapping a notification.
   ///
@@ -238,11 +243,6 @@ interface class FileDownloader {
   /// This makes [registerCallbacks] the preferred way for packages to monitor
   /// their own tasks, as it avoids interfering with the main application's
   /// single-subscription listener on the [updates] stream.
-  static final _registeredStatusCallbacks = <String, TaskStatusCallback>{};
-  static final _registeredProgressCallbacks = <String, TaskProgressCallback>{};
-  static final _registeredNotificationTapCallbacks =
-      <String, TaskNotificationTapCallback>{};
-
   ///
   /// The call returns the [FileDownloader] to make chaining easier
   FileDownloader registerCallbacks({
@@ -663,7 +663,7 @@ interface class FileDownloader {
 
   /// Returns a list of taskIds of all tasks currently active in this [group]
   ///
-  /// Active means enqueued or running, and if [includeTasksWaitingToRetry] is
+  /// Active means enqueued, running, or paused, and if [includeTasksWaitingToRetry] is
   /// true also tasks that are waiting to be retried.
   ///
   /// This method acts on a [group] of tasks. If omitted, the [defaultGroup]
@@ -682,7 +682,7 @@ interface class FileDownloader {
 
   /// Returns a list of all tasks currently active in this [group]
   ///
-  /// Active means enqueued or running, and if [includeTasksWaitingToRetry] is
+  /// Active means enqueued, running, or paused, and if [includeTasksWaitingToRetry] is
   /// true also tasks that are waiting to be retried.
   ///
   /// This method acts on a [group] of tasks. If omitted, the [defaultGroup]

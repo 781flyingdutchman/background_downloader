@@ -1721,8 +1721,6 @@ final class ParallelDownloadTask extends DownloadTask {
   /// [transferHints] optional hints to auto-tune task priority, updates, and pause behavior
   /// [notificationConfig] optional system notification configuration
   /// [stallTimeout] optional duration after which an inactive running transfer is kicked/resumed
-  ///
-  /// A [ParallelDownloadTask] cannot be paused or resumed on failure
   ParallelDownloadTask({
     super.taskId,
     required dynamic url,

@@ -73,7 +73,7 @@ sealed class UriUtils(final BaseDownloader _downloader) {
   /// or null if the user canceled the operation.
   ///
   /// [startLocation] (optional) specifies a [SharedStorage] location to open the picker at.
-  ///   Only .videos and .images will launch the media picker instead of the file picker.
+  ///   Only .video and .images will launch the media picker instead of the file picker.
   /// [startLocationUri] (optional) specifies a URI to open the picker at.
   /// Only one of [startLocation] or [startLocationUri] should be provided.
   /// [allowedExtensions] (optional) specifies a list of file extensions to filter the picker by.
@@ -101,7 +101,7 @@ sealed class UriUtils(final BaseDownloader _downloader) {
   /// or null if the user canceled the operation.
   ///
   /// [startLocation] (optional) specifies a [SharedStorage] location to open the picker at.
-  ///   Only .videos and .images will launch the media picker instead of the file picker.
+  ///   Only .video and .images will launch the media picker instead of the file picker.
   /// [startLocationUri] (optional) specifies a URI to open the picker at.
   /// Only one of [startLocation] or [startLocationUri] should be provided.
   /// [allowedExtensions] (optional) specifies a list of file extensions to filter the picker by.
@@ -147,7 +147,7 @@ sealed class UriUtils(final BaseDownloader _downloader) {
   ///
   /// This method also converts a media:// scheme URI on iOS to a file:// URI,
   /// allowing you to access (and delete) it.  Media URIs on iOS are generated when
-  /// using [pickFiles] with a .images or .videos startingLocation (which
+  /// using [pickFiles] with a .images or .video startingLocation (which
   /// launches the media picker). Selected media is copied into the Application
   /// Support directory, subdirectory "com.bbflight.downloader.media" and
   /// returned as a media:// URI.  To access the actual copied file,

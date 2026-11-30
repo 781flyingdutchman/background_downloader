@@ -246,10 +246,10 @@ final class UriDownloadTask extends DownloadTask with _UriTaskMixin {
 final class UriUploadTask extends UploadTask with _UriTaskMixin {
   /// Creates [UploadTask] from a URI
   ///
-  /// The [fileUri] will can be obtained
+  /// The [fileUri] can be obtained
   /// using [fileUri] (do not access the [filename] property directly).
   /// If a [filename] argument is supplied in this constructor,
-  /// it will be used, otherwise the filename will be derived from the URL
+  /// it will be used, otherwise the filename will be derived from [fileUri]
   UriUploadTask({
     required Uri fileUri,
     super.taskId,

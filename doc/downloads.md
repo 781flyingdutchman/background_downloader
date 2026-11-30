@@ -86,7 +86,7 @@ Some servers offer higher speeds when downloading chunks of a large file in para
 
 ```dart
 final task = ParallelDownloadTask(
-  urls: [
+  url: [
     'https://example.com/large_file.zip',
     'https://mirror.com/large_file.zip',
   ],
@@ -100,7 +100,7 @@ final file = await transfer.file;
 
 * Parallel downloads create internal chunk tasks in a reserved group named `'chunk'`.
 * Status and progress updates are aggregated seamlessly onto the parent `ParallelDownloadTask`.
-* Parallel downloads do not support URIs or Android UIDT.
+* Parallel downloads do not support URIs.
 
 ---
 

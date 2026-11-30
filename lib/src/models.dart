@@ -428,14 +428,17 @@ enum NotificationType {
 /// Notification specification for a [Task]
 ///
 /// [body] and [title] may contain special strings to substitute display values:
-/// {filename] to insert the filename
-/// {progress} to insert progress in %
-/// {networkSpeed} to insert the network speed in MB/s or kB/s, or '--' if N/A
-/// {timeRemaining} to insert the estimated time remaining to complete the task
+/// `{filename}` to insert the filename
+/// `{displayName}` to insert the display name
+/// `{progress}` to insert progress in % (or empty string if unknown)
+/// `{metaData}` to insert the task metadata
+/// `{networkSpeed}` to insert the network speed in MB/s or kB/s, or '--' if N/A
+/// `{timeRemaining}` to insert the estimated time remaining to complete the task
 ///   in HH:MM:SS or MM:SS or --:-- if N/A
 ///
 /// Actual appearance of notification is dependent on the platform, e.g.
-/// on iOS {progress} is not available and ignored
+/// on iOS `{progress}` is empty for individual task notifications (though
+/// supported for group notifications)
 final class const TaskNotification(final String title, final String body) {
   /// Return JSON Map representing object
   Map<String, dynamic> toJson() => {"title": title, "body": body};
@@ -451,7 +454,7 @@ final class const TaskNotification(final String title, final String body) {
 /// [running] is the notification used while the task is in progress
 /// [complete] is the notification used when the task completed
 /// [error] is the notification used when something went wrong,
-/// including pause, failed and notFound status
+/// including failed and notFound status
 /// [paused] is the notification shown when the task is paused
 /// [canceled] is the notification shown when the task is canceled programmatically
 ///    or by the user via a notification button
