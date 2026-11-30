@@ -279,6 +279,7 @@ Future<void> verifyTaskDestinationPath(
 }
 
 final _percentHexTripletRegExp = RegExp(r'%[0-9A-Fa-f]{2}');
+const _utf8Lossy = Utf8Codec(allowMalformed: true);
 
 bool _isSafeQueryByte(int b) =>
     (b >= 0x41 && b <= 0x5A) || // A-Z
@@ -318,7 +319,7 @@ String _encodeQueryComponentIdempotent(String component) =>
           return '';
         }
         final sb = StringBuffer();
-        for (final b in utf8.encode(segment)) {
+        for (final b in _utf8Lossy.encode(segment)) {
           if (_isSafeQueryByte(b)) {
             sb.writeCharCode(b);
           } else {

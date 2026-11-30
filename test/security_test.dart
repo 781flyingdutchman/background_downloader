@@ -943,6 +943,35 @@ SFJA0W9rymfQCTZmKf4nnRios4BdsCFOrYZ3bjOHkVhrRNuTh56ATQ35zyFTslcj
       expect(parsed.queryParameters['pct'], equals('100%raw'));
       expect(parsed.queryParameters['crlf'], equals('a\r\nb'));
       expect(parsed.queryParameters.containsKey('role'), isFalse);
+
+      // Unicode cases: pre-encoded UTF-8, pre-encoded non-UTF-8 (Shift-JIS),
+      // raw Unicode, surrogate-pair emoji, and lone UTF-16 surrogate safety
+      final unicodeUrl = urlWithQueryParameters('https://example.com/api', {
+        'pre_utf8': '%E6%9D%B1%E4%BA%AC', // '東京' in UTF-8
+        'pre_sjis': '%93%8C%8B%9E', // '東京' in Shift-JIS (preserved verbatim)
+        'pre_es': 'Jos%C3%A9%20Garc%C3%ADa',
+        'raw_jp': '東京',
+        'raw_emoji': '🚀',
+      });
+      expect(
+        unicodeUrl,
+        equals(
+          'https://example.com/api?'
+          'pre_utf8=%E6%9D%B1%E4%BA%AC&'
+          'pre_sjis=%93%8C%8B%9E&'
+          'pre_es=Jos%C3%A9%20Garc%C3%ADa&'
+          'raw_jp=%E6%9D%B1%E4%BA%AC&'
+          'raw_emoji=%F0%9F%9A%80',
+        ),
+      );
+      // Lone unpaired UTF-16 surrogate must not throw FormatException
+      final malformedSurrogate = String.fromCharCode(0xD800);
+      expect(
+        () => urlWithQueryParameters('https://example.com/api', {
+          'bad': malformedSurrogate,
+        }),
+        returnsNormally,
+      );
     });
 
     test(
