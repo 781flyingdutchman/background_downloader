@@ -240,6 +240,61 @@ void main() {
       expect(nTaskB.group, equals('namespace_b.common_group'));
       expect(nTaskA.group, isNot(equals(nTaskB.group)));
     });
+
+    test('C3: scoped rescheduleKilledTasks does not hijack root or other namespace tasks', () async {
+      final scopedA = FileDownloader.scoped('ns_a');
+      final scopedB = FileDownloader.scoped('ns_b');
+      await FileDownloader().trackTasks();
+
+      final rootTask = DownloadTask(
+        taskId: 'c3_root_task',
+        url: 'https://example.com/root.bin',
+      );
+      final taskA = DownloadTask(
+        taskId: 'c3_a_task',
+        url: 'https://example.com/a.bin',
+        group: 'custom',
+      );
+      final taskB = DownloadTask(
+        taskId: 'c3_b_task',
+        url: 'https://example.com/b.bin',
+      );
+
+      await testStorage.storeTaskRecord(
+        TaskRecord(rootTask, TaskStatus.running, 0.2, -1),
+      );
+      await testStorage.storeTaskRecord(
+        TaskRecord(
+          scopedA.withNamespacedGroup(taskA),
+          TaskStatus.running,
+          0.3,
+          -1,
+        ),
+      );
+      await testStorage.storeTaskRecord(
+        TaskRecord(
+          scopedB.withNamespacedGroup(taskB),
+          TaskStatus.waitingToRetry,
+          -4.0,
+          -1,
+        ),
+      );
+
+      final (succeeded, failed) = await scopedA.rescheduleKilledTasks();
+      expect(failed, isEmpty);
+      expect(succeeded.map((t) => t.taskId), equals(['c3_a_task']));
+      expect(succeeded.first.group, equals('custom'));
+
+      // Root and ns_b records must still exist untouched in storage
+      expect(
+        (await testStorage.retrieveTaskRecord('c3_root_task'))?.task.group,
+        equals('default'),
+      );
+      expect(
+        (await testStorage.retrieveTaskRecord('c3_b_task'))?.task.group,
+        equals('ns_b.default'),
+      );
+    });
   });
 
   group('Transfer Object & Lifecycle', () {

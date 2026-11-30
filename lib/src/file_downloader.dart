@@ -925,7 +925,12 @@ interface class FileDownloader {
     );
     await _downloader.flushDatabaseUpdates();
     final missingTasks = <Task>{};
-    final databaseTasks = await database.allRecords();
+    final allDatabaseTasks = await database.allRecords();
+    final databaseTasks = hasNamespace
+        ? allDatabaseTasks
+              .where((record) => record.task.group.startsWith('$namespace.'))
+              .toList(growable: false)
+        : allDatabaseTasks;
     // find missing enqueued/running tasks
     final enqueuedOrRunningDatabaseTasks = databaseTasks
         .where(
@@ -934,7 +939,7 @@ interface class FileDownloader {
             TaskStatus.running,
           ].contains(record.status),
         )
-        .map((record) => record.task)
+        .map((record) => withoutNamespacedGroup(record.task))
         .toSet();
     final nativeTasks = Set<Task>.from(await allTasks(allGroups: true));
     missingTasks.addAll(enqueuedOrRunningDatabaseTasks.difference(nativeTasks));
@@ -946,7 +951,7 @@ interface class FileDownloader {
                 record.status == TaskStatus.waitingToRetry &&
                 !_downloader.tasksWaitingToRetry.contains(record.task),
           )
-          .map((record) => record.task),
+          .map((record) => withoutNamespacedGroup(record.task)),
     );
     final successfullyEnqueued = <Task>[];
     final failedToEnqueue = <Task>[];
