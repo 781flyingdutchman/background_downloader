@@ -84,6 +84,7 @@ class Transfer(
 
   Timer? _stallWatchdogTimer;
   DateTime _lastProgressTime = DateTime.now();
+  bool _suppressNextCanceled = false;
 
   this : _task = task, downloader = downloader ?? FileDownloader() {
     statusNotifier.value = initialStatus;
@@ -172,14 +173,25 @@ class Transfer(
   /// `requiresWiFi` was set on the task.
   Future<bool> allowCellular() async {
     holdReasonNotifier.value = TransferHoldReason.none;
+    if (_resultCompleter.isCompleted) {
+      _resultCompleter = Completer<TaskStatusUpdate>();
+    }
     final updatedTask = task.copyWith(requiresWiFi: false);
     _task = updatedTask;
     if (updatedTask case final DownloadTask dTask when dTask.allowPause) {
-      if (await downloader.taskCanResume(dTask)) {
-        return downloader.resume(dTask);
+      if (await downloader.resume(dTask)) {
+        return true;
       }
     }
-    return downloader.enqueue(updatedTask);
+    if (status == TaskStatus.enqueued || status == TaskStatus.running) {
+      _suppressNextCanceled = true;
+      await downloader.cancelTaskWithId(task.taskId);
+    }
+    final enqueued = await downloader.enqueue(updatedTask);
+    if (!enqueued) {
+      _suppressNextCanceled = false;
+    }
+    return enqueued;
   }
 
   /// Pauses this transfer if supported.
@@ -198,8 +210,8 @@ class Transfer(
       _resultCompleter = Completer<TaskStatusUpdate>();
     }
     if (task case final DownloadTask dTask when dTask.allowPause) {
-      if (await downloader.taskCanResume(dTask)) {
-        return downloader.resume(dTask);
+      if (await downloader.resume(dTask)) {
+        return true;
       }
     }
     final resetTask = task.copyWith(retriesRemaining: task.retries);
@@ -209,12 +221,17 @@ class Transfer(
 
   /// Cancels this transfer.
   Future<bool> cancel() {
+    _suppressNextCanceled = false;
     holdReasonNotifier.value = TransferHoldReason.none;
     return downloader.cancelTaskWithId(task.taskId);
   }
 
   /// Internal status update handler invoked by [FileDownloader].
   void updateStatus(TaskStatusUpdate update) {
+    if (update.status == TaskStatus.canceled && _suppressNextCanceled) {
+      _suppressNextCanceled = false;
+      return;
+    }
     _task = update.task;
     statusNotifier.value = update.status;
     if (update.exception != null) {

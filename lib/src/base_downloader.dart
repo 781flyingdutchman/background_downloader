@@ -350,6 +350,7 @@ abstract base class BaseDownloader {
   /// Enqueue the task
   @mustCallSuper
   Future<bool> enqueue(Task task) async {
+    tasksWaitingToRetry.remove(task);
     registerTaskNotificationConfig(task);
     if (task.allowPause) {
       canResumeTask[task] = Completer();
@@ -757,6 +758,7 @@ abstract base class BaseDownloader {
   /// Returns true if successful
   @mustCallSuper
   Future<bool> resume(Task task) async {
+    tasksWaitingToRetry.remove(task);
     await removePausedTask(task.taskId);
     if (await getResumeData(task.taskId) != null) {
       final currentCompleter = canResumeTask[task];

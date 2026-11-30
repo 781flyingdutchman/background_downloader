@@ -1001,6 +1001,58 @@ void main() {
       expect(transfer.task.requiresWiFi, isFalse);
       expect(transfer.holdReason, equals(TransferHoldReason.none));
     });
+
+    test('allowCellular() does not deadlock when task was enqueued with allowPause: true', () async {
+      FileDownloader().isWiFi = false;
+      final task = DownloadTask(
+        url: 'https://example.com/wifi_enqueued.mp4',
+        allowPause: true,
+        requiresWiFi: true,
+      );
+      final transfer = await FileDownloader().transfers.start(task);
+      expect(transfer.isWaitingForWiFi, isTrue);
+
+      final success = await transfer.allowCellular().timeout(
+        const Duration(seconds: 2),
+      );
+      expect(success, isTrue);
+      expect(transfer.task.requiresWiFi, isFalse);
+      expect(transfer.holdReason, equals(TransferHoldReason.none));
+
+      FileDownloader().isWiFi = true;
+    });
+
+    test('resume() does not deadlock when task with allowPause: true is waitingToRetry and removes retry entry', () async {
+      final task = DownloadTask(
+        taskId: 'c1_retry_task',
+        url: 'https://example.com/retry_deadlock.mp4',
+        allowPause: true,
+        retries: 2,
+      );
+      final transfer = await FileDownloader().transfers.start(task);
+      FileDownloader().downloaderForTesting.processStatusUpdate(
+        TaskStatusUpdate(
+          task,
+          TaskStatus.failed,
+          TaskConnectionException('Connection lost'),
+        ),
+      );
+      await pumpEventQueue();
+      expect(transfer.status, equals(TaskStatus.waitingToRetry));
+      expect(
+        FileDownloader().downloaderForTesting.tasksWaitingToRetry,
+        contains(task),
+      );
+
+      final success = await transfer.resume().timeout(
+        const Duration(seconds: 2),
+      );
+      expect(success, isTrue);
+      expect(
+        FileDownloader().downloaderForTesting.tasksWaitingToRetry,
+        isNot(contains(task)),
+      );
+    });
   });
 
   group('Issue 4: Renewable _resultCompleter on retries & re-enqueue', () {
