@@ -529,12 +529,20 @@ class Transfers(
         !record.task.group.startsWith('${downloader.namespace}.')) {
       return;
     }
+    if (_registeredTransferGroups.contains(record.task.group)) {
+      return;
+    }
     final cleanTask = downloader.withoutNamespacedGroup(record.task);
     final transfer = _transfers[cleanTask.taskId];
     if (transfer != null) {
-      transfer.updateStatus(
-        TaskStatusUpdate(cleanTask, record.status, record.exception),
-      );
+      if (transfer.status.isFinalState) {
+        return;
+      }
+      if (record.status != transfer.status) {
+        transfer.updateStatus(
+          TaskStatusUpdate(cleanTask, record.status, record.exception),
+        );
+      }
       if (record.progress >= 0.0 && record.progress <= 1.0) {
         transfer.updateProgress(
           TaskProgressUpdate(

@@ -328,6 +328,52 @@ void main() {
       },
     );
 
+    test('C2: does not duplicate status updates or clobber response metadata via database updates', () async {
+      final trackedTask = DownloadTask(
+        taskId: 'c2_metadata_task',
+        url: 'https://example.com/c2.json',
+        filename: 'c2.json',
+        updates: Updates.statusAndProgress,
+      );
+      final t = await downloader.transfers.start(trackedTask);
+      final receivedStatuses = <TaskStatus>[];
+      final sub = t.statusUpdates.listen((u) => receivedStatuses.add(u.status));
+
+      final base = FileDownloader().downloaderForTesting;
+      final nsTask = downloader.withNamespacedGroup(trackedTask);
+      base.processStatusUpdate(TaskStatusUpdate(nsTask, TaskStatus.running));
+      base.processProgressUpdate(
+        TaskProgressUpdate(nsTask, 0.5, 1000, 1.0, const Duration(seconds: 1)),
+      );
+      base.processStatusUpdate(
+        TaskStatusUpdate(
+          nsTask,
+          TaskStatus.complete,
+          null,
+          '{"ok":true}',
+          {'content-type': 'application/json'},
+          200,
+          'application/json',
+          'utf-8',
+        ),
+      );
+      await Future.delayed(const Duration(milliseconds: 100));
+      await pumpEventQueue();
+
+      expect(
+        receivedStatuses,
+        equals([TaskStatus.running, TaskStatus.complete]),
+      );
+      expect(t.status, equals(TaskStatus.complete));
+      expect(t.progress, equals(1.0));
+      final res = await t.result;
+      expect(res.responseBody, equals('{"ok":true}'));
+      expect(res.responseStatusCode, equals(200));
+      expect(res.mimeType, equals('application/json'));
+      expect(res.charSet, equals('utf-8'));
+      await sub.cancel();
+    });
+
     test(
       'Simulated fatal error completes transfer with failure status',
       () async {
