@@ -107,7 +107,7 @@ public class Uploader : NSObject, URLSessionTaskDelegate, StreamDelegate {
                   let mime = task.mimeType else { return false }
             filesData = [(field, filePath, mime)]
         }
-        for (fileField, path, mimeType) in filesData {
+        for (index, (fileField, path, mimeType)) in filesData.enumerated() {
             if !FileManager.default.fileExists(atPath: path) {
                 os_log("File to upload does not exist at %@", log: log, type: .error, path)
                 return false
@@ -138,7 +138,7 @@ public class Uploader : NSObject, URLSessionTaskDelegate, StreamDelegate {
                 os_log("Could not upload file at %@", log: log, type: .error, path)
                 return false
             }
-            if (!writeText(fileHandle: fileHandle, text: path == filesData.last!.1 ?
+            if (!writeText(fileHandle: fileHandle, text: index == filesData.count - 1 ?
                            terminator : separator)) {
                 os_log("Could not write separator for file at %@", log: log, type: .error, path)
                 return false

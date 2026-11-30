@@ -377,7 +377,7 @@ Future<(Task, TaskStatus)> multipartUpload(
         break;
       } else {
         request.sink.add(
-          utf8.encode(fileData == filesData.last ? terminator : separator),
+          utf8.encode(index == filesData.length - 1 ? terminator : separator),
         );
       }
     }

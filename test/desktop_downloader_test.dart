@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:background_downloader/background_downloader.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -65,4 +68,44 @@ void main() {
       }
     },
   );
+
+  test('C12: MultiUploadTask with duplicate file path writes both parts before closing boundary', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    final tempDir = await Directory.systemTemp.createTemp('bgd_c12_');
+    final testFile = File('${tempDir.path}/dup.txt')
+      ..writeAsStringSync('hello-dup');
+    late String capturedBody;
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final serverSub = server.listen((request) async {
+      capturedBody = await utf8.decodeStream(request);
+      request.response.statusCode = 200;
+      await request.response.close();
+    });
+    try {
+      await FileDownloader().configure(
+        globalConfig: (Config.holdingQueue, (10, null, null)),
+      );
+      final task = MultiUploadTask(
+        url: 'http://127.0.0.1:${server.port}/upload',
+        files: [('first', testFile.path), ('second', testFile.path)],
+      );
+      final result = await FileDownloader()
+          .upload(task)
+          .timeout(const Duration(seconds: 5));
+      expect(result.status, equals(TaskStatus.complete));
+      expect(capturedBody, contains('name="first"'));
+      expect(capturedBody, contains('name="second"'));
+      expect(RegExp('--\r\n\$').allMatches(capturedBody).length, equals(1));
+      final firstIdx = capturedBody.indexOf('name="first"');
+      final secondIdx = capturedBody.indexOf('name="second"');
+      final termIdx = capturedBody.lastIndexOf('--\r\n');
+      expect(firstIdx, lessThan(secondIdx));
+      expect(secondIdx, lessThan(termIdx));
+    } finally {
+      await serverSub.cancel();
+      await server.close(force: true);
+      await tempDir.delete(recursive: true);
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
 }
