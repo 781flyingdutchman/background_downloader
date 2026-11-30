@@ -44,6 +44,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -138,6 +139,15 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
         var holdingQueue: HoldingQueue? = null
         @Volatile
         var customSslSocketFactory: javax.net.ssl.SSLSocketFactory? = null
+
+        private suspend inline fun <T> withHoldingQueueLock(block: (HoldingQueue?) -> T): T {
+            val hq = holdingQueue
+            return if (hq != null) {
+                hq.stateMutex.withLock { block(hq) }
+            } else {
+                block(null)
+            }
+        }
 
         /**
          * Enqueue a WorkManager task based on the provided parameters
@@ -402,16 +412,16 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
         suspend fun cancelTasksWithIds(context: Context, taskIds: Iterable<String>): Boolean {
             val workManager = WorkManager.getInstance(context)
             Log.v(TAG, "Canceling taskIds $taskIds")
-            holdingQueue?.stateMutex?.lock()
-            val taskIdsRemovedFromHoldingQueue =
-                holdingQueue?.cancelTasksWithIds(context, taskIds) ?: listOf()
-            val taskIdsRemaining = taskIds.filter { !taskIdsRemovedFromHoldingQueue.contains(it) }
-            var success = true
-            for (taskId in taskIdsRemaining) {
-                success = success && cancelActiveTaskWithId(context, taskId, workManager)
+            return withHoldingQueueLock { hq ->
+                val taskIdsRemovedFromHoldingQueue =
+                    hq?.cancelTasksWithIds(context, taskIds) ?: listOf()
+                val taskIdsRemaining = taskIds.filter { !taskIdsRemovedFromHoldingQueue.contains(it) }
+                var success = true
+                for (taskId in taskIdsRemaining) {
+                    success = success && cancelActiveTaskWithId(context, taskId, workManager)
+                }
+                success
             }
-            holdingQueue?.stateMutex?.unlock()
-            return success
         }
 
         /**
@@ -892,114 +902,37 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
      */
     private suspend fun methodReset(call: MethodCall): Int = withContext(defaultScope.coroutineContext) {
         val group = call.arguments as String
-        holdingQueue?.stateMutex?.lock()
-        var counter = holdingQueue?.cancelAllTasks(applicationContext, group) ?: 0
-        val tasksMap: MutableMap<String, Task>
-        val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
-        prefsLock.read {
-            tasksMap = getTaskMap(prefs)
-        }
-        val workManager = WorkManager.getInstance(applicationContext)
-        val workInfos = workManager.getWorkInfosByTag(TAG).get()
-            .filter { !it.state.isFinished && it.tags.contains("group=$group") }
-        for (workInfo in workInfos) {
-            val tags = workInfo.tags.filter { it.contains("taskId=") }
-            if (tags.isNotEmpty()) {
-                val taskId = tags.first().substring(7)
-                val task = tasksMap[taskId]
-                if (task != null) {
-                    canceledTaskIds.add(task.taskId)
-                    val releaseSlot = releaseSlotAtCancel(workInfo.id.toString())
-                    processStatusUpdate(
-                        task,
-                        TaskStatus.canceled,
-                        prefs,
-                        context = applicationContext
-                    )
-                    if (releaseSlot) {
-                        holdingQueue?.taskFinished(task)
-                    }
-                }
-            }
-            workManager.cancelWorkById(workInfo.id)
-            counter++
-        }
-        if (Build.VERSION.SDK_INT >= 34) {
-            val jobScheduler =
-                applicationContext.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
-            val jobs = jobScheduler.allPendingJobs
-            for (jobInfo in jobs) {
-                val taskJson = jobInfo.extras.getString(TaskWorker.keyTask)
-                if (taskJson != null) {
-                    try {
-                        val task = bdJson.decodeFromString<Task>(taskJson)
-                        if (task.group == group) {
-                            canceledTaskIds.add(task.taskId)
-                            processStatusUpdate(
-                                task,
-                                TaskStatus.canceled,
-                                prefs,
-                                context = applicationContext
-                            )
-                            holdingQueue?.taskFinished(task)
-                            // remove outstanding notification for task or group
-                            val notificationGroup =
-                                NotificationService.groupNotificationWithTaskId(task.taskId)
-                            with(NotificationManagerCompat.from(applicationContext)) {
-                                if (notificationGroup == null) {
-                                    cancel(task.taskId.hashCode())
-                                } else {
-                                    // update notification for group
-                                    NotificationService.createUpdateNotificationWorker(
-                                        applicationContext,
-                                        bdJson.encodeToString(task),
-                                        bdJson.encodeToString(notificationGroup.notificationConfig),
-                                        TaskStatus.canceled.ordinal
-                                    )
-                                }
-                            }
-                            jobScheduler.cancel(jobInfo.id)
-                            counter++
-                        }
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Error decoding task from JobScheduler: $e")
-                    }
-                }
-            }
-        }
-        holdingQueue?.stateMutex?.unlock()
-        Log.v(TAG, "methodReset removed $counter unfinished tasks in group $group")
-        counter
-    }
-
-    /**
-     * Returns a list of tasks for all tasks in progress, as a list of JSON strings,
-     * optionally filtered by group
-     */
-    private suspend fun methodAllTasks(call: MethodCall): List<String> =
-        withContext(defaultScope.coroutineContext) {
-            val group = call.arguments as String?
-            val tasksAsListOfJsonStrings = mutableListOf<String>()
-            holdingQueue?.stateMutex?.lock()
-            holdingQueue?.allTasks(group)
-                ?.forEach { tasksAsListOfJsonStrings.add(bdJson.encodeToString(it)) }
-            val workManager = WorkManager.getInstance(applicationContext)
-            val workInfos = workManager.getWorkInfosByTag(TAG).get()
-                .filter { !it.state.isFinished && (group == null || it.tags.contains("group=$group")) }
+        withHoldingQueueLock { hq ->
+            var counter = hq?.cancelAllTasks(applicationContext, group) ?: 0
             val tasksMap: MutableMap<String, Task>
             val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
             prefsLock.read {
                 tasksMap = getTaskMap(prefs)
             }
+            val workManager = WorkManager.getInstance(applicationContext)
+            val workInfos = workManager.getWorkInfosByTag(TAG).get()
+                .filter { !it.state.isFinished && it.tags.contains("group=$group") }
             for (workInfo in workInfos) {
                 val tags = workInfo.tags.filter { it.contains("taskId=") }
                 if (tags.isNotEmpty()) {
                     val taskId = tags.first().substring(7)
                     val task = tasksMap[taskId]
                     if (task != null) {
-                        tasksAsListOfJsonStrings.add(bdJson.encodeToString(task))
+                        canceledTaskIds.add(task.taskId)
+                        val releaseSlot = releaseSlotAtCancel(workInfo.id.toString())
+                        processStatusUpdate(
+                            task,
+                            TaskStatus.canceled,
+                            prefs,
+                            context = applicationContext
+                        )
+                        if (releaseSlot) {
+                            hq?.taskFinished(task)
+                        }
                     }
                 }
+                workManager.cancelWorkById(workInfo.id)
+                counter++
             }
             if (Build.VERSION.SDK_INT >= 34) {
                 val jobScheduler =
@@ -1010,8 +943,33 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                     if (taskJson != null) {
                         try {
                             val task = bdJson.decodeFromString<Task>(taskJson)
-                            if (group == null || task.group == group) {
-                                tasksAsListOfJsonStrings.add(taskJson)
+                            if (task.group == group) {
+                                canceledTaskIds.add(task.taskId)
+                                processStatusUpdate(
+                                    task,
+                                    TaskStatus.canceled,
+                                    prefs,
+                                    context = applicationContext
+                                )
+                                hq?.taskFinished(task)
+                                // remove outstanding notification for task or group
+                                val notificationGroup =
+                                    NotificationService.groupNotificationWithTaskId(task.taskId)
+                                with(NotificationManagerCompat.from(applicationContext)) {
+                                    if (notificationGroup == null) {
+                                        cancel(task.taskId.hashCode())
+                                    } else {
+                                        // update notification for group
+                                        NotificationService.createUpdateNotificationWorker(
+                                            applicationContext,
+                                            bdJson.encodeToString(task),
+                                            bdJson.encodeToString(notificationGroup.notificationConfig),
+                                            TaskStatus.canceled.ordinal
+                                        )
+                                    }
+                                }
+                                jobScheduler.cancel(jobInfo.id)
+                                counter++
                             }
                         } catch (e: Exception) {
                             Log.e(TAG, "Error decoding task from JobScheduler: $e")
@@ -1019,12 +977,64 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                     }
                 }
             }
-            holdingQueue?.stateMutex?.unlock()
-            Log.v(
-                TAG,
-                "Returning ${tasksAsListOfJsonStrings.size} unfinished tasks in group $group"
-            )
-            tasksAsListOfJsonStrings
+            Log.v(TAG, "methodReset removed $counter unfinished tasks in group $group")
+            counter
+        }
+    }
+
+    /**
+     * Returns a list of tasks for all tasks in progress, as a list of JSON strings,
+     * optionally filtered by group
+     */
+    private suspend fun methodAllTasks(call: MethodCall): List<String> =
+        withContext(defaultScope.coroutineContext) {
+            val group = call.arguments as String?
+            withHoldingQueueLock { hq ->
+                val tasksAsListOfJsonStrings = mutableListOf<String>()
+                hq?.allTasks(group)
+                    ?.forEach { tasksAsListOfJsonStrings.add(bdJson.encodeToString(it)) }
+                val workManager = WorkManager.getInstance(applicationContext)
+                val workInfos = workManager.getWorkInfosByTag(TAG).get()
+                    .filter { !it.state.isFinished && (group == null || it.tags.contains("group=$group")) }
+                val tasksMap: MutableMap<String, Task>
+                val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
+                prefsLock.read {
+                    tasksMap = getTaskMap(prefs)
+                }
+                for (workInfo in workInfos) {
+                    val tags = workInfo.tags.filter { it.contains("taskId=") }
+                    if (tags.isNotEmpty()) {
+                        val taskId = tags.first().substring(7)
+                        val task = tasksMap[taskId]
+                        if (task != null) {
+                            tasksAsListOfJsonStrings.add(bdJson.encodeToString(task))
+                        }
+                    }
+                }
+                if (Build.VERSION.SDK_INT >= 34) {
+                    val jobScheduler =
+                        applicationContext.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+                    val jobs = jobScheduler.allPendingJobs
+                    for (jobInfo in jobs) {
+                        val taskJson = jobInfo.extras.getString(TaskWorker.keyTask)
+                        if (taskJson != null) {
+                            try {
+                                val task = bdJson.decodeFromString<Task>(taskJson)
+                                if (group == null || task.group == group) {
+                                    tasksAsListOfJsonStrings.add(taskJson)
+                                }
+                            } catch (e: Exception) {
+                                Log.e(TAG, "Error decoding task from JobScheduler: $e")
+                            }
+                        }
+                    }
+                }
+                Log.v(
+                    TAG,
+                    "Returning ${tasksAsListOfJsonStrings.size} unfinished tasks in group $group"
+                )
+                tasksAsListOfJsonStrings
+            }
         }
 
     /**
@@ -1081,17 +1091,17 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
         withContext(defaultScope.coroutineContext) {
             val taskId = call.arguments as String
             Log.v(TAG, "Returning task for taskId $taskId")
-            holdingQueue?.stateMutex?.lock()
-            var foundTask = holdingQueue?.taskForId(taskId)
-            if (foundTask == null) {
-                prefsLock.read {
-                    val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
-                    val tasksMap = getTaskMap(prefs)
-                    foundTask = tasksMap[taskId]
+            withHoldingQueueLock { hq ->
+                var foundTask = hq?.taskForId(taskId)
+                if (foundTask == null) {
+                    prefsLock.read {
+                        val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
+                        val tasksMap = getTaskMap(prefs)
+                        foundTask = tasksMap[taskId]
+                    }
                 }
+                foundTask?.let { bdJson.encodeToString(it) }
             }
-            holdingQueue?.stateMutex?.unlock()
-            foundTask?.let { bdJson.encodeToString(it) }
         }
 
     /**

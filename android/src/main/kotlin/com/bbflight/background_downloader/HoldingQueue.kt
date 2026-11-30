@@ -76,8 +76,8 @@ class HoldingQueue(private val context: Context, private val workManager: WorkMa
                         ) {
                             // enqueue this item after incrementing counters
                             concurrent.incrementAndGet()
-                            concurrentByHost.computeIfAbsent(host) { AtomicInteger(0) }.incrementAndGet()
-                            concurrentByGroup.computeIfAbsent(group) { AtomicInteger(0) }.incrementAndGet()
+                            concurrentByHost.getOrPut(host) { AtomicInteger(0) }.incrementAndGet()
+                            concurrentByGroup.getOrPut(group) { AtomicInteger(0) }.incrementAndGet()
                             taskIdsHoldingSlot.add(item.task.taskId)
                             item.enqueue(afterDelayMillis = 0)
                         } else {
