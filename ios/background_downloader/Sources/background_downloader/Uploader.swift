@@ -108,34 +108,43 @@ public class Uploader : NSObject, URLSessionTaskDelegate, StreamDelegate {
             filesData = [(field, filePath, mime)]
         }
         for (index, (fileField, path, mimeType)) in filesData.enumerated() {
-            if !FileManager.default.fileExists(atPath: path) {
-                os_log("File to upload does not exist at %@", log: log, type: .error, path)
-                return false
+            let scopedUrl = maybeDecodedFileUri?.path == path
+                ? maybeDecodedFileUri!
+                : URL(fileURLWithPath: path)
+            let wrotePart = withSecurityScopedAccess(to: scopedUrl) {
+                if !FileManager.default.fileExists(atPath: path) {
+                    os_log("File to upload does not exist at %@", log: log, type: .error, path)
+                    return false
+                }
+                let rawLeafName = path.components(separatedBy: "/").last ?? "unknown"
+                let sanitizedLeafName = sanitizeFilename(rawLeafName)
+                let derivedFilename = sanitizedLeafName.isEmpty ? "unknown" : sanitizedLeafName
+                if filesData.count == 1 && task.taskType != "MultiUploadTask" {
+                    // only for single file uploads do we set the task's filename property
+                    let newTask = task.copyWith(filename: maybeFileUri != nil
+                                                ? pack(filename: derivedFilename, uri: maybeFileUri!)
+                                                : derivedFilename)
+                    storeModifiedTask(task: newTask)
+                }
+                let contentDispositionString =
+                "Content-Disposition: form-data; name=\"\(browserEncode(fileField))\"; "
+                + "filename=\"\(browserEncode(derivedFilename))\"\(lineFeed)"
+                let rawMimeType = mimeType.isEmpty ? getMimeType(fromFilename: path) : mimeType
+                let sanitizedMimeType = sanitizeHeaderValue(rawMimeType)
+                let resolvedMimeType = sanitizedMimeType.isEmpty ? "application/octet-stream" : sanitizedMimeType
+                let contentTypeString = "Content-Type: \(resolvedMimeType)\(lineFeed)\(lineFeed)"
+                let fileUrl = URL(fileURLWithPath: path)
+                guard let inputStream = InputStream(url: fileUrl) else {
+                    os_log("Could not open file to upload at %@", log: log, type: .error, path)
+                    return false
+                }
+                if (!writeFileBytes(fileHandle: fileHandle, inputStream: inputStream, contentDisposition: contentDispositionString, contentType: contentTypeString)) {
+                    os_log("Could not upload file at %@", log: log, type: .error, path)
+                    return false
+                }
+                return true
             }
-            let rawLeafName = path.components(separatedBy: "/").last ?? "unknown"
-            let sanitizedLeafName = sanitizeFilename(rawLeafName)
-            let derivedFilename = sanitizedLeafName.isEmpty ? "unknown" : sanitizedLeafName
-            if filesData.count == 1 && task.taskType != "MultiUploadTask" {
-                // only for single file uploads do we set the task's filename property
-                let newTask = task.copyWith(filename: maybeFileUri != nil
-                                            ? pack(filename: derivedFilename, uri: maybeFileUri!)
-                                            : derivedFilename)
-                storeModifiedTask(task: newTask)
-            }
-            let contentDispositionString =
-            "Content-Disposition: form-data; name=\"\(browserEncode(fileField))\"; "
-            + "filename=\"\(browserEncode(derivedFilename))\"\(lineFeed)"
-            let rawMimeType = mimeType.isEmpty ? getMimeType(fromFilename: path) : mimeType
-            let sanitizedMimeType = sanitizeHeaderValue(rawMimeType)
-            let resolvedMimeType = sanitizedMimeType.isEmpty ? "application/octet-stream" : sanitizedMimeType
-            let contentTypeString = "Content-Type: \(resolvedMimeType)\(lineFeed)\(lineFeed)"
-            let fileUrl = URL(fileURLWithPath: path)
-            guard let inputStream = InputStream(url: fileUrl) else {
-                os_log("Could not open file to upload at %@", log: log, type: .error, path)
-                return false
-            }
-            if (!writeFileBytes(fileHandle: fileHandle, inputStream: inputStream, contentDisposition: contentDispositionString, contentType: contentTypeString)) {
-                os_log("Could not upload file at %@", log: log, type: .error, path)
+            if !wrotePart {
                 return false
             }
             if (!writeText(fileHandle: fileHandle, text: index == filesData.count - 1 ?

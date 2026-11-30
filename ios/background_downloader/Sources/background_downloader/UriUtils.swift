@@ -22,6 +22,7 @@ public class UriUtilsMethodCallHelper: NSObject,
     private var persistedUriPermission: Bool = false
     private var multipleAllowed: Bool = false
     private var allowVideos = false
+    private let mediaUrlsLock = NSLock()
     private var localFileUrls: [String] = [] // for media picker
     private var accessedSecurityScopedUrls: Set<URL> = Set()
     
@@ -143,7 +144,7 @@ public class UriUtilsMethodCallHelper: NSObject,
         }
         
         // Present the document picker
-        if let rootViewController = UIApplication.shared.keyWindow?.rootViewController {
+        if let rootViewController = getRootViewController() {
             rootViewController.present(documentPicker, animated: true, completion: nil)
         } else {
             completeFlutterResult(FlutterError(code: "NO_ROOT_VIEW_CONTROLLER", message: "Could not find root view controller", details: nil))
@@ -215,19 +216,22 @@ public class UriUtilsMethodCallHelper: NSObject,
                 return
             }
             
-            // Ensure we have access to the parent directory before attempting to create a subdirectory.
-            if !parentDirectoryUri.startAccessingSecurityScopedResource() {
+            // Ensure we have temporary security-scoped access to the parent directory if needed.
+            let startedParentAccess = parentDirectoryUri.startAccessingSecurityScopedResource()
+            defer {
+                if startedParentAccess {
+                    parentDirectoryUri.stopAccessingSecurityScopedResource()
+                }
+            }
+            if parentDirectoryUriString.hasPrefix("urlbookmark://") && !startedParentAccess {
                 result(FlutterError(code: "ACCESS_DENIED", message: "Failed to access parent directory: \(parentDirectoryUri)", details: nil))
                 return
             }
-            accessedSecurityScopedUrls.insert(parentDirectoryUri)
             
             // Create the directory
             try FileManager.default.createDirectory(at: newDirectoryURL, withIntermediateDirectories: true, attributes: nil)
             
-            // If persistence is requested, we will also need to stop accessing and deallocate the URL when done.
             if persistedUriPermission {
-                accessedSecurityScopedUrls.insert(newDirectoryURL)
                 // Return the persisted URI (bookmark)
                 let bookmarkUri = try createBookmarkUriFromUrl(fileURL: newDirectoryURL)
                 result(bookmarkUri.absoluteString)
@@ -262,12 +266,13 @@ public class UriUtilsMethodCallHelper: NSObject,
             result(FlutterError(code: "INVALID_ARGUMENTS", message: "Invalid arguments for activateUri", details: nil))
             return
         }
-        // Start accessing the security-scoped resource.
-        if !uri.startAccessingSecurityScopedResource() {
-            completeFlutterResult(FlutterError(code: "ACCESS_DENIED", message: "activateUri failed to access security-scoped resource: \(uri)", details: nil))
+        let started = uri.startAccessingSecurityScopedResource()
+        if started {
+            accessedSecurityScopedUrls.insert(uri)
+        } else if uriString.hasPrefix("urlbookmark://") {
+            result(FlutterError(code: "ACCESS_DENIED", message: "activateUri failed to access security-scoped resource: \(uri)", details: nil))
             return
         }
-        accessedSecurityScopedUrls.insert(uri)
         result(uri.absoluteString)
     }
     
@@ -284,17 +289,19 @@ public class UriUtilsMethodCallHelper: NSObject,
     private func getFileBytes(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         guard let uriString = call.arguments as? String,
               let fileUrl = decodeToFileUrl(uriString: uriString) else {
-            result(FlutterError(code: "INVALID_URI", message: "Invalid or unresolvable URI: \(call.arguments)", details: nil))
+            result(FlutterError(code: "INVALID_URI", message: "Invalid or unresolvable URI: \(String(describing: call.arguments))", details: nil))
             return
         }
         
-        // If this is a bookmark URI, we need to start accessing the security-scoped resource.
-        if uriString.starts(with: "urlbookmark://") {
-            if !fileUrl.startAccessingSecurityScopedResource() {
-                result(FlutterError(code: "ACCESS_DENIED", message: "Failed to access security-scoped resource: \(fileUrl)", details: nil))
-                return
+        let started = fileUrl.startAccessingSecurityScopedResource()
+        defer {
+            if started {
+                fileUrl.stopAccessingSecurityScopedResource()
             }
-            accessedSecurityScopedUrls.insert(fileUrl)
+        }
+        if uriString.starts(with: "urlbookmark://") && !started {
+            result(FlutterError(code: "ACCESS_DENIED", message: "Failed to access security-scoped resource: \(fileUrl)", details: nil))
+            return
         }
         
         do {
@@ -319,6 +326,7 @@ public class UriUtilsMethodCallHelper: NSObject,
      */
     private func copyFile(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         guard let args = call.arguments as? [Any],
+              args.count >= 2,
               let sourceUriString = args[0] as? String,
               let destinationUriString = args[1] as? String,
               let sourceUrl = decodeToFileUrl(uriString: sourceUriString), // Decode to file URL
@@ -326,6 +334,12 @@ public class UriUtilsMethodCallHelper: NSObject,
         else {
             result(FlutterError(code: "INVALID_ARGUMENTS", message: "Invalid arguments for copyFile", details: nil))
             return
+        }
+        let startedSource = sourceUrl.startAccessingSecurityScopedResource()
+        let startedDest = destinationUrl.startAccessingSecurityScopedResource()
+        defer {
+            if startedSource { sourceUrl.stopAccessingSecurityScopedResource() }
+            if startedDest { destinationUrl.stopAccessingSecurityScopedResource() }
         }
         do {
             // Ensure destination directory exists
@@ -354,6 +368,7 @@ public class UriUtilsMethodCallHelper: NSObject,
      */
     private func moveFile(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         guard let args = call.arguments as? [Any],
+              args.count >= 2,
               let sourceUriString = args[0] as? String,
               let destinationUriString = args[1] as? String,
               let sourceUrl = decodeToFileUrl(uriString: sourceUriString), // Decode!
@@ -361,6 +376,12 @@ public class UriUtilsMethodCallHelper: NSObject,
         else {
             result(FlutterError(code: "INVALID_ARGUMENTS", message: "Invalid arguments for moveFile", details: nil))
             return
+        }
+        let startedSource = sourceUrl.startAccessingSecurityScopedResource()
+        let startedDest = destinationUrl.startAccessingSecurityScopedResource()
+        defer {
+            if startedSource { sourceUrl.stopAccessingSecurityScopedResource() }
+            if startedDest { destinationUrl.stopAccessingSecurityScopedResource() }
         }
         do {
             // Ensure destination directory exists
@@ -391,6 +412,12 @@ public class UriUtilsMethodCallHelper: NSObject,
             result(FlutterError(code: "INVALID_ARGUMENTS", message: "Invalid or non-file URI provided for deleteFile", details: nil))
             return
         }
+        let started = fileUrl.startAccessingSecurityScopedResource()
+        defer {
+            if started {
+                fileUrl.stopAccessingSecurityScopedResource()
+            }
+        }
         do {
             try FileManager.default.removeItem(at: fileUrl)
             result(true)
@@ -411,20 +438,30 @@ public class UriUtilsMethodCallHelper: NSObject,
      */
     private func openFile(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         guard let args = call.arguments as? [Any],
+              !args.isEmpty,
               let uriString = args[0] as? String,
-              let mimeType = args[1] as? String?,
               let fileUrl = decodeToFileUrl(uriString: uriString)
         else {
             result(FlutterError(code: "INVALID_ARGUMENTS", message: "Invalid arguments for openFile", details: nil))
             return
         }
+        let mimeType = args.count > 1 ? args[1] as? String : nil
         let filePath = fileUrl.path
-        if !FileManager.default.fileExists(atPath: fileUrl.path) {
+        let started = fileUrl.startAccessingSecurityScopedResource()
+        let exists = FileManager.default.fileExists(atPath: filePath)
+        if started {
+            fileUrl.stopAccessingSecurityScopedResource()
+        }
+        if !exists {
             os_log("File does not exist at %@", log: log, type: .info, filePath)
             result(FlutterError(code: "FILE_NOT_FOUND", message: "File does not exist at \(filePath)", details: nil))
             return
         }
-        result(doOpenFile(filePath: filePath, mimeType: mimeType != nil ? mimeType : getMimeType(fromFilename: filePath)))
+        result(doOpenFile(
+            filePath: filePath,
+            mimeType: mimeType ?? getMimeType(fromFilename: filePath),
+            securityScopedUrl: uriString.hasPrefix("urlbookmark://") ? fileUrl : nil
+        ))
     }
     
     /**
@@ -507,6 +544,7 @@ public class UriUtilsMethodCallHelper: NSObject,
     
     public func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
         guard !results.isEmpty else {
+            picker.dismiss(animated: true)
             completeFlutterResult(nil)
             return
         }
@@ -539,60 +577,40 @@ public class UriUtilsMethodCallHelper: NSObject,
         // after all files have been copied, post the result
         group.notify(queue: .main) {
             picker.dismiss(animated: true)
-            if self.localFileUrls.isEmpty {
+            self.mediaUrlsLock.lock()
+            let copiedUrls = self.localFileUrls
+            self.mediaUrlsLock.unlock()
+            if copiedUrls.isEmpty {
                 self.completeFlutterResult(nil)
             } else {
-                self.completeFlutterResult(self.localFileUrls)
+                self.completeFlutterResult(copiedUrls)
             }
         }
     }
     
     /// Handles the loading of a file representation from an `NSItemProvider`.
-    ///
-    /// This function attempts to load a file of the specified `typeIdentifier` from the given `itemProvider`.
-    /// If successful, it copies the file to the app's local storage and appends the local file URL to the `localFileUrls` array.
-    /// This function is designed to be used within the `PHPickerViewControllerDelegate`'s `didFinishPicking` method to process selected assets.
-    ///
-    /// - Parameters:
-    ///   - itemProvider: The `NSItemProvider` representing the asset to load.
-    ///   - typeIdentifier: The UTI (Uniform Type Identifier) representing the desired file type (e.g., `public.image`, `public.movie`).
-    ///   - group: The `DispatchGroup` to which the asynchronous file loading operation belongs. `group.leave()` is called when the operation is completed (either successfully or with an error).
-    ///
-    /// - Important: This function uses an escaping closure to handle the asynchronous loading of the file.
-    ///   The `localFileUrls` array is a class property and is modified within the escaping closure.
     private func handleLoadedFile(for itemProvider: NSItemProvider, typeIdentifier: String, group: DispatchGroup) {
         itemProvider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { [weak self] url, error in
             guard let self = self, let url = url, error == nil else {
                 group.leave()
                 return
             }
-            let localUrl = self.copyFileToLocalStorage(url: url)
-            if let localUrl = localUrl {
+            if let localUrl = self.copyFileToLocalStorage(url: url) {
+                self.mediaUrlsLock.lock()
                 self.localFileUrls.append(localUrl.absoluteString)
+                self.mediaUrlsLock.unlock()
             }
             group.leave()
         }
     }
     
-    /// Copies a file from the provided URL into the app's temporary storage directory, returning the new URL relative to the storage root. This URL will have the "support" scheme and
-    /// itspath is the last pathsegment of the file URL. It will be converted to a proper file:// URL using `decodeToFileUrl`
-    ///
-    /// This function creates a unique filename for the copied file to avoid collisions. The file is stored in a location that is:
-    /// 1. **Private to the application:** Other apps cannot access this directory.
-    /// 2. **Temporary:** The system may delete files in this directory when the app is not running to free up space. Your app should be prepared to recreate these files as needed.
-    /// 3. **Not backed up:** Files in this directory are not backed up to iCloud or other backup services.
-    /// 4. **Persistent across app launches:** The relative file paths are consistent between app launches.
-    ///
-    /// - Parameter url: The source URL of the file to copy. This should be a file URL (e.g., obtained from a `PHPickerResult`).
-    /// - Returns: The relative path (as a String) to the copied file within the temporary storage directory if the copy is successful, otherwise `nil`.
-    ///            You can reconstruct the full URL using `constructPersistentFileURL(for:)`.
     private func copyFileToLocalStorage(url: URL) -> URL? {
         let fileManager = FileManager.default
         
         // Use the Application Support directory, which is private to the app but persistent.
         // Create a custom subdirectory for temporary files.
         guard let storageDirectory = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?.appendingPathComponent("com.bbflight.downloader.media", isDirectory: true) else {
-            completeFlutterResult(FlutterError(code: "PICK_FAILED", message: "Could not find Application Support directory", details: nil))
+            os_log("Could not find Application Support directory", log: log, type: .error)
             return nil
         }
         
@@ -600,7 +618,7 @@ public class UriUtilsMethodCallHelper: NSObject,
         do {
             try fileManager.createDirectory(at: storageDirectory, withIntermediateDirectories: true, attributes: nil)
         } catch {
-            completeFlutterResult(FlutterError(code: "PICK_FAILED", message: "Error creating storage directory: \(error)", details: nil))
+            os_log("Error creating storage directory: %@", log: log, type: .error, error.localizedDescription)
             return nil
         }
         
@@ -609,16 +627,13 @@ public class UriUtilsMethodCallHelper: NSObject,
         let destinationURL = storageDirectory.appendingPathComponent(uniqueFilename)
         
         do {
-            // If a file with the same name already exists, remove it. This should not normally happen because of the UUID, but it's good practice.
             if fileManager.fileExists(atPath: destinationURL.path) {
                 try fileManager.removeItem(at: destinationURL)
             }
-            
-            // Copy the file from source to destination, and return the media URI to this location
             try fileManager.copyItem(at: url, to: destinationURL)
             return URL(string: "media://support/\(destinationURL.lastPathComponent)")
         } catch {
-            completeFlutterResult(FlutterError(code: "PICK_FAILED", message: "Error copying file: \(error)", details: nil))
+            os_log("Error copying media file: %@", log: log, type: .error, error.localizedDescription)
             return nil
         }
     }
@@ -775,6 +790,20 @@ private func decodeToFileUrl(uriString: String) -> URL? {
         // Regular file URL
         return uri
     }
+}
+
+/**
+ Runs `body` while holding security-scoped resource access to `url` if needed,
+ releasing it automatically on scope exit.
+ */
+func withSecurityScopedAccess<T>(to url: URL, _ body: () throws -> T) rethrows -> T {
+    let didStart = url.startAccessingSecurityScopedResource()
+    defer {
+        if didStart {
+            url.stopAccessingSecurityScopedResource()
+        }
+    }
+    return try body()
 }
 
 /**

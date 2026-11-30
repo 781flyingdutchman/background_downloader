@@ -496,24 +496,26 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                 }
                 
                 do {
-                    if !FileManager.default.fileExists(atPath: directoryUri.path) {
-                        try FileManager.default.createDirectory(at: directoryUri, withIntermediateDirectories: true)
-                    }
-                    
-                    if FileManager.default.fileExists(atPath: fileUrl.path) {
-                        try FileManager.default.removeItem(at: fileUrl)
-                    }
-                    
-                    try FileManager.default.moveItem(at: location, to: fileUrl)
-                    
-                    do {
-                        if UserDefaults.standard.bool(forKey: BDPlugin.keyConfigExcludeFromCloudBackup)
-                        {
-                            try fileUrl.setCloudBackup(exclude: true)
-                            os_log("Excluded from iCloud backup: %@", log: log, type: .info, fileUrl.path)
+                    try withSecurityScopedAccess(to: directoryUri) {
+                        if !FileManager.default.fileExists(atPath: directoryUri.path) {
+                            try FileManager.default.createDirectory(at: directoryUri, withIntermediateDirectories: true)
                         }
-                    } catch {
-                        os_log("Could not exclude from iCloud backup: %@ - %@", log: log, type: .info, fileUrl.path, error.localizedDescription)
+                        
+                        if FileManager.default.fileExists(atPath: fileUrl.path) {
+                            try FileManager.default.removeItem(at: fileUrl)
+                        }
+                        
+                        try FileManager.default.moveItem(at: location, to: fileUrl)
+                        
+                        do {
+                            if UserDefaults.standard.bool(forKey: BDPlugin.keyConfigExcludeFromCloudBackup)
+                            {
+                                try fileUrl.setCloudBackup(exclude: true)
+                                os_log("Excluded from iCloud backup: %@", log: log, type: .info, fileUrl.path)
+                            }
+                        } catch {
+                            os_log("Could not exclude from iCloud backup: %@ - %@", log: log, type: .info, fileUrl.path, error.localizedDescription)
+                        }
                     }
                     finalStatus = TaskStatus.complete
                     

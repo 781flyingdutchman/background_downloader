@@ -391,6 +391,12 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 }
                 fileUrl = maybeFileUrl!
             }
+            let startedBinaryUploadAccess = fileUrl.startAccessingSecurityScopedResource()
+            defer {
+                if startedBinaryUploadAccess {
+                    fileUrl.stopAccessingSecurityScopedResource()
+                }
+            }
             if !FileManager.default.fileExists(atPath: fileUrl.path) {
                 os_log("Could not find file %@ for taskId %@", log: log, type: .info, fileUrl.path, task.taskId)
                 return false
@@ -775,6 +781,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         let args = call.arguments as! [Any]
         let taskJsonMapString = args[0] as? String
         var filePath = args[1] as? String
+        var securityScopedUrl: URL? = nil
         if filePath == nil {
             guard let task = taskFrom(jsonString: taskJsonMapString!)
             else {
@@ -791,6 +798,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                         os_log("Refusing to open file outside task directoryUri: %@", log: log, type: .error, resolvedFileUrl.path)
                         return
                     }
+                    securityScopedUrl = uri.scheme == "urlbookmark" ? resolvedFileUrl : nil
                     filePath = resolvedFileUrl?.path
                 } else {
                     filePath = getFilePath(for: task)
@@ -799,12 +807,23 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 filePath = getFilePath(for: task)
             }
         }
-        if filePath == nil || !FileManager.default.fileExists(atPath: filePath!) {
-            os_log("File does not exist: %@", log: log, type: .info, filePath ?? "nil")
+        guard let resolvedPath = filePath else {
+            os_log("File path is nil", log: log, type: .info)
+            return
+        }
+        let exists = if let scoped = securityScopedUrl {
+            withSecurityScopedAccess(to: scoped) {
+                FileManager.default.fileExists(atPath: resolvedPath)
+            }
+        } else {
+            FileManager.default.fileExists(atPath: resolvedPath)
+        }
+        if !exists {
+            os_log("File does not exist: %@", log: log, type: .info, resolvedPath)
             return
         }
         let mimeType = args[2] as? String
-        success = doOpenFile(filePath: filePath!, mimeType: mimeType)
+        success = doOpenFile(filePath: resolvedPath, mimeType: mimeType, securityScopedUrl: securityScopedUrl)
     }
     
     /**
@@ -1056,6 +1075,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                     }
                     if notificationConfig.tapOpensFile {
                         var filePath: String? = nil
+                        var securityScopedUrl: URL? = nil
                         if isUriTask(task: task) {
                             let unpacked = unpack(packedString: task.filename)
                             if let uri = unpacked.uri {
@@ -1066,6 +1086,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                                    !isFileURL(resolvedFileUrl, within: resolvedDirUrl) {
                                     os_log("Refusing to open notification file outside task directoryUri: %@", log: log, type: .error, resolvedFileUrl.path)
                                 } else {
+                                    securityScopedUrl = uri.scheme == "urlbookmark" ? resolvedFileUrl : nil
                                     filePath = resolvedFileUrl?.path
                                 }
                             } else {
@@ -1075,7 +1096,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                             filePath = getFilePath(for: task)
                         }
                         if let filePath = filePath {
-                            if !doOpenFile(filePath: filePath, mimeType: nil) {
+                            if !doOpenFile(filePath: filePath, mimeType: nil, securityScopedUrl: securityScopedUrl) {
                                 os_log("Failed to open file on notification tap", log: log, type: .info)
                             }
                         } else {

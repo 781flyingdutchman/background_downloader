@@ -35,15 +35,21 @@ func isProtectedContainerPath(_ filePath: String) -> Bool {
     return false
 }
 
+private var activeInteractionController: UIDocumentInteractionController?
+private var activeInteractionDelegate: DocumentInteractionControllerDelegate?
+
 ///
-func doOpenFile(filePath: String, mimeType: String?) -> Bool {
+func doOpenFile(filePath: String, mimeType: String?, securityScopedUrl: URL? = nil) -> Bool {
     if isProtectedContainerPath(filePath) {
         os_log("Refusing to open protected internal container file: %@", log: log, type: .error, filePath)
         return false
     }
     let fileUrl = URL(fileURLWithPath: filePath)
+    let didStartAccess = securityScopedUrl?.startAccessingSecurityScopedResource() ?? false
     let documentInteractionController = UIDocumentInteractionController(url: fileUrl)
-    let delegate = DocumentInteractionControllerDelegate()
+    let delegate = DocumentInteractionControllerDelegate(
+        securityScopedUrl: didStartAccess ? securityScopedUrl : nil
+    )
     documentInteractionController.delegate = delegate
     if (mimeType != nil) {
         if #available(iOS 14.0, *) {
@@ -59,18 +65,53 @@ func doOpenFile(filePath: String, mimeType: String?) -> Bool {
     }
     guard let rootVC = getRootViewController(), let view = rootVC.view
     else {
+        if didStartAccess {
+            securityScopedUrl?.stopAccessingSecurityScopedResource()
+        }
         return false
     }
+    activeInteractionController = documentInteractionController
+    activeInteractionDelegate = delegate
     if !documentInteractionController.presentPreview(animated: true) {
-        documentInteractionController.presentOpenInMenu(from: view.bounds, in: view, animated: true)
-        return true
+        let presented = documentInteractionController.presentOpenInMenu(from: view.bounds, in: view, animated: true)
+        if !presented {
+            activeInteractionController = nil
+            activeInteractionDelegate = nil
+            if didStartAccess {
+                securityScopedUrl?.stopAccessingSecurityScopedResource()
+            }
+            return false
+        }
     }
     return true
 }
 
 class DocumentInteractionControllerDelegate: NSObject, UIDocumentInteractionControllerDelegate {
-    
+    private var securityScopedUrl: URL?
+
+    init(securityScopedUrl: URL? = nil) {
+        self.securityScopedUrl = securityScopedUrl
+        super.init()
+    }
+
     func documentInteractionControllerViewControllerForPreview(_ controller: UIDocumentInteractionController) -> UIViewController {
         return getRootViewController() ?? UIViewController()
+    }
+
+    func documentInteractionControllerDidEndPreview(_ controller: UIDocumentInteractionController) {
+        cleanup()
+    }
+
+    func documentInteractionControllerDidDismissOpenInMenu(_ controller: UIDocumentInteractionController) {
+        cleanup()
+    }
+
+    private func cleanup() {
+        securityScopedUrl?.stopAccessingSecurityScopedResource()
+        securityScopedUrl = nil
+        if activeInteractionDelegate === self {
+            activeInteractionController = nil
+            activeInteractionDelegate = nil
+        }
     }
 }
