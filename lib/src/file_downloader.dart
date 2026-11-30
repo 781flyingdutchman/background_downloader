@@ -43,8 +43,10 @@ interface class FileDownloader {
   /// database via this [database] object.
   late final Database database;
 
+  Transfers? _transfers;
+
   /// Transfer management and reactive collections service
-  late final Transfers transfers;
+  Transfers get transfers => _transfers ??= Transfers(this, _downloader);
 
   /// Permissions authorization interface
   ///
@@ -110,12 +112,9 @@ interface class FileDownloader {
   ) {
     database = Database(persistentStorage);
     _downloader = BaseDownloader.instance(persistentStorage, database);
-    transfers = Transfers(this, _downloader);
   }
 
-  FileDownloader._scoped(this.database, this._downloader, this.namespace) {
-    transfers = Transfers(this, _downloader);
-  }
+  FileDownloader._scoped(this.database, this._downloader, this.namespace);
 
   /// True when initialization is complete and downloader ready for use
   Future<bool> get ready => _downloader.ready;
@@ -1361,7 +1360,7 @@ interface class FileDownloader {
 
   /// Returns the [TaskNotificationConfig] configured for [task], if any
   TaskNotificationConfig? notificationConfigForTask(Task task) =>
-      _downloader.notificationConfigForTask(task);
+      _downloader.notificationConfigForTask(withNamespacedGroup(task));
 
   /// Perform a server request for this [request]
   ///
@@ -1507,8 +1506,14 @@ interface class FileDownloader {
 
   /// Destroy the [FileDownloader]. Subsequent use requires initialization
   void destroy() {
-    transfers.clear();
-    transfers.dispose();
+    _transfers?.clear();
+    _transfers?.dispose();
+    _transfers = null;
+    for (final scoped in _scopedInstances.values) {
+      scoped._transfers?.clear();
+      scoped._transfers?.dispose();
+      scoped._transfers = null;
+    }
     _registeredStatusCallbacks.clear();
     _registeredProgressCallbacks.clear();
     _registeredNotificationTapCallbacks.clear();

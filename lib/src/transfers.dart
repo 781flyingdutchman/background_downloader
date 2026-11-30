@@ -115,7 +115,16 @@ class Transfers(
     transfer.updateStatus(TaskStatusUpdate(cleanTask, TaskStatus.enqueued));
     _notifyTransfersChanged();
 
-    await downloader.enqueue(namespacedTask);
+    final enqueued = await downloader.enqueue(namespacedTask);
+    if (!enqueued) {
+      transfer.updateStatus(
+        TaskStatusUpdate(
+          cleanTask,
+          TaskStatus.failed,
+          TaskException('Failed to enqueue task'),
+        ),
+      );
+    }
     return transfer;
   }
 
@@ -439,7 +448,6 @@ class Transfers(
     if (transfer != null) {
       transfer.updateProgress(update);
     }
-    _notifyTransfersChanged();
   }
 
   void _onTransferNotificationTap(
@@ -487,6 +495,10 @@ class Transfers(
     return transfer;
   }
 
+  bool _matchesNamespace(Task recordTask) =>
+      !downloader.hasNamespace ||
+      recordTask.group.startsWith('${downloader.namespace}.');
+
   Future<Transfer?> _findExistingInDatabase(
     Task task, {
     bool Function(Task existingTask)? matchBy,
@@ -496,7 +508,7 @@ class Transfers(
       final record = await downloader.database.recordForId(
         namespacedTask.taskId,
       );
-      if (record != null) {
+      if (record != null && _matchesNamespace(record.task)) {
         return _createTransferFromRecord(record);
       }
     }
@@ -505,6 +517,7 @@ class Transfers(
     );
     final allRecords = await downloader.database.allRecords();
     for (final record in allRecords) {
+      if (!_matchesNamespace(record.task)) continue;
       final cleanRecordTask = downloader.withoutNamespacedGroup(record.task);
       if (cleanRecordTask.group != cleanGroup) continue;
       if (matchBy != null) {

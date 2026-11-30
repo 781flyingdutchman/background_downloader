@@ -108,6 +108,12 @@ void main() {
           (MethodCall call) async {
             switch (call.method) {
               case 'enqueue':
+                if ((call.arguments as List).first.toString().contains(
+                  'h9_bad_enqueue',
+                )) {
+                  return false;
+                }
+                return true;
               case 'pause':
               case 'resume':
               case 'cancelTasksWithIds':
@@ -1656,6 +1662,87 @@ void main() {
       // Cleanup
       await testStorage.removePausedTask(null);
       await testStorage.removeResumeData(null);
+    });
+
+    test('H9: Transfers skips progress rebuilds, fails on enqueue false, and isolates notification/DB lookups by namespace', () async {
+      final scopedA = FileDownloader.scoped('ns_h9_a');
+      final scopedB = FileDownloader.scoped('ns_h9_b');
+
+      // 1. Progress updates do not trigger transfersNotifier rebuilds
+      final t1 = DownloadTask(
+        taskId: 'h9_progress_1',
+        url: 'https://example.com/h9_1.bin',
+        updates: Updates.statusAndProgress,
+      );
+      final transfer1 = await scopedA.transfers.start(t1);
+      var listNotifications = 0;
+      void onListChanged() => listNotifications++;
+      scopedA.transfers.notifier.addListener(onListChanged);
+      final namespacedT1 = scopedA.withNamespacedGroup(t1);
+      FileDownloader().downloaderForTesting.processProgressUpdate(
+        TaskProgressUpdate(namespacedT1, 0.5),
+      );
+      expect(transfer1.progress, equals(0.5));
+      expect(listNotifications, equals(0));
+      scopedA.transfers.notifier.removeListener(onListChanged);
+
+      // 2. start() marks transfer failed when enqueue returns false (e.g. non-HTTP URL)
+      final badTask = DownloadTask(
+        taskId: 'h9_bad_enqueue',
+        url: 'ftp://invalid.example.com/file.bin',
+      );
+      final badTransfer = await scopedA.transfers.start(badTask);
+      expect(badTransfer.status, equals(TaskStatus.failed));
+
+      // 3. notificationConfigForTask respects namespace
+      scopedA.configureNotificationForGroup(
+        'audio',
+        running: const TaskNotification('Downloading audio', ''),
+      );
+      final audioTask = DownloadTask(
+        taskId: 'h9_audio',
+        url: 'https://example.com/a.mp3',
+        group: 'audio',
+      );
+      final notifConfig = scopedA.notificationConfigForTask(audioTask);
+      expect(notifConfig?.running?.title, equals('Downloading audio'));
+
+      // 4. _findExistingInDatabase does not leak across namespaces
+      await FileDownloader().trackTasks(markDownloadedComplete: false);
+      final foreignTask = DownloadTask(
+        taskId: 'h9_shared_id',
+        url: 'https://example.com/foreign.bin',
+        group: 'models',
+      );
+      await testStorage.storeTaskRecord(
+        TaskRecord(
+          scopedB.withNamespacedGroup(foreignTask),
+          TaskStatus.complete,
+          1.0,
+          100,
+        ),
+      );
+      // Root (un-namespaced) record in 'models' should also not match scopedA's 'models'
+      await testStorage.storeTaskRecord(
+        TaskRecord(
+          foreignTask.copyWith(taskId: 'h9_root_id'),
+          TaskStatus.complete,
+          1.0,
+          100,
+        ),
+      );
+
+      final missed = await scopedA.transfers.getOrStart(
+        DownloadTask(
+          taskId: 'h9_shared_id',
+          url: 'https://example.com/foreign.bin',
+          group: 'models',
+        ),
+      );
+      expect(missed.status, equals(TaskStatus.enqueued));
+
+      await scopedA.transfers.clear();
+      await scopedB.transfers.clear();
     });
   });
 }
