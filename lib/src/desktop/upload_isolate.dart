@@ -124,16 +124,13 @@ Future<(Task, TaskStatus)> binaryUpload(
     request.persistentConnection = false;
     // initiate the request and handle completion async
     final requestCompleter = Completer<void>();
+    final earlyFailureCompleter = Completer<TaskStatus>();
+    Object? responseError;
+    String? responseReasonPhrase;
     var transferBytesResult = TaskStatus.failed;
     client
         .send(request)
         .then((response) async {
-          // request completed, so send status update and finish
-          resultStatus =
-              transferBytesResult == TaskStatus.complete &&
-                  !okResponses.contains(response.statusCode)
-              ? TaskStatus.failed
-              : transferBytesResult;
           responseBody = await responseContent(
             response,
             timeout: requestTimeout,
@@ -143,27 +140,29 @@ Future<(Task, TaskStatus)> binaryUpload(
           );
           responseHeaders = response.headers;
           responseStatusCode = response.statusCode;
-          taskException ??= TaskHttpException(
-            responseBody?.isNotEmpty == true
-                ? responseBody!
-                : response.reasonPhrase ?? 'Invalid HTTP response',
-            response.statusCode,
-          );
-          if (response.statusCode == 404) {
-            resultStatus = TaskStatus.notFound;
+          responseReasonPhrase = response.reasonPhrase;
+          if (!okResponses.contains(response.statusCode) &&
+              !earlyFailureCompleter.isCompleted) {
+            earlyFailureCompleter.complete(
+              response.statusCode == 404
+                  ? TaskStatus.notFound
+                  : TaskStatus.failed,
+            );
           }
           if (!requestCompleter.isCompleted) {
             requestCompleter.complete();
           }
         })
         .catchError((Object e) {
-          resultStatus = TaskStatus.failed;
-          setTaskError(e);
+          responseError = e;
+          if (!earlyFailureCompleter.isCompleted) {
+            earlyFailureCompleter.complete(TaskStatus.failed);
+          }
           if (!requestCompleter.isCompleted) {
             requestCompleter.complete();
           }
         });
-    // send the bytes to the request sink (aborting immediately if client.send already failed)
+    // send the bytes to the request sink (aborting immediately if client.send fails or returns an error status)
     final inStream = inFile.openRead(start, end + 1);
     transferBytesResult = await Future.any([
       transferBytes(
@@ -174,7 +173,7 @@ Future<(Task, TaskStatus)> binaryUpload(
         sendPort,
         requestTimeout,
       ),
-      requestCompleter.future.then((_) => TaskStatus.failed),
+      earlyFailureCompleter.future,
     ]);
     if (!requestCompleter.isCompleted) {
       unawaited(request.sink.close().catchError((_) {}));
@@ -186,6 +185,13 @@ Future<(Task, TaskStatus)> binaryUpload(
       await requestCompleter.future.timeout(
         requestTimeout,
       ); // wait for request to complete
+      resultStatus = _resolveUploadResult(
+        transferBytesResult: transferBytesResult,
+        responseError: responseError,
+        statusCode: responseStatusCode,
+        responseBodyText: responseBody,
+        reasonPhrase: responseReasonPhrase,
+      );
     }
   } catch (e) {
     resultStatus = TaskStatus.failed;
@@ -307,16 +313,13 @@ Future<(Task, TaskStatus)> multipartUpload(
     request.persistentConnection = false;
     // initiate the request and handle completion async
     final requestCompleter = Completer<void>();
+    final earlyFailureCompleter = Completer<TaskStatus>();
+    Object? responseError;
+    String? responseReasonPhrase;
     var transferBytesResult = TaskStatus.failed;
     client
         .send(request)
         .then((response) async {
-          // request completed, so send status update and finish
-          resultStatus =
-              transferBytesResult == TaskStatus.complete &&
-                  !okResponses.contains(response.statusCode)
-              ? TaskStatus.failed
-              : transferBytesResult;
           responseBody = await responseContent(
             response,
             timeout: requestTimeout,
@@ -326,22 +329,24 @@ Future<(Task, TaskStatus)> multipartUpload(
           );
           responseHeaders = response.headers;
           responseStatusCode = response.statusCode;
-          taskException ??= TaskHttpException(
-            responseBody?.isNotEmpty == true
-                ? responseBody!
-                : response.reasonPhrase ?? 'Invalid HTTP response',
-            response.statusCode,
-          );
-          if (response.statusCode == 404) {
-            resultStatus = TaskStatus.notFound;
+          responseReasonPhrase = response.reasonPhrase;
+          if (!okResponses.contains(response.statusCode) &&
+              !earlyFailureCompleter.isCompleted) {
+            earlyFailureCompleter.complete(
+              response.statusCode == 404
+                  ? TaskStatus.notFound
+                  : TaskStatus.failed,
+            );
           }
           if (!requestCompleter.isCompleted) {
             requestCompleter.complete();
           }
         })
         .catchError((Object e) {
-          resultStatus = TaskStatus.failed;
-          setTaskError(e);
+          responseError = e;
+          if (!earlyFailureCompleter.isCompleted) {
+            earlyFailureCompleter.complete(TaskStatus.failed);
+          }
           if (!requestCompleter.isCompleted) {
             requestCompleter.complete();
           }
@@ -369,7 +374,7 @@ Future<(Task, TaskStatus)> multipartUpload(
           sendPort,
           requestTimeout,
         ),
-        requestCompleter.future.then((_) => TaskStatus.failed),
+        earlyFailureCompleter.future,
       ]);
       if (transferBytesResult != TaskStatus.complete ||
           isCanceled ||
@@ -387,6 +392,13 @@ Future<(Task, TaskStatus)> multipartUpload(
     await requestCompleter.future.timeout(
       requestTimeout,
     ); // wait for request to complete
+    resultStatus = _resolveUploadResult(
+      transferBytesResult: transferBytesResult,
+      responseError: responseError,
+      statusCode: responseStatusCode,
+      responseBodyText: responseBody,
+      reasonPhrase: responseReasonPhrase,
+    );
   } catch (e) {
     resultStatus = TaskStatus.failed;
     setTaskError(e);
@@ -396,4 +408,32 @@ Future<(Task, TaskStatus)> multipartUpload(
     resultStatus = TaskStatus.canceled;
   }
   return (task, resultStatus);
+}
+
+/// Resolves the final upload [TaskStatus] and populates [taskException] once
+/// both the body transfer and HTTP response have completed.
+TaskStatus _resolveUploadResult({
+  required TaskStatus transferBytesResult,
+  required Object? responseError,
+  required int? statusCode,
+  required String? responseBodyText,
+  required String? reasonPhrase,
+}) {
+  if (responseError != null) {
+    setTaskError(responseError);
+    return TaskStatus.failed;
+  }
+  if (statusCode == 404) {
+    return TaskStatus.notFound;
+  }
+  if (statusCode != null && !okResponses.contains(statusCode)) {
+    taskException ??= TaskHttpException(
+      responseBodyText?.isNotEmpty == true
+          ? responseBodyText!
+          : reasonPhrase ?? 'Invalid HTTP response',
+      statusCode,
+    );
+    return TaskStatus.failed;
+  }
+  return transferBytesResult;
 }

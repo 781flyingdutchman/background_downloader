@@ -151,4 +151,52 @@ void main() {
       debugDefaultTargetPlatformOverride = null;
     }
   });
+
+  test('H2: binary and multipart uploads returning immediate 200 OK report complete without exception', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    final tempDir = await Directory.systemTemp.createTemp('bgd_h2_');
+    File('${tempDir.path}/h2.bin').writeAsBytesSync(List<int>.filled(64, 7));
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final serverSub = server.listen((request) async {
+      await request.drain<void>();
+      request.response.statusCode = 200;
+      request.response.write('ok');
+      await request.response.close();
+    });
+    try {
+      final binaryTask = UploadTask(
+        url: 'http://127.0.0.1:${server.port}/bin',
+        directory: tempDir.path,
+        baseDirectory: BaseDirectory.root,
+        filename: 'h2.bin',
+        post: 'binary',
+      );
+      final binaryRes = await FileDownloader()
+          .upload(binaryTask)
+          .timeout(const Duration(seconds: 5));
+      expect(binaryRes.status, equals(TaskStatus.complete));
+      expect(binaryRes.exception, isNull);
+      expect(binaryRes.responseStatusCode, equals(200));
+      expect(binaryRes.responseBody, equals('ok'));
+
+      final multipartTask = UploadTask(
+        url: 'http://127.0.0.1:${server.port}/multi',
+        directory: tempDir.path,
+        baseDirectory: BaseDirectory.root,
+        filename: 'h2.bin',
+      );
+      final multiRes = await FileDownloader()
+          .upload(multipartTask)
+          .timeout(const Duration(seconds: 5));
+      expect(multiRes.status, equals(TaskStatus.complete));
+      expect(multiRes.exception, isNull);
+      expect(multiRes.responseStatusCode, equals(200));
+      expect(multiRes.responseBody, equals('ok'));
+    } finally {
+      await serverSub.cancel();
+      await server.close(force: true);
+      await tempDir.delete(recursive: true);
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
 }
