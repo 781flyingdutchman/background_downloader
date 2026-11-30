@@ -98,6 +98,54 @@ String generateMultipartBoundary() {
   return '-----background_downloader-$hex';
 }
 
+/// Generates an unpredictable single-segment temporary filename using 128 bits
+/// of entropy from [Random.secure].
+String generateSecureTempFilename([
+  String prefix = 'com.bbflight.background_downloader.',
+]) {
+  final rng = Random.secure();
+  final hex = List.generate(
+    16,
+    (_) => rng.nextInt(256).toRadixString(16).padLeft(2, '0'),
+  ).join();
+  return '$prefix$hex';
+}
+
+final _userInfoRegExp = RegExp(r'^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@]+@');
+
+/// Redacts userinfo credentials and query parameter values from [url] so URLs
+/// can be logged or included in `toString()` / exceptions without leaking
+/// tokens or presigned signatures.
+String redactUrl(String url) {
+  final hashIndex = url.indexOf('#');
+  final withoutFragment = hashIndex == -1 ? url : url.substring(0, hashIndex);
+  final fragmentSuffix = hashIndex == -1 ? '' : '#<redacted>';
+  final qIndex = withoutFragment.indexOf('?');
+  final basePart =
+      (qIndex == -1 ? withoutFragment : withoutFragment.substring(0, qIndex))
+          .replaceFirstMapped(_userInfoRegExp, (m) => '${m[1]}<redacted>@');
+  if (qIndex == -1) {
+    return '$basePart$fragmentSuffix';
+  }
+  final queryPart = withoutFragment.substring(qIndex + 1);
+  if (queryPart.isEmpty) {
+    return '$basePart?$fragmentSuffix';
+  }
+  final redactedQuery = queryPart
+      .split('&')
+      .map((pair) {
+        final eq = pair.indexOf('=');
+        return eq == -1 ? pair : '${pair.substring(0, eq)}=<redacted>';
+      })
+      .join('&');
+  return '$basePart?$redactedQuery$fragmentSuffix';
+}
+
+/// Returns a copy of [map] with every value replaced by `'<redacted>'`.
+Map<String, String> redactMapValues(Map<String, String> map) => {
+  for (final key in map.keys) key: '<redacted>',
+};
+
 /// Sanitizes an untrusted [rawFilename] (e.g. from `Content-Disposition` or a
 /// URL path) into a safe single-segment filename.
 ///
@@ -230,7 +278,8 @@ Future<void> verifyTaskDestinationPath(
 }
 
 /// Return url String composed of the [url] and the
-/// [urlQueryParameters], if given
+/// [urlQueryParameters], if given, encoding query keys and values with
+/// [Uri.encodeQueryComponent] and preserving any `#fragment` at the end.
 String urlWithQueryParameters(
   String url,
   Map<String, String>? urlQueryParameters,
@@ -238,8 +287,19 @@ String urlWithQueryParameters(
   if (urlQueryParameters == null || urlQueryParameters.isEmpty) {
     return url;
   }
-  final separator = url.contains('?') ? '&' : '?';
-  return '$url$separator${urlQueryParameters.entries.map((e) => '${e.key}=${e.value}').join('&')}';
+  final hashIndex = url.indexOf('#');
+  final baseUrl = hashIndex == -1 ? url : url.substring(0, hashIndex);
+  final fragment = hashIndex == -1 ? '' : url.substring(hashIndex);
+  final encodedParams = urlQueryParameters.entries
+      .map(
+        (e) =>
+            '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(e.value)}',
+      )
+      .join('&');
+  final separator = baseUrl.contains('?')
+      ? ((baseUrl.endsWith('?') || baseUrl.endsWith('&')) ? '' : '&')
+      : '?';
+  return '$baseUrl$separator$encodedParams$fragment';
 }
 
 /// Parses the range in a Range header, and returns a Pair representing

@@ -22,7 +22,7 @@ import 'web_downloader.dart'
 part 'uri/uri_task.dart';
 
 final _log = Logger('FileDownloader');
-final _random = Random();
+final _random = Random.secure();
 
 /// A server Request
 ///
@@ -249,8 +249,8 @@ base class Request {
 
   @override
   String toString() =>
-      'Request{url: $url, headers: $headers, httpRequestMethod: '
-      '$httpRequestMethod, post: ${post == null ? "null" : "not null"}, '
+      'Request{url: ${redactUrl(url)}, headers: ${redactMapValues(headers)}, '
+      'httpRequestMethod: $httpRequestMethod, post: ${post == null ? "null" : "not null"}, '
       'retries: $retries, retriesRemaining: $retriesRemaining}';
 }
 
@@ -836,8 +836,13 @@ sealed class Task extends Request implements Comparable {
 
   @override
   String toString() =>
-      '$taskType{taskId: $taskId, url: $url, filename: $filename, headers: '
-      '$headers, httpRequestMethod: $httpRequestMethod, post: ${post == null ? "null" : "not null"}, directory: $directory, baseDirectory: $baseDirectory, group: $group, updates: $updates, requiresWiFi: $requiresWiFi, retries: $retries, retriesRemaining: $retriesRemaining, allowPause: $allowPause, priority: $priority, metaData: $metaData, displayName: $displayName}';
+      '$taskType{taskId: $taskId, url: ${redactUrl(url)}, filename: $filename, '
+      'headers: ${redactMapValues(headers)}, httpRequestMethod: $httpRequestMethod, '
+      'post: ${post == null ? "null" : "not null"}, directory: $directory, '
+      'baseDirectory: $baseDirectory, group: $group, updates: $updates, '
+      'requiresWiFi: $requiresWiFi, retries: $retries, '
+      'retriesRemaining: $retriesRemaining, allowPause: $allowPause, '
+      'priority: $priority, metaData: $metaData, displayName: $displayName}';
 }
 
 /// Information related to a download task
@@ -1237,11 +1242,11 @@ final class UploadTask extends Task {
             )
           : filenames[i];
       final file = File(filenameOrPath);
-      if (await file.exists()) {
+      if (p.isAbsolute(filenameOrPath) && await file.exists()) {
         result.add((fileFields[i], filenameOrPath, mimeTypes[i]));
       } else {
-        // if file does not exist, assume it is a filename only relative path) and
-        // append to baseDirectory and directory
+        // Relative filenames are always resolved against baseDirectory and
+        // directory (never the process current working directory)
         result.add((
           fileFields[i],
           await filePath(withFilename: filenameOrPath),
@@ -1319,7 +1324,7 @@ final class UploadTask extends Task {
   @override
   String toString() =>
       '${super.toString()} and fileField $fileField, '
-      'mimeType $mimeType and fields $fields';
+      'mimeType $mimeType and fields ${redactMapValues(fields)}';
 }
 
 /// Information related to an UploadTask, containing multiple files to upload

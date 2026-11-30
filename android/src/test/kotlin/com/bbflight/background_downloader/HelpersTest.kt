@@ -165,4 +165,38 @@ class HelpersTest {
         assertEquals("bytes=0-99", filtered["Range"])
         assertEquals("TestAgent", filtered["User-Agent"])
     }
+
+    @Test
+    fun redactHelpersAndNotificationSinglePassReplacementPreventLeakage() {
+        val redacted = redactUrl("https://alice:secretPass@example.com/dl?token=abc123&id=7#frag")
+        assertEquals("https://<redacted>@example.com/dl?token=<redacted>&id=<redacted>#<redacted>", redacted)
+
+        val task = Task(
+            taskId = "t-sec11",
+            url = "https://example.com/dl?sig=secretSig",
+            filename = "evil_{metadata}_$1.pdf",
+            headers = mapOf("Authorization" to "Bearer secretJwt"),
+            fields = mapOf("api_secret" to "hiddenField"),
+            baseDirectory = BaseDirectory.applicationDocuments,
+            group = "default",
+            updates = Updates.status,
+            metaData = "INTERNAL_SECRET_METADATA",
+            displayName = "Report",
+            taskType = "DownloadTask"
+        )
+        val str = task.toString()
+        assertFalse(str.contains("secretSig"))
+        assertFalse(str.contains("secretJwt"))
+        assertFalse(str.contains("hiddenField"))
+        assertTrue(str.contains("sig=<redacted>"))
+
+        // {filename} containing {metadata} or $1 must NOT expand {metadata} or fail regex replacement!
+        val rendered = NotificationService.replaceTokens(
+            input = "Downloading {filename} ({progress})",
+            task = task,
+            progress = 0.42
+        )
+        assertEquals("Downloading evil_{metadata}_$1.pdf (42%)", rendered)
+        assertFalse(rendered.contains("INTERNAL_SECRET_METADATA"))
+    }
 }

@@ -308,8 +308,7 @@ class Auth {
           }
         } else {
           log.fine(
-            'Failed to refresh access token: no access_token in response body.\n'
-            'Body is ${response.body}',
+            'Failed to refresh access token: no access_token in response body',
           );
         }
         final newRefreshToken = data['refresh_token'];

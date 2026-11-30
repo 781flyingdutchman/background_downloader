@@ -135,13 +135,13 @@ void main() {
         filename: defaultFilename,
         urlQueryParameters: {'param1': '1', 'param2': 'with space'},
       );
-      expect(task1.url, equals('url?param1=1&param2=with space'));
+      expect(task1.url, equals('url?param1=1&param2=with+space'));
       final task2 = DownloadTask(
         url: 'url?param0=0',
         filename: defaultFilename,
         urlQueryParameters: {'param1': '1', 'param2': 'with space'},
       );
-      expect(task2.url, equals('url?param0=0&param1=1&param2=with space'));
+      expect(task2.url, equals('url?param0=0&param1=1&param2=with+space'));
       final task4 = DownloadTask(
         url: urlWithContentLength,
         filename: defaultFilename,

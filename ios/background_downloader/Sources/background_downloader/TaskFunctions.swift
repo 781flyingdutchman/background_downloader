@@ -435,23 +435,31 @@ func extractContentType(responseHeaders: [AnyHashable: Any], task: Task)  {
 func extractFilesData(task: Task) -> [((String, String, String))] {
     let decoder = JSONDecoder()
     guard
-        let fileFields = try? decoder.decode([String].self, from: task.fileField!.data(using: .utf8)!),
-        let filenames = try? decoder.decode([String].self, from: task.filename.data(using: .utf8)!),
-        let mimeTypes = try? decoder.decode([String].self, from: task.mimeType!.data(using: .utf8)!)
+        let fileFieldStr = task.fileField,
+        let mimeTypeStr = task.mimeType,
+        let fileFieldsData = fileFieldStr.data(using: .utf8),
+        let filenamesData = task.filename.data(using: .utf8),
+        let mimeTypesData = mimeTypeStr.data(using: .utf8),
+        let fileFields = try? decoder.decode([String].self, from: fileFieldsData),
+        let filenames = try? decoder.decode([String].self, from: filenamesData),
+        let mimeTypes = try? decoder.decode([String].self, from: mimeTypesData),
+        fileFields.count == filenames.count,
+        fileFields.count == mimeTypes.count
     else {
-        os_log("Could not parse filesData from field=%@, filename=%@ and mimeType=%@", log: log, type: .error, task.fileField!, task.filename, task.mimeType!)
+        os_log("Could not parse filesData for taskId %@", log: log, type: .error, task.taskId)
         return []
     }
     var result = [(String, String, String)]()
     for i in 0 ..< fileFields.count {
         let fileUrl = URL(string: filenames[i])
         let decodedFileUrl = fileUrl != nil ? decodeToFileUrl(uri: fileUrl!) : nil
-        if decodedFileUrl?.scheme == "file" {
+        if decodedFileUrl?.scheme == "file", let decodedPath = decodedFileUrl?.path {
             // URI mode, return path
-            result.append((fileFields[i], decodedFileUrl!.path, mimeTypes[i]))
+            result.append((fileFields[i], decodedPath, mimeTypes[i]))
         } else {
-            // file path mode
-            if FileManager.default.fileExists(atPath: filenames[i]) {
+            // Only treat explicit absolute paths as full paths; relative names always resolve
+            // against baseDirectory and directory (never process CWD).
+            if filenames[i].hasPrefix("/") && FileManager.default.fileExists(atPath: filenames[i]) {
                 result.append((fileFields[i], filenames[i], mimeTypes[i]))
             } else {
                 result.append((

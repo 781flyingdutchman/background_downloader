@@ -1073,21 +1073,16 @@ object NotificationService {
         }
     }
 
-    // RegExes for token replacement
-    private val displayNameRegEx = Regex("""\{displayName\}""", RegexOption.IGNORE_CASE)
-    private val fileNameRegEx = Regex("""\{filename\}""", RegexOption.IGNORE_CASE)
-    private val progressRegEx = Regex("""\{progress\}""", RegexOption.IGNORE_CASE)
-    private val networkSpeedRegEx = Regex("""\{networkSpeed\}""", RegexOption.IGNORE_CASE)
-    private val timeRemainingRegEx = Regex("""\{timeRemaining\}""", RegexOption.IGNORE_CASE)
-    private val metaDataRegEx = Regex("""\{metadata\}""", RegexOption.IGNORE_CASE)
-    private val numFinishedRegEx = Regex("""\{numFinished\}""", RegexOption.IGNORE_CASE)
-    private val numFailedRegEx = Regex("""\{numFailed\}""", RegexOption.IGNORE_CASE)
-    private val numTotalRegEx = Regex("""\{numTotal\}""", RegexOption.IGNORE_CASE)
+    // Single-pass token regex so untrusted {filename} values cannot trigger secondary {metadata} expansion
+    private val notificationTokenRegEx = Regex(
+        """\{(displayName|filename|metadata|progress|networkSpeed|timeRemaining|numFinished|numFailed|numTotal)\}""",
+        RegexOption.IGNORE_CASE
+    )
 
 
     /**
      * Replace special tokens {displayName}, {filename}, {metadata}, {progress}, {networkSpeed},
-     * {timeRemaining}, {numFinished} and {numTotal} with their respective values.
+     * {timeRemaining}, {numFinished} and {numTotal} with their respective values in a single pass.
      */
     internal fun replaceTokens(
         input: String,
@@ -1102,54 +1097,42 @@ object NotificationService {
     ): String {
         val (unpackedFilename, _) = UriUtils.unpack(task.filename)
         val safeFilename = unpackedFilename ?: task.filename
-
-        // filename and metadata
-        val output = displayNameRegEx.replace(
-            fileNameRegEx.replace(
-                metaDataRegEx.replace(
-                    input, escapeReplacement(task.metaData)
-
-                ), escapeReplacement(safeFilename)
-            ), escapeReplacement(task.displayName)
-        )
-
-        // progress
         val progressString =
             if (progress in 0.0..1.0) (progress * 100).roundToInt().toString() + "%"
             else ""
-        val output2 = progressRegEx.replace(output, progressString)
-        // download speed
         val networkSpeedString =
-            if (networkSpeed <= 0.0 || !networkSpeed.isFinite()) "-- MB/s" else if (networkSpeed > 1) "${networkSpeed.roundToInt()} MB/s" else "${(networkSpeed * 1000).roundToInt()} kB/s"
-        val output3 = networkSpeedRegEx.replace(output2, networkSpeedString)
-        // time remaining
-        var output4 = output3
-        if (timeRemaining != null) {
+            if (networkSpeed <= 0.0 || !networkSpeed.isFinite()) "-- MB/s"
+            else if (networkSpeed > 1) "${networkSpeed.roundToInt()} MB/s"
+            else "${(networkSpeed * 1000).roundToInt()} kB/s"
+        val timeRemainingString: String? = if (timeRemaining != null) {
             val hours = timeRemaining.div(3600000L)
             val minutes = (timeRemaining.mod(3600000L)).div(60000L)
             val seconds = (timeRemaining.mod(60000L)).div(1000L)
-            val timeRemainingString =
-                if (timeRemaining < 0) "--:--" else if (hours > 0) String.format(
-                    Locale.US,
-                    "%02d:%02d:%02d", hours, minutes, seconds
-                ) else String.format(
-                    Locale.US,
-                    "%02d:%02d", minutes, seconds
-                )
-            output4 = timeRemainingRegEx.replace(output3, timeRemainingString)
+            if (timeRemaining < 0) "--:--"
+            else if (hours > 0) String.format(Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
+            else String.format(Locale.US, "%02d:%02d", minutes, seconds)
+        } else {
+            null
         }
         val effectiveNumTotal = numTotal ?: groupNotification?.numTotal
         val effectiveNumFinished = numFinished ?: groupNotification?.numFinished
         val effectiveNumFailed = numFailed ?: groupNotification?.numFailed
-        return if (effectiveNumTotal != null && effectiveNumFinished != null && effectiveNumFailed != null) {
-            numFailedRegEx.replace(
-                numFinishedRegEx.replace(
-                    numTotalRegEx.replace(output4, "$effectiveNumTotal"),
-                    "$effectiveNumFinished"
-                ), "$effectiveNumFailed"
-            )
-        } else {
-            output4
+        val hasGroupCounts =
+            effectiveNumTotal != null && effectiveNumFinished != null && effectiveNumFailed != null
+
+        return notificationTokenRegEx.replace(input) { match ->
+            when (match.groupValues[1].lowercase(Locale.ROOT)) {
+                "displayname" -> task.displayName
+                "filename" -> safeFilename
+                "metadata" -> task.metaData
+                "progress" -> progressString
+                "networkspeed" -> networkSpeedString
+                "timeremaining" -> timeRemainingString ?: match.value
+                "numfinished" -> if (hasGroupCounts) "$effectiveNumFinished" else match.value
+                "numfailed" -> if (hasGroupCounts) "$effectiveNumFailed" else match.value
+                "numtotal" -> if (hasGroupCounts) "$effectiveNumTotal" else match.value
+                else -> match.value
+            }
         }
     }
 

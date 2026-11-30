@@ -868,6 +868,114 @@ SFJA0W9rymfQCTZmKf4nnRios4BdsCFOrYZ3bjOHkVhrRNuTh56ATQ35zyFTslcj
       });
     },
   );
+
+  group('SEC-11: Credential Redaction, Query Encoding, Temp Entropy, & CWD Upload Protection', () {
+    test('Request.toString, Task.toString, and enqueue failure exceptions redact tokens, headers, and fields', () async {
+      final req = Request(
+        url: 'https://user:superPass@example.com/api/data?token=secret123#frag',
+        headers: {'Authorization': 'Bearer liveJwt', 'Cookie': 'sid=xyz'},
+      );
+      final reqStr = req.toString();
+      expect(reqStr, isNot(contains('superPass')));
+      expect(reqStr, isNot(contains('secret123')));
+      expect(reqStr, isNot(contains('liveJwt')));
+      expect(reqStr, isNot(contains('xyz')));
+      expect(reqStr, contains('token=<redacted>'));
+      expect(reqStr, contains('Authorization: <redacted>'));
+
+      final upTask = UploadTask(
+        taskId: 'sec11-up',
+        url: 'https://example.com/upload?sig=privateSig',
+        filename: 'doc.pdf',
+        headers: {'X-API-Key': 'secretKey'},
+        fields: {'client_secret': 'topSecretField'},
+      );
+      final taskStr = upTask.toString();
+      expect(taskStr, isNot(contains('privateSig')));
+      expect(taskStr, isNot(contains('secretKey')));
+      expect(taskStr, isNot(contains('topSecretField')));
+      expect(taskStr, contains('sig=<redacted>'));
+      expect(taskStr, contains('X-API-Key: <redacted>'));
+      expect(taskStr, contains('client_secret: <redacted>'));
+
+      // Enqueue failure exception only exposes taskId, never credentials
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      try {
+        final badSchemeTask = DownloadTask(
+          taskId: 'sec11-fail-id',
+          url: 'ftp://example.com/file.bin?token=doNotLeakMe',
+          filename: 'file.bin',
+          headers: {'Authorization': 'Bearer doNotLeakHeader'},
+        );
+        final result = await FileDownloader().download(badSchemeTask);
+        expect(result.status, equals(TaskStatus.failed));
+        expect(result.exception?.description, contains('sec11-fail-id'));
+        expect(result.exception?.description, isNot(contains('doNotLeakMe')));
+        expect(
+          result.exception?.description,
+          isNot(contains('doNotLeakHeader')),
+        );
+      } finally {
+        debugDefaultTargetPlatformOverride = null;
+      }
+    });
+
+    test('urlWithQueryParameters encodes parameter keys/values and preserves #fragment placement', () {
+      final encoded = urlWithQueryParameters(
+        'https://example.com/search#results',
+        {'q': 'a&role=admin#x', 'filter+type': '1=2'},
+      );
+      expect(
+        encoded,
+        equals(
+          'https://example.com/search?q=a%26role%3Dadmin%23x&filter%2Btype=1%3D2#results',
+        ),
+      );
+      final parsed = Uri.parse(encoded);
+      expect(parsed.fragment, equals('results'));
+      expect(parsed.queryParameters['q'], equals('a&role=admin#x'));
+      expect(parsed.queryParameters['filter+type'], equals('1=2'));
+      expect(parsed.queryParameters.containsKey('role'), isFalse);
+    });
+
+    test(
+      'generateSecureTempFilename produces unique 128-bit unpredictable names',
+      () {
+        final t1 = generateSecureTempFilename();
+        final t2 = generateSecureTempFilename();
+        expect(t1, isNot(equals(t2)));
+        expect(
+          t1,
+          matches(
+            RegExp(r'^com\.bbflight\.background_downloader\.[0-9a-f]{32}$'),
+          ),
+        );
+      },
+    );
+
+    test('MultiUploadTask.extractFilesData ignores relative files in CWD while honoring explicit absolute paths', () async {
+      // 'pubspec.yaml' exists in the package root CWD during `flutter test`!
+      expect(File('pubspec.yaml').existsSync(), isTrue);
+
+      final absFile = File(p.join(tempRoot.path, 'explicit_abs.txt'))
+        ..writeAsStringSync('explicit');
+
+      final muTask = MultiUploadTask(
+        url: 'https://example.com/multi',
+        files: ['pubspec.yaml', absFile.path],
+      );
+      final filesData = await muTask.extractFilesData();
+      expect(filesData.length, equals(2));
+
+      // Relative 'pubspec.yaml' must resolve inside baseDirectory (tempRoot/docs), NOT CWD!
+      expect(
+        filesData[0].$2,
+        equals(p.join(tempRoot.path, 'docs', 'pubspec.yaml')),
+      );
+      // Explicit absolute path is preserved
+      expect(filesData[1].$2, equals(absFile.path));
+    });
+  });
 }
 
 final class _MockRedirectSourceClient(

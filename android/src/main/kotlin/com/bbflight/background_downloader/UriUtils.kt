@@ -47,6 +47,9 @@ object UriUtils {
             val scheme = uri?.scheme
             Pair(filename, if (scheme?.isNotEmpty() == true) uri else null)
         } else {
+            if (!packedString.contains(":")) {
+                return Pair(packedString, null)
+            }
             val uri = Uri.parse(packedString)
             val scheme = uri?.scheme
             if (scheme?.isNotEmpty() == true) Pair(null, uri)

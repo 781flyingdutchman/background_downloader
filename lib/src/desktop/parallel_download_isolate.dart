@@ -442,7 +442,7 @@ List<Chunk> createChunks(
         Chunk(
           parentTask: task,
           url: task.urls[i % task.urls.length],
-          filename: Random().nextInt(1 << 32).toString(),
+          filename: generateSecureTempFilename('chunk_'),
           fromByte: i * chunkSize,
           toByte: min(i * chunkSize + chunkSize - 1, contentLength - 1),
         ),

@@ -351,8 +351,10 @@ class Task(
                 // for Uri, keep the Uri string
                 result.add(Triple(fileFields[i], filenameOrPathOrUriString, mimeTypes[i]))
             } else {
-                // For filePath, check if full path or construct it
-                if (File(filenameOrPathOrUriString).exists()) {
+                // Only treat explicit absolute paths as full paths; relative names always resolve
+                // against baseDirectory and directory (never process CWD).
+                val candidateFile = File(filenameOrPathOrUriString)
+                if (candidateFile.isAbsolute && candidateFile.exists()) {
                     result.add(Triple(fileFields[i], filenameOrPathOrUriString, mimeTypes[i]))
                 } else {
                     result.add(
@@ -387,7 +389,7 @@ class Task(
 
 
     override fun toString(): String {
-        return "Task(taskId='$taskId', url='$url', filename='$filename', headers=$headers, httpRequestMethod=$httpRequestMethod, post=$post, fileField='$fileField', mimeType='$mimeType', fields=$fields, directory='$directory', baseDirectory=$baseDirectory, group='$group', updates=$updates, requiresWiFi=$requiresWiFi, retries=$retries, retriesRemaining=$retriesRemaining, allowPause=$allowPause, priority=$priority, metaData='$metaData', displayName='$displayName', creationTime=$creationTime, options=$options, transferHints=$transferHints, stallTimeout=$stallTimeout, taskType='$taskType')"
+        return "Task(taskId='$taskId', url='${redactUrl(url)}', filename='$filename', headers=${redactMapValues(headers)}, httpRequestMethod=$httpRequestMethod, post=${if (post == null) "null" else "not null"}, fileField='$fileField', mimeType='$mimeType', fields=${redactMapValues(fields)}, directory='$directory', baseDirectory=$baseDirectory, group='$group', updates=$updates, requiresWiFi=$requiresWiFi, retries=$retries, retriesRemaining=$retriesRemaining, allowPause=$allowPause, priority=$priority, metaData='$metaData', displayName='$displayName', creationTime=$creationTime, options=${if (options == null) "null" else "TaskOptions(...)"}, transferHints=$transferHints, stallTimeout=$stallTimeout, taskType='$taskType')"
     }
 
     /**

@@ -958,7 +958,7 @@ open class TaskRunner(
                     )
                     taskException = TaskException(
                         ExceptionType.general, description =
-                            "Error for url ${task.url}: ${e.message}"
+                            "Error for url ${redactUrl(task.url)}: ${e.message}"
                     )
                 }
             }

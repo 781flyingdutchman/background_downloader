@@ -419,7 +419,7 @@ abstract base class BaseDownloader {
     awaitTasks[taskToEnqueue] = taskCompleter;
     final enqueueSuccess = await enqueue(taskToEnqueue);
     if (!enqueueSuccess) {
-      log.warning('Could not enqueue task $taskToEnqueue');
+      log.warning('Could not enqueue taskId ${taskToEnqueue.taskId}');
       timer?.cancel();
       awaitTasks.remove(taskToEnqueue);
       _shortTaskStatusCallbacks.remove(task.taskId);
@@ -430,7 +430,7 @@ abstract base class BaseDownloader {
         TaskStatusUpdate(
           taskToEnqueue,
           TaskStatus.failed,
-          TaskException('Could not enqueue task $taskToEnqueue'),
+          TaskException('Could not enqueue taskId ${taskToEnqueue.taskId}'),
         ),
       );
     }

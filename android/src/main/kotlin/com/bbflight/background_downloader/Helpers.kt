@@ -305,6 +305,39 @@ fun isRedirectSafeHeader(headerName: String): Boolean =
 fun filterCrossOriginRedirectHeaders(headers: Map<String, String>): Map<String, String> =
     headers.filterKeys { isRedirectSafeHeader(it) }
 
+private val userInfoRegEx = Regex("""^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@]+@""")
+
+/**
+ * Redacts userinfo credentials, query parameter values, and fragments from [url] for safe logging
+ * and exception descriptions.
+ */
+fun redactUrl(url: String): String {
+    val hashIndex = url.indexOf('#')
+    val withoutFragment = if (hashIndex == -1) url else url.substring(0, hashIndex)
+    val fragmentSuffix = if (hashIndex == -1) "" else "#<redacted>"
+    val qIndex = withoutFragment.indexOf('?')
+    val basePart = (if (qIndex == -1) withoutFragment else withoutFragment.substring(0, qIndex))
+        .replaceFirst(userInfoRegEx, "$1<redacted>@")
+    if (qIndex == -1) {
+        return "$basePart$fragmentSuffix"
+    }
+    val queryPart = withoutFragment.substring(qIndex + 1)
+    if (queryPart.isEmpty()) {
+        return "$basePart?$fragmentSuffix"
+    }
+    val redactedQuery = queryPart.split('&').joinToString("&") { pair ->
+        val eq = pair.indexOf('=')
+        if (eq == -1) pair else "${pair.substring(0, eq)}=<redacted>"
+    }
+    return "$basePart?$redactedQuery$fragmentSuffix"
+}
+
+/**
+ * Replaces every value in [map] with `"<redacted>"`.
+ */
+fun redactMapValues(map: Map<String, String>): Map<String, String> =
+    map.mapValues { "<redacted>" }
+
 const val maxErrorBodyBytes = 256 * 1024 // 256 KB
 const val maxResponseBodyBytes = 10 * 1024 * 1024 // 10 MB
 

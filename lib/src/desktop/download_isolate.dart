@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
-import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
@@ -18,6 +17,22 @@ import 'isolate.dart';
 var taskRangeStartByte = 0; // Start of the Task's download range
 String? eTagHeader;
 late DownloadTask downloadTask; // global because filename may change
+
+Future<String> _defaultPrivateTempDirPath() async {
+  if (Platform.isLinux) {
+    try {
+      final supportDir = await getApplicationSupportDirectory();
+      final privateTmp = Directory(p.join(supportDir.path, 'tmp'));
+      if (!privateTmp.existsSync()) {
+        privateTmp.createSync(recursive: true);
+      }
+      return privateTmp.path;
+    } catch (_) {
+      // Fall back to standard temporary directory if unavailable
+    }
+  }
+  return (await getTemporaryDirectory()).path;
+}
 
 /// Execute the download task
 ///
@@ -36,12 +51,12 @@ Future<void> doDownloadTask(
   downloadTask = task;
   var filePath = await downloadTask.filePath();
   // tempFilePath is taken from [resumeDataString] if this is a resuming task.
-  // Otherwise, it is a generated full path to the temp directory
+  // Otherwise, it is an unpredictable CSPRNG path in a private temp directory
   final tempFilePath = isResume && resumeData != null
       ? resumeData.tempFilepath
       : p.join(
-          tempFilePathConfig ?? (await getTemporaryDirectory()).path,
-          'com.bbflight.background_downloader${Random().nextInt(1 << 32).toString()}',
+          tempFilePathConfig ?? await _defaultPrivateTempDirPath(),
+          generateSecureTempFilename(),
         );
   final requiredStartByte =
       resumeData?.requiredStartByte ?? 0; // start for resume
@@ -199,6 +214,9 @@ Future<TaskStatus> processOkDownloadResponse(
     // do the actual download
     try {
       Directory(p.dirname(actualTempFilePath)).createSync(recursive: true);
+      if (!isResume) {
+        await File(actualTempFilePath).create(exclusive: true);
+      }
       outStream = File(actualTempFilePath)
           .openWrite(mode: isResume ? FileMode.append : FileMode.write);
     } catch (e) {
@@ -211,6 +229,7 @@ Future<TaskStatus> processOkDownloadResponse(
           'Standard temporary directory not writeable ($e). '
           'Falling back to target directory temp file: $actualTempFilePath',
         );
+        await File(actualTempFilePath).create(exclusive: true);
         outStream = File(actualTempFilePath).openWrite(mode: FileMode.write);
       } else {
         rethrow;
