@@ -238,11 +238,21 @@ class Task(
         if (isMultiUploadTask() && withFilename == null) {
             return ""
         }
-        val filenameToUse = withFilename ?: filename
+        val rawFilename = withFilename ?: filename
+        val safeFilename = if (rawFilename == "?") rawFilename else sanitizeFilename(rawFilename).ifEmpty {
+            throw SecurityException("Invalid filename: $rawFilename")
+        }
+        val cleanDirectory = directory.replaceFirst(Regex("""^[/\\]+"""), "")
         val baseDirPath = baseDirPath(context, baseDirectory)
             ?: throw IllegalStateException("External storage is requested but not available")
-        return if (directory.isEmpty()) "$baseDirPath/${filenameToUse}" else
-            "$baseDirPath/${directory}/${filenameToUse}"
+        val resolvedPath = if (cleanDirectory.isEmpty()) "$baseDirPath/$safeFilename" else
+            "$baseDirPath/$cleanDirectory/$safeFilename"
+        if (baseDirectory != BaseDirectory.root &&
+            !isFileWithinDirectory(File(resolvedPath), File(baseDirPath))
+        ) {
+            throw SecurityException("Task filePath escapes baseDirectory: $resolvedPath")
+        }
+        return resolvedPath
     }
 
     /**
@@ -298,8 +308,13 @@ class Task(
 
         // start of main method
         val suggestedFilename = suggestFilename(responseHeaders, url)
+        val resolvedFilename = when {
+            suggestedFilename.isNotEmpty() -> suggestedFilename
+            this.filename == "?" -> "${java.security.SecureRandom().nextInt(Int.MAX_VALUE)}"
+            else -> this.filename
+        }
         return taskWithUniqueFilename(
-            this.copyWith(filename = if (suggestedFilename.isNotEmpty()) suggestedFilename else this.filename),
+            this.copyWith(filename = resolvedFilename),
             unique
         )
     }

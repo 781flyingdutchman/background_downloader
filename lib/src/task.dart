@@ -231,8 +231,22 @@ base class Request {
 
 /// RegExp to match a path separator and root directory
 final _pathSeparatorRegExp = RegExp(r'[/\\]');
-final _startsWithPathSeparatorRegExp = RegExp(r'^[/\\]');
+final _startsWithPathSeparatorRegExp = RegExp(r'^[/\\]+');
+final _drivePrefixRegExp = RegExp(r'^[a-zA-Z]:');
 final _rootDirectoryRegExp = RegExp(r'^(/|\\|([a-zA-Z]:[\\/]))');
+
+T _enumFromIndex<T extends Enum>(
+  List<T> values,
+  Object? rawIndex,
+  int defaultIndex,
+  String fieldName,
+) {
+  final index = (rawIndex as num?)?.toInt() ?? defaultIndex;
+  if (index < 0 || index >= values.length) {
+    throw ArgumentError.value(index, fieldName, 'Out of range');
+  }
+  return values[index];
+}
 
 /// Information related to a [Task]
 ///
@@ -389,8 +403,8 @@ sealed class Task extends Request implements Comparable {
            ((transferHints?.contains(TransferHint.useSuggestedFilename) == true)
                ? DownloadTask.suggestedFilename
                : _random.nextInt(1 << 32).toString()),
-       directory = _startsWithPathSeparatorRegExp.hasMatch(directory)
-           ? directory.substring(1)
+       directory = (directory.startsWith('/') || directory.startsWith(r'\'))
+           ? directory.replaceFirst(_startsWithPathSeparatorRegExp, '')
            : directory,
        updates = (transferHints?.contains(TransferHint.smallFile) == true)
            ? Updates.status
@@ -410,17 +424,7 @@ sealed class Task extends Request implements Comparable {
     if (filename?.isEmpty == true) {
       throw ArgumentError('Filename cannot be empty');
     }
-    if (this is! UriTask &&
-        this is! MultiUploadTask &&
-        _pathSeparatorRegExp.hasMatch(this.filename)) {
-      throw ArgumentError('Filename cannot contain path separators');
-    }
-    if (allowPause && post != null) {
-      throw ArgumentError('Tasks that can pause must be GET requests');
-    }
-    if (priority < 0 || priority > 10) {
-      throw ArgumentError('Priority must be 0 <= priority <= 10');
-    }
+    _validateTask();
   }
 
   /// Create a new [Task] subclass from the provided [json]
@@ -635,11 +639,22 @@ sealed class Task extends Request implements Comparable {
   Task.fromJson(super.json)
     : taskId = json['taskId'] ?? '',
       filename = json['filename'] ?? '',
-      directory = json['directory'] ?? '',
-      baseDirectory =
-          BaseDirectory.values[(json['baseDirectory'] as num?)?.toInt() ?? 0],
+      directory = switch (json['taskType']) {
+        'UriDownloadTask' ||
+        'UriUploadTask' => (json['directory'] as String?) ?? '',
+        _ => ((json['directory'] as String?) ?? '').replaceFirst(
+          _startsWithPathSeparatorRegExp,
+          '',
+        ),
+      },
+      baseDirectory = _enumFromIndex(
+        BaseDirectory.values,
+        json['baseDirectory'],
+        0,
+        'baseDirectory',
+      ),
       group = json['group'] ?? FileDownloader.defaultGroup,
-      updates = Updates.values[(json['updates'] as num?)?.toInt() ?? 0],
+      updates = _enumFromIndex(Updates.values, json['updates'], 0, 'updates'),
       requiresWiFi = json['requiresWiFi'] ?? false,
       allowPause = json['allowPause'] ?? false,
       priority = (json['priority'] as num?)?.toInt() ?? 5,
@@ -650,14 +665,86 @@ sealed class Task extends Request implements Comparable {
           : null,
       transferHints = json['transferHints'] != null
           ? (json['transferHints'] as List)
-                .map((e) => TransferHint.values[(e as num).toInt()])
+                .map(
+                  (e) => _enumFromIndex(
+                    TransferHint.values,
+                    e,
+                    0,
+                    'transferHints',
+                  ),
+                )
                 .toSet()
           : null,
       notificationConfig = null,
       stallTimeout = json['stallTimeout'] != null
           ? Duration(milliseconds: (json['stallTimeout'] as num).toInt())
           : null,
-      super.fromJson();
+      super.fromJson() {
+    _validateTask();
+  }
+
+  /// Validates common task invariants across constructors and JSON deserializers
+  void _validateTask() {
+    switch (this) {
+      case final UriDownloadTask t:
+        if (t.filename.isEmpty) {
+          throw ArgumentError('Filename cannot be empty');
+        }
+        if (t.filename != DownloadTask.suggestedFilename &&
+            !isValidFilename(t.filename)) {
+          throw ArgumentError('Invalid filename: ${t.filename}');
+        }
+        if (t.directoryUri != null &&
+            t.directoryUri!.scheme == 'file' &&
+            t.fileUri != null &&
+            t.fileUri!.scheme == 'file') {
+          final dirPath = t.directoryUri!.toFilePath(
+            windows: Platform.isWindows,
+          );
+          final targetPath = t.fileUri!.toFilePath(windows: Platform.isWindows);
+          if (!isPathWithinDirectory(targetPath, dirPath)) {
+            throw ArgumentError(
+              'UriDownloadTask fileUri escapes directoryUri: ${t.fileUri}',
+            );
+          }
+        }
+      case final UriUploadTask t:
+        if (t.filename.isNotEmpty && !isValidFilename(t.filename)) {
+          throw ArgumentError('Invalid filename: ${t.filename}');
+        }
+      case MultiUploadTask _:
+        break;
+      default:
+        if (filename.isEmpty) {
+          throw ArgumentError('Filename cannot be empty');
+        }
+        final isSuggestedSentinel =
+            this is DownloadTask && filename == DownloadTask.suggestedFilename;
+        if (!isSuggestedSentinel && !isValidFilename(filename)) {
+          throw ArgumentError('Invalid filename: $filename');
+        }
+    }
+    if (this is! UriTask &&
+        baseDirectory != BaseDirectory.root &&
+        directory.isNotEmpty) {
+      if (_drivePrefixRegExp.hasMatch(directory)) {
+        throw ArgumentError(
+          'Directory cannot contain a drive prefix unless baseDirectory is BaseDirectory.root',
+        );
+      }
+      if (directory.split(_pathSeparatorRegExp).contains('..')) {
+        throw ArgumentError(
+          'Directory cannot contain parent directory traversal (..)',
+        );
+      }
+    }
+    if (allowPause && post != null) {
+      throw ArgumentError('Tasks that can pause must be GET requests');
+    }
+    if (priority < 0 || priority > 10) {
+      throw ArgumentError('Priority must be 0 <= priority <= 10');
+    }
+  }
 
   /// Creates JSON map of this object
   @override

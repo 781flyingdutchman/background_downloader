@@ -229,7 +229,8 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                         }
                     } else {
                         let suggestedFilename = suggestFilename(responseHeaders: response.allHeaderFields, urlString: task.url)
-                        let packed = pack(filename: suggestedFilename.isEmpty ? "unknown" : suggestedFilename, uri: uri!)
+                        let safeSuggested = suggestedFilename.isEmpty ? String(UInt32.random(in: 1...UInt32.max)) : suggestedFilename
+                        let packed = pack(filename: safeSuggested, uri: uri!)
                         let newTask = task.copyWith(filename: packed)
                         storeModifiedTask(task: newTask)
                         task = newTask
@@ -374,7 +375,8 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                 
                 // filename field can contain filename and/or a file url (if already started)
                 let unpackedFilename = unpack(packedString: task.filename)
-                let filename = unpackedFilename.filename ?? "unknown"
+                let sanitized = sanitizeFilename(unpackedFilename.filename ?? "")
+                let filename = sanitized.isEmpty ? String(UInt32.random(in: 1...UInt32.max)) : sanitized
                 fileUrl = unpackedFilename.uri
                 // directory may contain a path or a Uri representing the full destination directory
                 if let directoryUri = uriFromStringValue(maybePacked: task.directory) {
@@ -409,6 +411,19 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                     taskException = TaskException(type: .fileSystem, httpResponseCode: -1,
                                                   description: "Could not determine directory or file Uri")
                     return
+                }
+
+                // Verify resolved destination file stays strictly within target directory
+                if task.baseDirectory != BaseDirectory.root.rawValue || uriFromStringValue(maybePacked: task.directory) != nil {
+                    guard isFileURL(fileUrl, within: directoryUri) else {
+                        os_log("Destination file escapes target directory: %@", log: log, type: .error, fileUrl.path)
+                        taskException = TaskException(
+                            type: .fileSystem,
+                            httpResponseCode: -1,
+                            description: "Destination file escapes target directory"
+                        )
+                        return
+                    }
                 }
                 
                 do {

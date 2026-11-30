@@ -197,21 +197,31 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                 FileOutputStream(tempFile, isResume)
             } else {
                 // no tempFile, because we have a Uri
-                uriFilename = uriFilename ?: "unknown"
+                uriFilename = sanitizeFilename(uriFilename ?: "").ifEmpty {
+                    "${java.security.SecureRandom().nextInt(Int.MAX_VALUE)}"
+                }
                 if (directoryUri!!.scheme == "file") {
                     // fileUri is converted to a File, then to a FileOutputStream
-                    if (destUri == null) {
-                        // need to create file at directory
-                        val dirObject = directoryUri.toFile()
-                        val destFile = File(dirObject, uriFilename)
-                        destUri = Uri.fromFile(destFile)
+                    val dirObject = directoryUri.toFile()
+                    val destFile = if (destUri == null) {
+                        val candidate = File(dirObject, uriFilename)
+                        destUri = Uri.fromFile(candidate)
                         // Store destination Uri in task
                         task = task.copyWith(filename = UriUtils.pack(uriFilename, destUri))
-                        FileOutputStream(destFile) // return outputStream
+                        candidate
                     } else {
-                        // use destination Uri that was set in previous attempt
-                        FileOutputStream(destUri.toFile())
+                        destUri.toFile()
                     }
+                    if (!isFileWithinDirectory(destFile, dirObject)) {
+                        val message = "Destination file escapes target directory URI: $destFile"
+                        Log.e(TAG, message)
+                        taskException = TaskException(
+                            ExceptionType.fileSystem,
+                            description = message
+                        )
+                        return TaskStatus.failed
+                    }
+                    FileOutputStream(destFile)
                 } else {
                     // other URL scheme will be attempted to resolve using content resolver
                     val resolver = context.appContext.contentResolver
@@ -268,6 +278,20 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                     } else {
                         // move file from its temp location to the destination
                         val destFile = File(destFilePath)
+                        if (task.baseDirectory != BaseDirectory.root) {
+                            val baseDir = baseDirPath(context.appContext, task.baseDirectory)
+                                ?: throw IllegalStateException("External storage is requested but not available")
+                            if (!isFileWithinDirectory(destFile, File(baseDir))) {
+                                deleteTempFile()
+                                val message = "Destination path escapes base directory: $destFilePath"
+                                Log.e(TAG, message)
+                                taskException = TaskException(
+                                    ExceptionType.fileSystem,
+                                    description = message
+                                )
+                                return TaskStatus.failed
+                            }
+                        }
                         val dir = destFile.parentFile!!
                         if (!dir.exists()) {
                             dir.mkdirs()

@@ -222,6 +222,8 @@ Future<TaskStatus> processOkDownloadResponse(
     );
     switch (transferBytesResult) {
       case .complete:
+        // verify destination path stays inside configured base/target directory
+        await verifyTaskDestinationPath(downloadTask, filePath);
         // copy file to destination, creating dirs if needed
         await outStream.flush();
         final dirPath = p.dirname(filePath);

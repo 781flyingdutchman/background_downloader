@@ -846,8 +846,27 @@ object DirectoryCreator {
                 )
                 return
             }
-            val sanitizedDirectoryName = newDirectoryName.trim(File.separatorChar)
+            val sanitizedDirectoryName = newDirectoryName.replace(Regex("""^[/\\]+"""), "")
+                .replace(Regex("""[/\\]+$"""), "")
+            if (sanitizedDirectoryName.isEmpty() ||
+                sanitizedDirectoryName.split(Regex("""[/\\]+""")).any { it == "." || it == ".." }
+            ) {
+                result.error(
+                    "INVALID_DIRECTORY_NAME",
+                    "Directory name cannot be empty or contain '.' or '..'",
+                    null
+                )
+                return
+            }
             val newDir = File(parentDir, sanitizedDirectoryName)
+            if (!isFileWithinDirectory(newDir, parentDir)) {
+                result.error(
+                    "INVALID_DIRECTORY_NAME",
+                    "Directory name escapes parent directory",
+                    null
+                )
+                return
+            }
             try {
                 if (!newDir.exists()) {
                     if (!newDir.mkdirs()) {

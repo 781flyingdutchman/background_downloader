@@ -579,12 +579,26 @@ final class DesktopDownloader._internal() extends BaseDownloader {
       _log.warning('Could not obtain downloads directory');
       return null;
     }
-    // remove leading and trailing slashes from [directory]
-    var cleanDirectory = directory.replaceAll(RegExp(r'^/+'), '');
-    cleanDirectory = cleanDirectory.replaceAll(RegExp(r'/$'), '');
-    return cleanDirectory.isEmpty
-        ? downloadsDirectory.path
-        : path.join(downloadsDirectory.path, cleanDirectory);
+    // remove leading and trailing slashes/backslashes from [directory]
+    final cleanDirectory = directory
+        .replaceFirst(RegExp(r'^[/\\]+'), '')
+        .replaceFirst(RegExp(r'[/\\]+$'), '');
+    if (cleanDirectory.isEmpty) {
+      return downloadsDirectory.path;
+    }
+    if (RegExp(r'^[a-zA-Z]:').hasMatch(cleanDirectory) ||
+        cleanDirectory.split(RegExp(r'[/\\]+')).contains('..')) {
+      _log.warning('Invalid shared storage subdirectory rejected: $directory');
+      return null;
+    }
+    final resolvedPath = path.join(downloadsDirectory.path, cleanDirectory);
+    if (!isDirectoryWithinOrEqual(resolvedPath, downloadsDirectory.path)) {
+      _log.warning(
+        'Shared storage subdirectory escapes downloads directory: $directory',
+      );
+      return null;
+    }
+    return resolvedPath;
   }
 
   @override

@@ -75,11 +75,117 @@ func getFilePath(for task: Task, withFilename: String? = nil) -> String? {
     if isMultiUploadTask(task: task) && withFilename == nil {
         return ""
     }
+    let rawFilename = withFilename ?? task.filename
+    let safeFilename: String
+    if rawFilename == "?" {
+        safeFilename = rawFilename
+    } else {
+        let sanitized = sanitizeFilename(rawFilename)
+        guard !sanitized.isEmpty else {
+            os_log("Rejected invalid filename: %@", log: log, type: .error, rawFilename)
+            return nil
+        }
+        safeFilename = sanitized
+    }
     guard let directory = try? directoryForTask(task: task)
     else {
         return nil
     }
-    return directory.appendingPath(withFilename ?? task.filename).path
+    let fileUrl = directory.appendingPath(safeFilename)
+    if task.baseDirectory != BaseDirectory.root.rawValue {
+        guard isFileURL(fileUrl, within: directory) else {
+            os_log("Rejected filePath escaping task directory: %@", log: log, type: .error, fileUrl.path)
+            return nil
+        }
+    }
+    return fileUrl.path
+}
+
+private let controlCharsRegEx = try! NSRegularExpression(pattern: #"[\u0000-\u001F\u007F]"#)
+private let illegalFilenameCharsRegEx = try! NSRegularExpression(pattern: #"[:<>"|?*]"#)
+private let trailingDotsAndSpacesRegEx = try! NSRegularExpression(pattern: #"[. ]+$"#)
+private let onlyUnderscoresOrDotsRegEx = try! NSRegularExpression(pattern: #"^[_.]+$"#)
+private let windowsReservedNameRegEx = try! NSRegularExpression(
+    pattern: #"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$"#,
+    options: .caseInsensitive
+)
+
+/// Sanitizes an untrusted `rawFilename` into a safe single-segment filename.
+func sanitizeFilename(_ rawFilename: String) -> String {
+    if rawFilename == "?" {
+        return ""
+    }
+    var s = rawFilename.replacingOccurrences(of: "\\", with: "/")
+    if let lastSlash = s.lastIndex(of: "/") {
+        s = String(s[s.index(after: lastSlash)...])
+    }
+    s = controlCharsRegEx.stringByReplacingMatches(
+        in: s,
+        options: [],
+        range: NSRange(s.startIndex..<s.endIndex, in: s),
+        withTemplate: ""
+    ).trimmingCharacters(in: .whitespacesAndNewlines)
+    s = illegalFilenameCharsRegEx.stringByReplacingMatches(
+        in: s,
+        options: [],
+        range: NSRange(s.startIndex..<s.endIndex, in: s),
+        withTemplate: "_"
+    )
+    s = trailingDotsAndSpacesRegEx.stringByReplacingMatches(
+        in: s,
+        options: [],
+        range: NSRange(s.startIndex..<s.endIndex, in: s),
+        withTemplate: ""
+    )
+    if s.isEmpty || s == "." || s == ".." {
+        return ""
+    }
+    let fullRange = NSRange(s.startIndex..<s.endIndex, in: s)
+    if onlyUnderscoresOrDotsRegEx.firstMatch(in: s, options: [], range: fullRange) != nil ||
+        windowsReservedNameRegEx.firstMatch(in: s, options: [], range: fullRange) != nil {
+        return ""
+    }
+    return s
+}
+
+/// Resolves symlinks on the deepest existing ancestor of `url` and re-appends remaining
+/// standardized components so `/var` -> `/private/var` matches before file creation.
+func canonicalPath(for url: URL) -> String {
+    let standardized = url.standardizedFileURL
+    var current = standardized
+    var tailComponents: [String] = []
+    let fm = FileManager.default
+    while true {
+        if fm.fileExists(atPath: current.path) {
+            var resolved = current.resolvingSymlinksInPath()
+            for component in tailComponents.reversed() {
+                resolved = resolved.appendingPathComponent(component)
+            }
+            return resolved.standardizedFileURL.path
+        }
+        let parent = current.deletingLastPathComponent()
+        if parent.path == current.path {
+            return standardized.path
+        }
+        tailComponents.append(current.lastPathComponent)
+        current = parent
+    }
+}
+
+/// Returns `true` if `fileURL` resolves strictly inside `directoryURL`.
+func isFileURL(_ fileURL: URL, within directoryURL: URL) -> Bool {
+    let base = canonicalPath(for: directoryURL)
+    let target = canonicalPath(for: fileURL)
+    let prefix = base.hasSuffix("/") ? base : base + "/"
+    return target.hasPrefix(prefix)
+}
+
+/// Returns `true` if `dirURL` resolves to `baseURL` or a subdirectory strictly inside it.
+func isDirectoryURL(_ dirURL: URL, withinOrEqual baseURL: URL) -> Bool {
+    let base = canonicalPath(for: baseURL)
+    let target = canonicalPath(for: dirURL)
+    let prefix = base.hasSuffix("/") ? base : base + "/"
+    return target == base || target.hasPrefix(prefix)
 }
 
 func stripFileExtension ( _ filename: String ) -> String {
@@ -100,30 +206,41 @@ func suggestFilename(responseHeaders: [AnyHashable: Any], urlString: String) -> 
     do {
         if let disposition = responseHeaders["Content-Disposition"] as? String ?? responseHeaders["content-disposition"] as? String {
             // Try filename*=UTF-8'language'"encodedFilename"
-            let encodedFilenameRegEx = try NSRegularExpression(pattern: #"filename\*=\s*([^']+)'([^']*)'"?([^"]+)"?"#, options: .caseInsensitive)
+            let encodedFilenameRegEx = try NSRegularExpression(pattern: #"filename\*=\s*([^']+)'([^']*)'(?:"([^"]+)"|([^;]+))"#, options: .caseInsensitive)
             let range = NSRange(location: 0, length: disposition.utf16.count)
-            if let match = encodedFilenameRegEx.firstMatch(in: disposition, options: [], range: range) {
-                if let encodingRange = Range(match.range(at: 1), in: disposition),
-                   let filenameRange = Range(match.range(at: 3), in: disposition) {
+            if let match = encodedFilenameRegEx.firstMatch(in: disposition, options: [], range: range),
+               let encodingRange = Range(match.range(at: 1), in: disposition) {
+                let valueNSRange = match.range(at: 3).location != NSNotFound ? match.range(at: 3) : match.range(at: 4)
+                if let filenameRange = Range(valueNSRange, in: disposition) {
                     let encoding = String(disposition[encodingRange]).uppercased()
-                    let filename = String(disposition[filenameRange])
+                    let rawFilename = String(disposition[filenameRange]).trimmingCharacters(in: .whitespacesAndNewlines)
                     if encoding == "UTF-8" {
-                        if let decodedFilename = filename.removingPercentEncoding {
-                            return decodedFilename
+                        if let decodedFilename = rawFilename.removingPercentEncoding {
+                            let sanitized = sanitizeFilename(decodedFilename)
+                            if !sanitized.isEmpty {
+                                return sanitized
+                            }
                         } else {
-                            os_log("Could not interpret suggested filename (UTF-8 url encoded) %@", log: log, type: .debug, filename)
+                            os_log("Could not interpret suggested filename (UTF-8 url encoded) %@", log: log, type: .debug, rawFilename)
                         }
                     } else {
-                        return filename
+                        let sanitized = sanitizeFilename(rawFilename)
+                        if !sanitized.isEmpty {
+                            return sanitized
+                        }
                     }
                 }
             }
 
-            // Try filename="filename"
-            let plainFilenameRegEx = try NSRegularExpression(pattern: #"filename=\s*"?([^"]+)"?.*$"#, options: .caseInsensitive)
+            // Try filename="filename" or filename=filename
+            let plainFilenameRegEx = try NSRegularExpression(pattern: #"filename=\s*(?:"([^"]+)"|([^;]+))"#, options: .caseInsensitive)
             if let match = plainFilenameRegEx.firstMatch(in: disposition, options: [], range: range) {
-                if let filenameRange = Range(match.range(at: 1), in: disposition) {
-                    return String(disposition[filenameRange])
+                let valueNSRange = match.range(at: 1).location != NSNotFound ? match.range(at: 1) : match.range(at: 2)
+                if let filenameRange = Range(valueNSRange, in: disposition) {
+                    let sanitized = sanitizeFilename(String(disposition[filenameRange]))
+                    if !sanitized.isEmpty {
+                        return sanitized
+                    }
                 }
             }
         }
@@ -135,7 +252,10 @@ func suggestFilename(responseHeaders: [AnyHashable: Any], urlString: String) -> 
 
     // Try filename derived from last path segment of the url
     if let url = URL(string: urlString), !url.lastPathComponent.isEmpty {
-        return url.lastPathComponent
+        let sanitized = sanitizeFilename(url.lastPathComponent)
+        if !sanitized.isEmpty {
+            return sanitized
+        }
     }
 
     os_log("Could not parse URL pathSegment for suggested filename", log: log, type: .debug)
@@ -163,6 +283,10 @@ func taskWithSuggestedFilenameFromResponseHeaders(
     
     if !suggestedFilenameValue.isEmpty {
         return uniqueFilename(task: task.copyWith(filename: suggestedFilenameValue), unique: unique)
+    }
+    if task.filename == "?" {
+        let fallback = String(UInt32.random(in: 1...UInt32.max))
+        return uniqueFilename(task: task.copyWith(filename: fallback), unique: unique)
     }
     
     // If everything fails, return the task with an unchanged filename
@@ -695,10 +819,33 @@ func directoryForTask(task: Task) throws ->  URL {
     } else {
         documentsURL = URL(fileURLWithPath: "/")
     }
-    return task.directory.isEmpty
-    ? documentsURL
-    : documentsURL.appendingPath(task.directory, isDirectory: true)
-    
+    let cleanDirectory = task.directory.replacingOccurrences(
+        of: #"^[/\\]+"#,
+        with: "",
+        options: .regularExpression
+    )
+    if cleanDirectory.isEmpty {
+        return documentsURL
+    }
+    if task.baseDirectory != BaseDirectory.root.rawValue {
+        let segments = cleanDirectory.components(separatedBy: CharacterSet(charactersIn: "/\\"))
+        if segments.contains("..") {
+            throw NSError(
+                domain: "BackgroundDownloader",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Directory traversal rejected: \(task.directory)"]
+            )
+        }
+    }
+    let resolvedURL = documentsURL.appendingPath(cleanDirectory, isDirectory: true)
+    if task.baseDirectory != BaseDirectory.root.rawValue && !isDirectoryURL(resolvedURL, withinOrEqual: documentsURL) {
+        throw NSError(
+            domain: "BackgroundDownloader",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "Task directory escapes baseDirectory: \(task.directory)"]
+        )
+    }
+    return resolvedURL
 }
 
 /// True if task requires WiFi, based on global and task-specific setting

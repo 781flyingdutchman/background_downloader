@@ -356,7 +356,9 @@ Future<TaskStatus> stitchChunks() async {
   IOSink? outStream;
   StreamSubscription? subscription;
   try {
-    final outFile = File(await parentTask.filePath());
+    final destPath = await parentTask.filePath();
+    await verifyTaskDestinationPath(parentTask, destPath);
+    final outFile = File(destPath);
     if (await outFile.exists()) {
       await outFile.delete();
     }

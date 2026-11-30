@@ -336,6 +336,13 @@ class ParallelDownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) 
                 val dataBuffer = ByteArray(bufferSize)
                 var numBytes: Int
                 val outFile = File(task.filePath(context.appContext))
+                if (task.baseDirectory != BaseDirectory.root) {
+                    val baseDir = baseDirPath(context.appContext, task.baseDirectory)
+                        ?: throw IllegalStateException("External storage is requested but not available")
+                    if (!isFileWithinDirectory(outFile, File(baseDir))) {
+                        throw SecurityException("Destination path escapes base directory: ${outFile.path}")
+                    }
+                }
                 if (outFile.exists()) {
                     outFile.delete()
                 }

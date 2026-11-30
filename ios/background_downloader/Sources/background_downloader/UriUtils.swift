@@ -199,7 +199,19 @@ public class UriUtilsMethodCallHelper: NSObject,
         }
         
         do {
-            let newDirectoryURL = parentDirectoryUri.appendingPathComponent(newDirectoryName, isDirectory: true)
+            let cleanName = newDirectoryName
+                .replacingOccurrences(of: #"^[/\\]+"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: #"[/\\]+$"#, with: "", options: .regularExpression)
+            let segments = cleanName.components(separatedBy: CharacterSet(charactersIn: "/\\"))
+            if cleanName.isEmpty || segments.contains(".") || segments.contains("..") {
+                result(FlutterError(code: "INVALID_DIRECTORY_NAME", message: "Directory name cannot be empty or contain '.' or '..'", details: nil))
+                return
+            }
+            let newDirectoryURL = parentDirectoryUri.appendingPathComponent(cleanName, isDirectory: true)
+            guard isFileURL(newDirectoryURL, within: parentDirectoryUri) else {
+                result(FlutterError(code: "INVALID_DIRECTORY_NAME", message: "Directory name escapes parent directory", details: nil))
+                return
+            }
             
             // Ensure we have access to the parent directory before attempting to create a subdirectory.
             if !parentDirectoryUri.startAccessingSecurityScopedResource() {
@@ -745,7 +757,17 @@ private func decodeToFileUrl(uriString: String) -> URL? {
             os_log("Could not determine application support directory - required to decode support:// scheme URL", log: log, type: .error)
             return nil
         }
-        return storageDirectory.appendingPathComponent(uri.lastPathComponent, isDirectory: false)
+        let safeComponent = sanitizeFilename(uri.lastPathComponent)
+        guard !safeComponent.isEmpty else {
+            os_log("Invalid media:// filename component: %@", log: log, type: .error, uri.absoluteString)
+            return nil
+        }
+        let targetURL = storageDirectory.appendingPathComponent(safeComponent, isDirectory: false)
+        guard isFileURL(targetURL, within: storageDirectory) else {
+            os_log("Media URI escapes media storage directory: %@", log: log, type: .error, uri.absoluteString)
+            return nil
+        }
+        return targetURL
     } else {
         // Regular file URL
         return uri

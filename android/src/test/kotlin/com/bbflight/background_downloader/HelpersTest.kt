@@ -1,35 +1,68 @@
 package com.bbflight.background_downloader
 
-//val urlWithContentLength = "https://storage.googleapis.com/approachcharts/test/5MB-test.ZIP"
-//var task =  Task(mapOf("url" to urlWithContentLength, "filename" to "taskFilename.txt"))
-//
-//
-//class HelpersTest {
-//
-//    @Test
-//    fun parseRange() {
-//        assertEquals(Pair(10L, 20L), parseRange("bytes=10-20"))
-//        assertEquals(Pair(0L, 20L), parseRange("bytes=-20"))
-//        assertEquals(Pair(10L, null), parseRange("bytes=10-"))
-//        assertEquals(Pair(0L, null), parseRange(""))
-//    }
-//
-//    @Test
-//    fun getContentLength() {
-//        var h = mapOf<String, List<String>>()
-//        assertEquals(-1, getContentLength(h, task))
-//        h = mapOf("Content-Length" to listOf("123"))
-//        assertEquals(123, getContentLength(h, task))
-//        h = mapOf("content-length" to listOf("123"))
-//        assertEquals(123, getContentLength(h, task))
-//        task = task.copyWith(headers = mapOf("Range" to "bytes=0-20"))
-//        h = mapOf()
-//        assertEquals(21, getContentLength(h, task))
-//        task = task.copyWith(headers = mapOf("Known-Content-Length" to "456"))
-//        assertEquals(456, getContentLength(h, task))
-//        task = task.copyWith(headers = mapOf("Known-Content-Length" to "456", "Range" to "bytes=0-20"))
-//        assertEquals(21, getContentLength(h, task))
-//        h = mapOf("Content-Length" to listOf("123"))
-//        assertEquals(123, getContentLength(h, task))
-//    }
-//}
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+
+class HelpersTest {
+
+    @Test
+    fun sanitizeFilenameNeutralizesTraversalAndIllegalCharacters() {
+        assertEquals("com.app.plist", sanitizeFilename("../../Library/Preferences/com.app.plist"))
+        assertEquals("evil.dll", sanitizeFilename("""..\..\Windows\System32\evil.dll"""))
+        assertEquals("", sanitizeFilename("../.."))
+        assertEquals("", sanitizeFilename("."))
+        assertEquals("", sanitizeFilename("?"))
+        assertEquals("", sanitizeFilename(":::"))
+        assertEquals(
+            "installer.exe_Zone.Identifier",
+            sanitizeFilename("installer.exe:Zone.Identifier")
+        )
+        assertEquals("C_evil.dll", sanitizeFilename("C:evil.dll"))
+        assertEquals("report.pdf", sanitizeFilename("report\u0000\u001f.pdf"))
+        assertEquals("trailing", sanitizeFilename("trailing. . "))
+        assertEquals("", sanitizeFilename("CON"))
+        assertEquals("", sanitizeFilename("con.txt"))
+        assertEquals("", sanitizeFilename("NUL"))
+        assertEquals("", sanitizeFilename("COM1.log"))
+        assertEquals("", sanitizeFilename("LPT9"))
+    }
+
+    @Test
+    fun suggestFilenameSanitizesContentDispositionHeaders() {
+        val traversalHeaders = mapOf(
+            "Content-Disposition" to listOf("attachment; filename*=UTF-8''..%2F..%2Fshared_prefs%2Fprefs.xml")
+        )
+        assertEquals("prefs.xml", suggestFilename(traversalHeaders, "https://example.com/"))
+
+        val unquotedWithParams = mapOf(
+            "Content-Disposition" to listOf("attachment; filename=report.pdf; size=1024")
+        )
+        assertEquals("report.pdf", suggestFilename(unquotedWithParams, "https://example.com/"))
+
+        val adsHeader = mapOf(
+            "Content-Disposition" to listOf("""attachment; filename="installer.exe:Zone.Identifier"""")
+        )
+        assertEquals(
+            "installer.exe_Zone.Identifier",
+            suggestFilename(adsHeader, "https://example.com/")
+        )
+    }
+
+    @Test
+    fun isFileWithinDirectoryBlocksEscapes() {
+        val baseDir = Files.createTempDirectory("bgd_helpers_test_").toFile()
+        try {
+            assertTrue(isFileWithinDirectory(File(baseDir, "sub/file.txt"), baseDir))
+            assertFalse(isFileWithinDirectory(File(baseDir, "../outside.txt"), baseDir))
+            assertTrue(isDirectoryWithinOrEqual(baseDir, baseDir))
+            assertTrue(isDirectoryWithinOrEqual(File(baseDir, "nested"), baseDir))
+            assertFalse(isDirectoryWithinOrEqual(File(baseDir, ".."), baseDir))
+        } finally {
+            baseDir.deleteRecursively()
+        }
+    }
+}

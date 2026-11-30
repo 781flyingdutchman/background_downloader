@@ -1,11 +1,153 @@
 import 'dart:io';
+import 'dart:math';
 
 import 'package:logging/logging.dart';
 import 'package:path/path.dart' as path;
 
+import 'models.dart';
 import 'task.dart';
 
 final _log = Logger('FileDownloader');
+
+final _controlCharsRegExp = RegExp(r'[\x00-\x1F\x7F]');
+final _illegalFilenameCharsRegExp = RegExp(r'[:<>"|?*]');
+final _trailingDotsAndSpacesRegExp = RegExp(r'[. ]+$');
+final _onlyUnderscoresOrDotsRegExp = RegExp(r'^[_.]+$');
+final _windowsReservedNameRegExp = RegExp(
+  r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$',
+  caseSensitive: false,
+);
+
+/// Sanitizes an untrusted [rawFilename] (e.g. from `Content-Disposition` or a
+/// URL path) into a safe single-segment filename.
+///
+/// Normalizes `\` to `/`, extracts only the basename after the final `/`,
+/// strips control characters and trailing dots/spaces, replaces reserved
+/// filesystem/delimiter characters (`:`, `<`, `>`, `"`, `|`, `?`, `*`) with
+/// `_`, and rejects empty strings, `.`, `..`, and Windows reserved device
+/// names, returning [fallback] (or `''`) if nothing safe remains.
+String sanitizeFilename(String rawFilename, {String? fallback}) {
+  if (rawFilename == DownloadTask.suggestedFilename) {
+    return fallback ?? '';
+  }
+  var s = rawFilename.replaceAll(r'\', '/');
+  final lastSlash = s.lastIndexOf('/');
+  if (lastSlash != -1) {
+    s = s.substring(lastSlash + 1);
+  }
+  s = s.replaceAll(_controlCharsRegExp, '').trim();
+  s = s.replaceAll(_illegalFilenameCharsRegExp, '_');
+  s = s.replaceFirst(_trailingDotsAndSpacesRegExp, '');
+  if (s.isEmpty ||
+      s == '.' ||
+      s == '..' ||
+      _onlyUnderscoresOrDotsRegExp.hasMatch(s) ||
+      _windowsReservedNameRegExp.hasMatch(s)) {
+    return fallback ?? '';
+  }
+  return s;
+}
+
+/// Returns `true` if [filename] is a valid single-segment filename that cannot
+/// traverse directories, inject `:::` delimiters, access Windows NTFS Alternate
+/// Data Streams, or collide with Windows reserved device names.
+bool isValidFilename(String filename) {
+  if (filename.isEmpty || filename == '.' || filename == '..') {
+    return false;
+  }
+  if (filename.contains('/') ||
+      filename.contains(r'\') ||
+      _controlCharsRegExp.hasMatch(filename) ||
+      _illegalFilenameCharsRegExp.hasMatch(filename) ||
+      _trailingDotsAndSpacesRegExp.hasMatch(filename) ||
+      _windowsReservedNameRegExp.hasMatch(filename)) {
+    return false;
+  }
+  return true;
+}
+
+/// Resolves symbolic links on the deepest existing ancestor of [rawPath] and
+/// appends any remaining normalized segments so symlinked roots (e.g. `/var` ->
+/// `/private/var` on macOS/iOS) compare consistently before file creation.
+String resolveCanonicalPath(String rawPath) {
+  final normalized = path.normalize(path.absolute(rawPath));
+  final tailSegments = <String>[];
+  var current = normalized;
+  while (true) {
+    final type = FileSystemEntity.typeSync(current, followLinks: true);
+    if (type != FileSystemEntityType.notFound) {
+      try {
+        final resolved = type == FileSystemEntityType.directory
+            ? Directory(current).resolveSymbolicLinksSync()
+            : File(current).resolveSymbolicLinksSync();
+        return tailSegments.isEmpty
+            ? path.normalize(resolved)
+            : path.normalize(
+                path.joinAll([resolved, ...tailSegments.reversed]),
+              );
+      } on FileSystemException {
+        return normalized;
+      }
+    }
+    final parent = path.dirname(current);
+    if (parent == current) {
+      return normalized;
+    }
+    tailSegments.add(path.basename(current));
+    current = parent;
+  }
+}
+
+/// Returns `true` if [targetPath] resolves strictly inside [baseDirectoryPath].
+bool isPathWithinDirectory(String targetPath, String baseDirectoryPath) {
+  final canonicalBase = resolveCanonicalPath(baseDirectoryPath);
+  final canonicalTarget = resolveCanonicalPath(targetPath);
+  return path.isWithin(canonicalBase, canonicalTarget);
+}
+
+/// Returns `true` if [targetDirectoryPath] resolves to [baseDirectoryPath] or a
+/// subdirectory strictly inside it.
+bool isDirectoryWithinOrEqual(
+  String targetDirectoryPath,
+  String baseDirectoryPath,
+) {
+  final canonicalBase = resolveCanonicalPath(baseDirectoryPath);
+  final canonicalTarget = resolveCanonicalPath(targetDirectoryPath);
+  return path.equals(canonicalBase, canonicalTarget) ||
+      path.isWithin(canonicalBase, canonicalTarget);
+}
+
+/// Throws a [FileSystemException] if [filePath] resolves outside the configured
+/// base or target directory of [task].
+Future<void> verifyTaskDestinationPath(
+  DownloadTask task,
+  String filePath,
+) async {
+  switch (task) {
+    case final UriDownloadTask uriTask:
+      if (uriTask.directoryUri?.scheme == 'file') {
+        final dirPath = uriTask.directoryUri!.toFilePath(
+          windows: Platform.isWindows,
+        );
+        if (!isPathWithinDirectory(filePath, dirPath)) {
+          throw FileSystemException(
+            'Destination path escapes target directoryUri',
+            filePath,
+          );
+        }
+      }
+    default:
+      if (task.baseDirectory != BaseDirectory.root) {
+        final baseDir = await Task.baseDirectoryPath(task.baseDirectory);
+        if (!isPathWithinDirectory(filePath, baseDir)) {
+          throw FileSystemException(
+            'Destination path escapes base directory',
+            filePath,
+          );
+        }
+      }
+  }
+}
 
 /// Return url String composed of the [url] and the
 /// [urlQueryParameters], if given
@@ -131,45 +273,58 @@ Future<DownloadTask> taskWithSuggestedFilename(
         .value;
     // Try filename*=UTF-8'language'"encodedFilename"
     final encodedFilenameRegEx = RegExp(
-      'filename\\*=\\s*([^\']+)\'([^\']*)\'"?([^"]+)"?',
+      r'''filename\*=\s*([^']+)'([^']*)'(?:"([^"]+)"|([^;]+))''',
       caseSensitive: false,
     );
     var match = encodedFilenameRegEx.firstMatch(disposition);
+    final rawEncodedValue = (match?.group(3) ?? match?.group(4))?.trim();
     if (match != null &&
         match.group(1)?.isNotEmpty == true &&
-        match.group(3)?.isNotEmpty == true) {
+        rawEncodedValue?.isNotEmpty == true) {
       try {
-        final suggestedFilename = match.group(1)?.toUpperCase() == 'UTF-8'
-            ? Uri.decodeComponent(match.group(3)!)
-            : match.group(3)!;
-        return uniqueFilename(
-          task.copyWith(filename: suggestedFilename),
-          unique,
-        );
+        final decoded = match.group(1)?.toUpperCase() == 'UTF-8'
+            ? Uri.decodeComponent(rawEncodedValue!)
+            : rawEncodedValue!;
+        final sanitized = sanitizeFilename(decoded);
+        if (sanitized.isNotEmpty) {
+          return uniqueFilename(task.copyWith(filename: sanitized), unique);
+        }
       } on ArgumentError {
         _log.finest(
-          'Could not interpret suggested filename (UTF-8 url encoded) ${match.group(3)}',
+          'Could not interpret suggested filename (UTF-8 url encoded) $rawEncodedValue',
         );
       }
     }
-    // Try filename="filename"
+    // Try filename="filename" or filename=filename
     final plainFilenameRegEx = RegExp(
-      r'filename=\s*"?([^"]+)"?.*$',
+      r'filename=\s*(?:"([^"]+)"|([^;]+))',
       caseSensitive: false,
     );
     match = plainFilenameRegEx.firstMatch(disposition);
-    if (match != null && match.group(1)?.isNotEmpty == true) {
-      return uniqueFilename(task.copyWith(filename: match.group(1)), unique);
+    final rawPlainValue = (match?.group(1) ?? match?.group(2))?.trim();
+    if (rawPlainValue != null && rawPlainValue.isNotEmpty) {
+      final sanitized = sanitizeFilename(rawPlainValue);
+      if (sanitized.isNotEmpty) {
+        return uniqueFilename(task.copyWith(filename: sanitized), unique);
+      }
     }
   } catch (_) {}
   _log.finest('Could not determine suggested filename from server');
   // Try filename derived from last path segment of the url
   try {
-    final suggestedFilename = Uri.parse(task.url).pathSegments.last;
-    return uniqueFilename(task.copyWith(filename: suggestedFilename), unique);
+    final segments = Uri.parse(task.url).pathSegments;
+    if (segments.isNotEmpty) {
+      final sanitized = sanitizeFilename(segments.last);
+      if (sanitized.isNotEmpty) {
+        return uniqueFilename(task.copyWith(filename: sanitized), unique);
+      }
+    }
   } catch (_) {}
   _log.finest('Could not parse URL pathSegment for suggested filename');
-  // if everything fails, return the task with unchanged filename
-  // except for possibly making it unique
+  // If filename is still the '?' sentinel, fall back to a random safe filename
+  if (task.filename == DownloadTask.suggestedFilename) {
+    final fallbackFilename = Random.secure().nextInt(1 << 32).toString();
+    return uniqueFilename(task.copyWith(filename: fallbackFilename), unique);
+  }
   return uniqueFilename(task, unique);
 }

@@ -1,0 +1,265 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:background_downloader/background_downloader.dart';
+import 'package:background_downloader/src/desktop/desktop_downloader.dart';
+import 'package:background_downloader/src/utils.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  late Directory tempRoot;
+
+  setUpAll(() async {
+    tempRoot = await Directory.systemTemp.createTemp('bgd_security_test_');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+          const MethodChannel('plugins.flutter.io/path_provider'),
+          (MethodCall call) async => switch (call.method) {
+            'getApplicationDocumentsDirectory' => p.join(tempRoot.path, 'docs'),
+            'getTemporaryDirectory' => p.join(tempRoot.path, 'tmp'),
+            'getApplicationSupportDirectory' => p.join(
+              tempRoot.path,
+              'support',
+            ),
+            'getLibraryDirectory' => p.join(tempRoot.path, 'library'),
+            'getDownloadsDirectory' => p.join(tempRoot.path, 'downloads'),
+            _ => p.join(tempRoot.path, 'other'),
+          },
+        );
+  });
+
+  tearDownAll(() async {
+    if (await tempRoot.exists()) {
+      await tempRoot.delete(recursive: true);
+    }
+  });
+
+  group('SEC-01: Filename & Directory Sanitization and Path Containment', () {
+    test('sanitizeFilename neutralizes traversal, ADS, control chars, and reserved names', () {
+      expect(
+        sanitizeFilename('../../Library/Preferences/com.app.plist'),
+        equals('com.app.plist'),
+      );
+      expect(
+        sanitizeFilename(r'..\..\Windows\System32\evil.dll'),
+        equals('evil.dll'),
+      );
+      expect(sanitizeFilename('../..'), isEmpty);
+      expect(sanitizeFilename('.'), isEmpty);
+      expect(sanitizeFilename('?'), isEmpty);
+      expect(sanitizeFilename(':::'), isEmpty);
+      expect(
+        sanitizeFilename('installer.exe:Zone.Identifier'),
+        equals('installer.exe_Zone.Identifier'),
+      );
+      expect(sanitizeFilename('C:evil.dll'), equals('C_evil.dll'));
+      expect(
+        sanitizeFilename(':::doc.pdf::::::file:secret.env:::'),
+        equals('___doc.pdf______file_secret.env___'),
+      );
+      expect(sanitizeFilename('report\x00\x1f.pdf'), equals('report.pdf'));
+      expect(sanitizeFilename('trailing. . '), equals('trailing'));
+      expect(sanitizeFilename('CON'), isEmpty);
+      expect(sanitizeFilename('con.txt'), isEmpty);
+      expect(sanitizeFilename('NUL'), isEmpty);
+      expect(sanitizeFilename('COM1.log'), isEmpty);
+      expect(sanitizeFilename('LPT9'), isEmpty);
+      expect(sanitizeFilename('CON. '), isEmpty);
+      expect(
+        sanitizeFilename('../..', fallback: 'safe_default.bin'),
+        equals('safe_default.bin'),
+      );
+    });
+
+    test('taskWithSuggestedFilename sanitizes malicious Content-Disposition headers', () async {
+      final baseTask = DownloadTask(
+        url: 'https://example.com/',
+        filename: DownloadTask.suggestedFilename,
+      );
+
+      // Traversal in filename*
+      final t1 = await taskWithSuggestedFilename(baseTask, {
+        'content-disposition':
+            "attachment; filename*=UTF-8''..%2F..%2Fshared_prefs%2Fprefs.xml",
+      }, false);
+      expect(t1.filename, equals('prefs.xml'));
+
+      // Unquoted filename with trailing parameter
+      final t2 = await taskWithSuggestedFilename(baseTask, {
+        'Content-Disposition': 'attachment; filename=report.pdf; size=1024',
+      }, false);
+      expect(t2.filename, equals('report.pdf'));
+
+      // NTFS ADS / colon injection
+      final t3 = await taskWithSuggestedFilename(baseTask, {
+        'Content-Disposition':
+            'attachment; filename="installer.exe:Zone.Identifier"',
+      }, false);
+      expect(t3.filename, equals('installer.exe_Zone.Identifier'));
+
+      // Pure traversal + empty URL path falls back to random safe filename (never stays '?')
+      final t4 = await taskWithSuggestedFilename(baseTask, {
+        'Content-Disposition': 'attachment; filename="../.."',
+      }, false);
+      expect(t4.filename, isNot(equals(DownloadTask.suggestedFilename)));
+      expect(isValidFilename(t4.filename), isTrue);
+    });
+
+    test('Task constructors reject invalid filenames, double-slash escapes, drive prefixes, and ..', () {
+      // Double leading slash stripped completely
+      final tSlash = DownloadTask(
+        url: 'https://example.com/a.bin',
+        filename: 'a.bin',
+        directory: '///sub/dir',
+      );
+      expect(tSlash.directory, equals('sub/dir'));
+
+      final tBackslash = DownloadTask(
+        url: 'https://example.com/a.bin',
+        filename: 'a.bin',
+        directory: r'\\\server\share',
+      );
+      expect(tBackslash.directory, equals(r'server\share'));
+
+      // Parent traversal in directory rejected when baseDirectory != root
+      expect(
+        () => DownloadTask(
+          url: 'https://example.com/a.bin',
+          filename: 'a.bin',
+          directory: '../outside',
+        ),
+        throwsArgumentError,
+      );
+      expect(
+        () => DownloadTask(
+          url: 'https://example.com/a.bin',
+          filename: 'a.bin',
+          directory: r'sub\..\..\outside',
+        ),
+        throwsArgumentError,
+      );
+
+      // Windows drive prefix in directory rejected when baseDirectory != root
+      expect(
+        () => DownloadTask(
+          url: 'https://example.com/a.bin',
+          filename: 'a.bin',
+          directory: r'C:\Windows\Temp',
+        ),
+        throwsArgumentError,
+      );
+
+      // Invalid filenames rejected
+      for (final bad in [
+        '..',
+        '.',
+        'a/b',
+        r'a\b',
+        'file:ads',
+        'CON',
+        'nul.txt',
+        'trailing.',
+        'trailing ',
+        'bad\x00name.txt',
+      ]) {
+        expect(
+          () => DownloadTask(url: 'https://example.com/a.bin', filename: bad),
+          throwsArgumentError,
+          reason: 'Should reject filename "$bad"',
+        );
+      }
+    });
+
+    test('Task.fromJson enforces filename, directory, and enum bounds invariants', () {
+      final validJson = DownloadTask(
+        url: 'https://example.com/file.txt',
+        filename: 'file.txt',
+      ).toJson();
+
+      expect(
+        () => Task.createFromJson({
+          ...validJson,
+          'filename': '../../.ssh/authorized_keys',
+        }),
+        throwsArgumentError,
+      );
+      expect(
+        () => Task.createFromJson({...validJson, 'directory': '../../outside'}),
+        throwsArgumentError,
+      );
+      expect(
+        () => Task.createFromJson({...validJson, 'baseDirectory': 999}),
+        throwsArgumentError,
+      );
+      expect(
+        () => Task.createFromJson(
+          jsonDecode(
+            jsonEncode({
+              'taskType': 'UriDownloadTask',
+              'taskId': 'u1',
+              'url': 'https://example.com/f',
+              'directory': Uri.file(p.join(tempRoot.path, 'docs')).toString(),
+              'filename':
+                  ':::safe.txt::::::${Uri.file(p.join(tempRoot.path, 'outside.txt'))}:::',
+            }),
+          ),
+        ),
+        throwsArgumentError,
+      );
+    });
+
+    test('isPathWithinDirectory, getDestinationDirectoryPath, and createDirectory prevent escapes', () async {
+      final parentDir = Directory(p.join(tempRoot.path, 'parent'))
+        ..createSync(recursive: true);
+      final downloadsDir = Directory(p.join(tempRoot.path, 'downloads'))
+        ..createSync(recursive: true);
+
+      expect(
+        isPathWithinDirectory(
+          p.join(parentDir.path, 'sub', 'a.txt'),
+          parentDir.path,
+        ),
+        isTrue,
+      );
+      expect(
+        isPathWithinDirectory(
+          p.join(parentDir.path, '..', 'escape.txt'),
+          parentDir.path,
+        ),
+        isFalse,
+      );
+
+      final desktop = DesktopDownloader();
+      expect(
+        await desktop.getDestinationDirectoryPath(
+          SharedStorage.downloads,
+          '../escape',
+        ),
+        isNull,
+      );
+      expect(
+        await desktop.getDestinationDirectoryPath(
+          SharedStorage.downloads,
+          r'C:\Windows',
+        ),
+        isNull,
+      );
+      expect(
+        await desktop.getDestinationDirectoryPath(
+          SharedStorage.downloads,
+          r'\\sub',
+        ),
+        equals(p.join(downloadsDir.path, 'sub')),
+      );
+
+      expect(
+        () => FileDownloader().uri.createDirectory(parentDir.uri, '../escape'),
+        throwsArgumentError,
+      );
+    });
+  });
+}

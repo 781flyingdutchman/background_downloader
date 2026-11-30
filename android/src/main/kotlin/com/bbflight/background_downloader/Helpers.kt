@@ -223,6 +223,74 @@ fun getUriFromFilePath(context: Context, filePath: String): String? {
     }
 }
 
+private val controlCharsRegEx = Regex("""[\u0000-\u001F\u007F]""")
+private val illegalFilenameCharsRegEx = Regex("""[:<>"|?*]""")
+private val trailingDotsAndSpacesRegEx = Regex("""[. ]+$""")
+private val onlyUnderscoresOrDotsRegEx = Regex("""^[_.]+$""")
+private val windowsReservedNameRegEx =
+    Regex("""^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$""", RegexOption.IGNORE_CASE)
+
+/**
+ * Sanitizes an untrusted [rawFilename] into a safe single-segment filename.
+ *
+ * Normalizes `\` to `/`, extracts only the basename after the final `/`, strips control
+ * characters and trailing dots/spaces, replaces reserved filesystem/delimiter characters
+ * (`:`, `<`, `>`, `"`, `|`, `?`, `*`) with `_`, and rejects empty strings, `.`, `..`, and
+ * Windows reserved device names (returning `""` if nothing safe remains).
+ */
+fun sanitizeFilename(rawFilename: String): String {
+    if (rawFilename == "?") {
+        return ""
+    }
+    var s = rawFilename.replace('\\', '/')
+    val lastSlash = s.lastIndexOf('/')
+    if (lastSlash != -1) {
+        s = s.substring(lastSlash + 1)
+    }
+    s = controlCharsRegEx.replace(s, "").trim()
+    s = illegalFilenameCharsRegEx.replace(s, "_")
+    s = trailingDotsAndSpacesRegEx.replaceFirst(s, "")
+    if (s.isEmpty() ||
+        s == "." ||
+        s == ".." ||
+        onlyUnderscoresOrDotsRegEx.matches(s) ||
+        windowsReservedNameRegEx.matches(s)
+    ) {
+        return ""
+    }
+    return s
+}
+
+/**
+ * Returns `true` if [file] resolves strictly inside [baseDir] after canonicalization.
+ */
+fun isFileWithinDirectory(file: File, baseDir: File): Boolean {
+    return try {
+        val canonicalBase = baseDir.canonicalPath
+        val canonicalFile = file.canonicalPath
+        val prefix =
+            if (canonicalBase.endsWith(File.separator)) canonicalBase else "$canonicalBase${File.separator}"
+        canonicalFile.startsWith(prefix)
+    } catch (_: Exception) {
+        false
+    }
+}
+
+/**
+ * Returns `true` if [dir] resolves to [baseDir] or a subdirectory strictly inside it.
+ */
+fun isDirectoryWithinOrEqual(dir: File, baseDir: File): Boolean {
+    return try {
+        val canonicalBase = baseDir.canonicalPath
+        val canonicalDir = dir.canonicalPath
+        val prefix =
+            if (canonicalBase.endsWith(File.separator)) canonicalBase else "$canonicalBase${File.separator}"
+        canonicalDir == canonicalBase || canonicalDir.startsWith(prefix)
+    } catch (_: Exception) {
+        false
+    }
+}
+
 /**
  * Suggests a filename based on response headers and a URL. If none can be derived, returns ""
  *
@@ -237,29 +305,39 @@ fun suggestFilename(responseHeaders: Map<String, List<String>>, url: String): St
         if (disposition != null) {
             // Try filename*=UTF-8'language'"encodedFilename"
             val encodedFilenameRegEx =
-                Regex("""filename\*=\s*([^']+)'([^']*)'"?([^"]+)"?""", RegexOption.IGNORE_CASE)
+                Regex("""filename\*=\s*([^']+)'([^']*)'(?:"([^"]+)"|([^;]+))""", RegexOption.IGNORE_CASE)
             var match = encodedFilenameRegEx.find(disposition)
-            if (match != null && match.groupValues[1].isNotEmpty() && match.groupValues[3].isNotEmpty()) {
+            val rawEncoded = (match?.groupValues?.getOrNull(3)?.ifEmpty { null }
+                ?: match?.groupValues?.getOrNull(4))?.trim()
+            if (match != null && match.groupValues[1].isNotEmpty() && !rawEncoded.isNullOrEmpty()) {
                 try {
-                    val suggestedFilename = if (match.groupValues[1].uppercase() == "UTF-8") {
-                        URLDecoder.decode(match.groupValues[3], "UTF-8")
+                    val decoded = if (match.groupValues[1].uppercase() == "UTF-8") {
+                        URLDecoder.decode(rawEncoded, "UTF-8")
                     } else {
-                        match.groupValues[3]
+                        rawEncoded
                     }
-                    return suggestedFilename
+                    val sanitized = sanitizeFilename(decoded)
+                    if (sanitized.isNotEmpty()) {
+                        return sanitized
+                    }
                 } catch (_: IllegalArgumentException) {
                     Log.d(
                         TAG,
-                        "Could not interpret suggested filename (UTF-8 url encoded) ${match.groupValues[3]}"
+                        "Could not interpret suggested filename (UTF-8 url encoded) $rawEncoded"
                     )
                 }
             }
-            // Try filename="filename"
+            // Try filename="filename" or filename=filename
             val plainFilenameRegEx =
-                Regex("""filename=\s*"?([^"]+)"?.*$""", RegexOption.IGNORE_CASE)
+                Regex("""filename=\s*(?:"([^"]+)"|([^;]+))""", RegexOption.IGNORE_CASE)
             match = plainFilenameRegEx.find(disposition)
-            if (match != null && match.groupValues[1].isNotEmpty()) {
-                return match.groupValues[1]
+            val rawPlain = (match?.groupValues?.getOrNull(1)?.ifEmpty { null }
+                ?: match?.groupValues?.getOrNull(2))?.trim()
+            if (!rawPlain.isNullOrEmpty()) {
+                val sanitized = sanitizeFilename(rawPlain)
+                if (sanitized.isNotEmpty()) {
+                    return sanitized
+                }
             }
         }
     } catch (_: Throwable) {
@@ -267,7 +345,7 @@ fun suggestFilename(responseHeaders: Map<String, List<String>>, url: String): St
     // Try filename derived from last path segment of the url
     try {
         val uri = Uri.parse(url)
-        return getFilenameFromUri(uri)
+        return sanitizeFilename(getFilenameFromUri(uri))
     } catch (_: Throwable) {
     }
     return "" // Default fallback

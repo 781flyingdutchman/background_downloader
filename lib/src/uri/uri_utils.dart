@@ -16,6 +16,26 @@ import 'package:path/path.dart' as p;
 
 import '../native_downloader.dart';
 import '../task.dart';
+import '../utils.dart';
+
+List<String> _validateNewDirectorySegments(String newDirectoryName) {
+  if (RegExp(r'^[a-zA-Z]:').hasMatch(newDirectoryName)) {
+    throw ArgumentError(
+      'newDirectoryName cannot contain a drive prefix: $newDirectoryName',
+    );
+  }
+  final cleanedSegments = newDirectoryName
+      .split(RegExp(r'[\\/]+'))
+      .where((segment) => segment.isNotEmpty)
+      .toList();
+  if (cleanedSegments.isEmpty ||
+      cleanedSegments.any((segment) => segment == '.' || segment == '..')) {
+    throw ArgumentError(
+      'Invalid newDirectoryName (cannot be empty or contain . or ..): $newDirectoryName',
+    );
+  }
+  return cleanedSegments;
+}
 
 /// Base implementation of the utilities related to File, Uri and filePath
 /// manipulation.
@@ -318,11 +338,13 @@ final class _DesktopUriUtils(super.downloader) extends UriUtils {
     final parentPath = parentDirectoryUri.toFilePath(
       windows: Platform.isWindows,
     );
-    final cleanedSegments = newDirectoryName
-        .split(RegExp(r'[\\/]+'))
-        .where((segment) => segment.isNotEmpty)
-        .toList();
+    final cleanedSegments = _validateNewDirectorySegments(newDirectoryName);
     final fullPath = p.joinAll([parentPath, ...cleanedSegments]);
+    if (!isPathWithinDirectory(fullPath, parentPath)) {
+      throw ArgumentError(
+        'newDirectoryName escapes parent directory: $newDirectoryName',
+      );
+    }
     final createdDirectory = await Directory(fullPath).create(recursive: true);
     return createdDirectory.uri;
   }
@@ -473,6 +495,7 @@ final class _NativeUriUtils(super.downloader) extends UriUtils {
     String newDirectoryName, {
     bool persistedUriPermission = false,
   }) async {
+    _validateNewDirectorySegments(newDirectoryName);
     final uriString = (await _methodChannel.invokeMethod<String>(
       'createDirectory',
       [parentDirectoryUri.toString(), newDirectoryName, persistedUriPermission],

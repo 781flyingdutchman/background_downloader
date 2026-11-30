@@ -311,8 +311,17 @@ public class ParallelDownloader: NSObject {
     private func stitchChunks() -> TaskStatus {
         do {
             let fileManager = FileManager.default
-            let outputFilePath = getFilePath(for: parentTask)!
+            guard let outputFilePath = getFilePath(for: parentTask) else {
+                os_log("Invalid destination path for parallel download taskId %@", log: log, type: .error, parentTask.taskId)
+                return TaskStatus.failed
+            }
             let outputFile = URL(fileURLWithPath: outputFilePath)
+            if parentTask.baseDirectory != BaseDirectory.root.rawValue,
+               let targetDir = try? directoryForTask(task: parentTask),
+               !isFileURL(outputFile, within: targetDir) {
+                os_log("Parallel download destination escapes target directory: %@", log: log, type: .error, outputFilePath)
+                return TaskStatus.failed
+            }
             if fileManager.fileExists(atPath: outputFilePath) {
                 try? fileManager.removeItem(at: outputFile)
             }

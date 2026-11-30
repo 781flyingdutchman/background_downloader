@@ -105,13 +105,16 @@ final class UriDownloadTask extends DownloadTask with _UriTaskMixin {
                ),
              );
            }(),
-           (String filename, Uri(scheme: 'file')) => pack(
-             filename,
-             Uri.file(
-               '${directoryUri.path}/$filename',
-               windows: Platform.isWindows,
-             ),
-           ),
+           (String filename, Uri(scheme: 'file')) =>
+             isValidFilename(filename)
+                 ? pack(
+                     filename,
+                     Uri.file(
+                       '${directoryUri.path}/$filename',
+                       windows: Platform.isWindows,
+                     ),
+                   )
+                 : throw ArgumentError('Invalid filename: $filename'),
            _ => filename,
          },
        ) {
@@ -119,9 +122,6 @@ final class UriDownloadTask extends DownloadTask with _UriTaskMixin {
       Task.allowedUriSchemes.contains(directoryUri.scheme),
       'Directory URI scheme must be one of ${Task.allowedUriSchemes}',
     );
-    if (_pathSeparatorRegExp.hasMatch(filename ?? '')) {
-      throw ArgumentError('Filename cannot contain path separators');
-    }
   }
 
   /// Creates [Task] object from JsonMap
