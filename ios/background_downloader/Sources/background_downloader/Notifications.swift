@@ -489,9 +489,13 @@ func registerNotificationCategories() {
                            intentIdentifiers: [],
                            hiddenPreviewsBodyPlaceholder: "",
                            options: .customDismissAction)
-    // Register the notification type.
+    // Register the notification categories, preserving any registered by other plugins or the host app.
     let notificationCenter = UNUserNotificationCenter.current()
-    notificationCenter.setNotificationCategories([runningWithPauseCategory, runningWithoutPauseCategory, pausedCategory, completeCategory, errorCategory, canceledCategory])
+    let newCategories: Set<UNNotificationCategory> = [runningWithPauseCategory, runningWithoutPauseCategory, pausedCategory, completeCategory, errorCategory, canceledCategory]
+    notificationCenter.getNotificationCategories { existingCategories in
+        let preserved = existingCategories.filter { !ourCategories.contains($0.identifier) }
+        notificationCenter.setNotificationCategories(preserved.union(newCategories))
+    }
 }
 
 /// Returns a JSON string for this NotificationConfig, or nil

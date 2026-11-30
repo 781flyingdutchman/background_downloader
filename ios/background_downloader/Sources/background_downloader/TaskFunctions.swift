@@ -413,7 +413,9 @@ func getContentLength(responseHeaders: [AnyHashable: Any], task: Task) -> Int64 
 /// Sets the mimeType and charSet extracted from the Content-Type header
 /// in [responseHeaders] and stores in static maps keyed by [task.taskId]
 func extractContentType(responseHeaders: [AnyHashable: Any], task: Task)  {
-    guard let contentType = responseHeaders["Content-Type"] as? String else { return }
+    guard let contentType = responseHeaders.first(where: {
+        ($0.key as? String)?.lowercased() == "content-type"
+    })?.value as? String else { return }
     let regEx = try! NSRegularExpression(pattern: #"(.*);\s*charset\s*=(.*)"#)
     let range = NSMakeRange(0, contentType.utf16.count)
     let match = regEx.firstMatch(in: contentType, options: [], range: range)
@@ -597,13 +599,16 @@ func processStatusUpdate(task: Task, status: TaskStatus, taskException: TaskExce
     }
     if providesStatusUpdates(downloadTask: task) || retryNeeded {
         let arg = statusUpdate.argList()
-        if !postOnBackgroundChannel(method: "statusUpdate", task: task, arg: arg) {
+        let storeStatusLocally = {
             // store update locally as a merged task/status JSON string, without error info
-            guard let jsonData = try? JSONEncoder().encode(statusUpdate)
-            else {
+            guard let jsonData = try? JSONEncoder().encode(statusUpdate) else {
                 os_log("Could not store status update locally", log: log, type: .debug)
-                return }
+                return
+            }
             storeLocally(prefsKey: BDPlugin.keyStatusUpdateMap, taskId: task.taskId, item: jsonData)
+        }
+        if !postOnBackgroundChannel(method: "statusUpdate", task: task, arg: arg, onMainThreadFailure: storeStatusLocally) {
+            storeStatusLocally()
         }
     }
     if isFinalState(status: status) {
@@ -642,13 +647,21 @@ func processProgressUpdate(task: Task, progress: Double, expectedFileSize: Int64
         let millis = timeRemaining * 1000.0
         // Guard against NaN, infinity, and out-of-range finite values (Double(Int.max) rounds up to 2^63)
         let timeRemainingMillis = millis >= Double(Int.min) && millis < Double(Int.max) ? Int(millis) : -1000
-        if (!postOnBackgroundChannel(method: "progressUpdate", task: task, arg: [progress, expectedFileSize, networkSpeed, timeRemainingMillis] as [Any])) {
+        let storeProgressLocally = {
             // store update locally as a merged task/progress JSON string
-            guard let jsonData = try? JSONEncoder().encode(TaskProgressUpdate(task: task, progress: progress, expectedFileSize: expectedFileSize))
-            else {
+            guard let jsonData = try? JSONEncoder().encode(TaskProgressUpdate(task: task, progress: progress, expectedFileSize: expectedFileSize)) else {
                 os_log("Could not store progress update locally", log: log, type: .info)
-                return }
+                return
+            }
             storeLocally(prefsKey: BDPlugin.keyProgressUpdateMap, taskId: task.taskId, item: jsonData)
+        }
+        if !postOnBackgroundChannel(
+            method: "progressUpdate",
+            task: task,
+            arg: [progress, expectedFileSize, networkSpeed, timeRemainingMillis] as [Any],
+            onMainThreadFailure: storeProgressLocally
+        ) {
+            storeProgressLocally()
         }
     }
 }
@@ -671,12 +684,27 @@ func processResumeData(task: Task, resumeData: Data) -> Bool {
     BDPlugin.propertyLock.withLock {
         BDPlugin.localResumeData[task.taskId] = resumeDataAsBase64String
     }
-    if !postOnBackgroundChannel(method: "resumeData", task: task, arg: resumeDataAsBase64String) {
-        // store resume data locally
-        guard let jsonData = try? JSONEncoder().encode(ResumeData(task: task, data: resumeDataAsBase64String))
-        else {
+    let encodeResumeData = { () -> Data? in
+        guard let jsonData = try? JSONEncoder().encode(ResumeData(task: task, data: resumeDataAsBase64String)) else {
             os_log("Could not store resume data locally", log: log, type: .info)
-            return false}
+            return nil
+        }
+        return jsonData
+    }
+    if !postOnBackgroundChannel(
+        method: "resumeData",
+        task: task,
+        arg: resumeDataAsBase64String,
+        onMainThreadFailure: {
+            if let jsonData = encodeResumeData() {
+                storeLocally(prefsKey: BDPlugin.keyResumeDataMap, taskId: task.taskId, item: jsonData)
+            }
+        }
+    ) {
+        // store resume data locally
+        guard let jsonData = encodeResumeData() else {
+            return false
+        }
         storeLocally(prefsKey: BDPlugin.keyResumeDataMap, taskId: task.taskId, item: jsonData)
     }
     return true
@@ -694,7 +722,15 @@ func getBackgroundChannel() -> FlutterMethodChannel? {
 /// Post method message on backgroundChannel with arguments and return true if this was successful
 ///
 /// [arg] can be a list or a single variable
-func postOnBackgroundChannel(method: String, task:Task, arg: Any) -> Bool {
+func postOnBackgroundChannel(
+    method: String,
+    task: Task,
+    arg: Any,
+    onMainThreadFailure: (() -> Void)? = nil
+) -> Bool {
+    if BDPlugin.forceFailPostOnBackgroundChannel {
+        return false
+    }
     guard let channel = BDPlugin.backgroundChannel else {
         os_log("Could not find background channel", log: log, type: .error)
         return false
@@ -711,26 +747,32 @@ func postOnBackgroundChannel(method: String, task:Task, arg: Any) -> Bool {
     }
     if Thread.isMainThread {
         DispatchQueue.main.async {
-            channel.invokeMethod(method, arguments: argsList)
+            channel.invokeMethod(method, arguments: argsList, result: { r in
+                if !((r as? Bool) == true) || BDPlugin.forceFailPostOnBackgroundChannel {
+                    onMainThreadFailure?()
+                }
+            })
         }
         return true
     }
+    let resultLock = NSLock()
     var success = false
     updatesQueue.sync {
-        let dispatchGroup = DispatchGroup()
-        dispatchGroup.enter()
+        let semaphore = DispatchSemaphore(value: 0)
         DispatchQueue.main.async {
-            channel.invokeMethod(method, arguments: argsList, result: {(r: Any?) -> () in
-                success = !(r is FlutterError)
-                if BDPlugin.forceFailPostOnBackgroundChannel {
-                    success = false
+            channel.invokeMethod(method, arguments: argsList, result: { (r: Any?) -> Void in
+                let ok = (r as? Bool) == true && !BDPlugin.forceFailPostOnBackgroundChannel
+                resultLock.withLock {
+                    success = ok
                 }
-                dispatchGroup.leave()
+                semaphore.signal()
             })
         }
-        dispatchGroup.wait()
+        if semaphore.wait(timeout: .now() + .seconds(5)) == .timedOut {
+            os_log("Timed out posting %{public}@ on background channel for taskId %@", log: log, type: .info, method, task.taskId)
+        }
     }
-    return success
+    return resultLock.withLock { success }
 }
 
 /// Store the [item] in preferences under [prefsKey], keyed by [taskId]
@@ -738,10 +780,12 @@ func postOnBackgroundChannel(method: String, task:Task, arg: Any) -> Bool {
 /// [item] is a JsonEncoded Data object
 func storeLocally(prefsKey: String, taskId: String,
                   item: Data) {
-    let defaults = UserDefaults.standard
-    var map = defaults.dictionary(forKey: prefsKey) ?? [:]
-    map[taskId] = String(data: item, encoding: .utf8)
-    defaults.set(map, forKey: prefsKey)
+    BDPlugin.localStorageLock.withLock {
+        let defaults = UserDefaults.standard
+        var map = defaults.dictionary(forKey: prefsKey) ?? [:]
+        map[taskId] = String(data: item, encoding: .utf8)
+        defaults.set(map, forKey: prefsKey)
+    }
 }
 
 /// Returns a JSON string for this Task, or nil

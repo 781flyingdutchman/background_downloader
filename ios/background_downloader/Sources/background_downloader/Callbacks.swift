@@ -29,21 +29,23 @@ private func invokeCallback(withMethod methodName: String, forTask task: Task) a
     }
     return await withCheckedContinuation { continuation in
         os_log("Invoking %{public}@ for taskId %@", log: log, type: .info, methodName, task.taskId)
-        callbackChannel.invokeMethod(methodName, arguments: jsonStringFor(task: task), result: { result in
-            guard let jsonString = result as? String else {
-                if let error = result as? FlutterError {
-                    os_log("Error invoking %{public}@: %@", log: log, type: .error, methodName, error.message ?? "nil")
+        DispatchQueue.main.async {
+            callbackChannel.invokeMethod(methodName, arguments: jsonStringFor(task: task), result: { result in
+                guard let jsonString = result as? String else {
+                    if let error = result as? FlutterError {
+                        os_log("Error invoking %{public}@: %@", log: log, type: .error, methodName, error.message ?? "nil")
+                    }
+                    continuation.resume(returning: nil)
+                    return
                 }
-                continuation.resume(returning: nil)
-                return
-            }
-            if methodName == "beforeTaskStartCallback" {
-                continuation.resume(returning: try? JSONDecoder().decode(TaskStatusUpdate.self, from: (jsonString).data(using: .utf8)!))
-            }
-            else {
-                continuation.resume(returning: taskFrom(jsonString: jsonString))
-            }
-        })
+                if methodName == "beforeTaskStartCallback" {
+                    continuation.resume(returning: try? JSONDecoder().decode(TaskStatusUpdate.self, from: (jsonString).data(using: .utf8)!))
+                }
+                else {
+                    continuation.resume(returning: taskFrom(jsonString: jsonString))
+                }
+            })
+        }
     }
 }
 
@@ -69,13 +71,15 @@ func invokeOnTaskFinishedCallback(taskStatusUpdate: TaskStatusUpdate) async -> B
         return false
     }
     return await withCheckedContinuation { continuation in
-        callbackChannel.invokeMethod("onTaskFinishedCallback", arguments: jsonStringFor(taskStatusUpdate: taskStatusUpdate), result: { result in
-            if let error = result as? FlutterError {
-                os_log("Error invoking onTaskFinishedCallback: %@", log: log, type: .error, error.message ?? "nil")
-                continuation.resume(returning: false)
-            }  else {
-                continuation.resume(returning: true)
-            }
-        })
+        DispatchQueue.main.async {
+            callbackChannel.invokeMethod("onTaskFinishedCallback", arguments: jsonStringFor(taskStatusUpdate: taskStatusUpdate), result: { result in
+                if let error = result as? FlutterError {
+                    os_log("Error invoking onTaskFinishedCallback: %@", log: log, type: .error, error.message ?? "nil")
+                    continuation.resume(returning: false)
+                }  else {
+                    continuation.resume(returning: true)
+                }
+            })
+        }
     }
 }

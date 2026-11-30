@@ -137,6 +137,7 @@ func createTempFileWithRange(from fileURL: URL, start: UInt64, contentLength: UI
     guard let inputHandle = try? FileHandle(forReadingFrom: fileURL),
           let outputHandle = try? FileHandle(forWritingTo: tempFileURL) else {
         os_log("Cannot open file handles for partial upload temporary file creation", log: log, type: .error)
+        try? fileManager.removeItem(at: tempFileURL)
         return nil
     }
     defer {
@@ -159,6 +160,7 @@ func createTempFileWithRange(from fileURL: URL, start: UInt64, contentLength: UI
     } catch {
         os_log("Cannot create temporary file for partial upload: %@", log: log, type: .error,
                error.localizedDescription)
+        try? fileManager.removeItem(at: tempFileURL)
         return nil
     }
     return tempFileURL

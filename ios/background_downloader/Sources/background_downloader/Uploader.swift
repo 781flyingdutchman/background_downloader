@@ -61,6 +61,9 @@ public class Uploader : NSObject, URLSessionTaskDelegate, StreamDelegate {
             os_log("Could not open temporary file %@", log: log, type: .error, outputFileUrl().path)
             return false
         }
+        defer {
+            try? fileHandle.close()
+        }
         // field portion of the multipart, all in one string
         // multiple values should be encoded as '"value1", "value2", ...'
         let multiValueRegEx = try! NSRegularExpression(pattern: #"^(?:"[^"]+"\s*,\s*)+"[^"]+"$"#, options: [])
@@ -106,6 +109,10 @@ public class Uploader : NSObject, URLSessionTaskDelegate, StreamDelegate {
                   let field = task.fileField,
                   let mime = task.mimeType else { return false }
             filesData = [(field, filePath, mime)]
+        }
+        guard !filesData.isEmpty else {
+            os_log("No files to upload for taskId %@", log: log, type: .error, task.taskId)
+            return false
         }
         for (index, (fileField, path, mimeType)) in filesData.enumerated() {
             let scopedUrl = maybeDecodedFileUri?.path == path

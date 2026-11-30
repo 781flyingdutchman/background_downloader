@@ -123,31 +123,34 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
             os_log("Could not find task related to urlSessionTask %d", log: log, type: .error, task.taskIdentifier)
             return
         }
-        if BDPlugin.propertyLock.withLock( {
-            BDPlugin.taskIdsProgrammaticallyCanceledBeforeStart.remove(bgdTask.taskId) != nil
-        }) {
-            // task was canceled before start and the
-            // status update already generated, so simply return without any further processing
-            return
-        }
         let multipartUploader = BDPlugin.propertyLock.withLock {
             BDPlugin.uploaderForUrlSessionTaskIdentifier.removeValue(forKey: task.taskIdentifier)
         }
         if let uploader = multipartUploader {
             try? FileManager.default.removeItem(at: uploader.outputFileUrl())
         }
-        let responseStatusCode = (task.response as? HTTPURLResponse)?.statusCode ?? 0
-        let responseStatusDescription = HTTPURLResponse.localizedString(forStatusCode: responseStatusCode)
-        let responseHeaders = (task.response as? HTTPURLResponse)?.allHeaderFields
-        let notificationConfig = getNotificationConfigFrom(urlSessionTask: task)
-        if let tempUploadUrl = BDPlugin.propertyLock.withLock({ BDPlugin.tasksWithTempUploadFile.removeValue(forKey: bgdTask.taskId) }) {
-            try? FileManager.default.removeItem(at: tempUploadUrl)
-        }
+        BDPlugin.removeTempUploadFile(taskId: bgdTask.taskId)
         if let hq = BDPlugin.currentHoldingQueue() {
             _Concurrency.Task {
                 await hq.taskFinished(bgdTask)
             }
         }
+        if BDPlugin.propertyLock.withLock({
+            BDPlugin.taskIdsProgrammaticallyCanceledBeforeStart.remove(bgdTask.taskId) != nil
+        }) {
+            // task was canceled before start and the
+            // status update already generated, so clean up remaining per-task state and return
+            BDPlugin.propertyLock.withLock {
+                BDPlugin.initialResponseDataProcessed.remove(bgdTask.taskId)
+                BDPlugin.responseBodyData.removeValue(forKey: bgdTask.taskId)
+                BDPlugin.remainingBytesToDownload.removeValue(forKey: bgdTask.taskId)
+            }
+            return
+        }
+        let responseStatusCode = (task.response as? HTTPURLResponse)?.statusCode ?? 0
+        let responseStatusDescription = HTTPURLResponse.localizedString(forStatusCode: responseStatusCode)
+        let responseHeaders = (task.response as? HTTPURLResponse)?.allHeaderFields
+        let notificationConfig = getNotificationConfigFrom(urlSessionTask: task)
         let responseBody = getResponseBody(taskId: bgdTask.taskId)
         let taskWasProgramaticallyCanceledAfterStart = BDPlugin.propertyLock.withLock( {
             BDPlugin.taskIdsProgrammaticallyCanceledAfterStart.remove(bgdTask.taskId) != nil
@@ -579,6 +582,7 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                 os_log("No handler or no identifier match in urlSessionDidFinishEvents", log: log, type: .info)
                 return
             }
+            UrlSessionDelegate.backgroundCompletionHandler = nil
             handler()
         }
     }
@@ -728,13 +732,17 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
             guard let newAuth = authTask?.options?.auth else { return (authTask ?? task, taskWasModified) }
             // Insert query parameters and headers
             taskWasModified = true
+            let queryParams = newAuth.getExpandedAccessQueryParams()
             let uri = newAuth.addOrUpdateQueryParams(
                 url: authTask!.url,
-                queryParams: newAuth.getExpandedAccessQueryParams()
+                queryParams: queryParams
             )
+            let updatedUrls = authTask!.urls?.map { chunkUrl in
+                newAuth.addOrUpdateQueryParams(url: chunkUrl, queryParams: queryParams)?.absoluteString ?? chunkUrl
+            }
             var headers = authTask!.headers
             headers.merge(newAuth.getExpandedAccessHeaders()) { (_, new) in new }
-            authTask = authTask!.copyWith(url: uri?.absoluteString ?? authTask!.url, headers: headers)
+            authTask = authTask!.copyWith(url: uri?.absoluteString ?? authTask!.url, urls: updatedUrls, headers: headers)
         }
         authTask = authTask ?? task
         guard task.options?.hasOnStartCallback() == true else { return (authTask!, taskWasModified) }
