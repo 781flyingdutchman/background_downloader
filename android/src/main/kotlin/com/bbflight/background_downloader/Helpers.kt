@@ -2,6 +2,7 @@ package com.bbflight.background_downloader
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -16,51 +17,73 @@ import java.io.File
 import java.net.URLDecoder
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 import kotlin.io.path.Path
 import kotlin.io.path.pathString
 
+/**
+ * Returns `true` if [context] belongs to a debuggable application build.
+ */
+fun isDebuggableApp(context: Context): Boolean =
+    (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
 
 /**
- * Installs a custom X509 TrustManager that accepts all certificates. Future
- * HTTPS calls will therefore not check the validity of the TLS certificate.
+ * Creates a plugin-scoped [SSLSocketFactory] with a custom [X509TrustManager] that accepts all
+ * certificates, ONLY when [isDebuggable] is `true`. Returns `null` in release builds without
+ * mutating [HttpsURLConnection.getDefaultSSLSocketFactory].
+ */
+internal fun createUntrustedSslSocketFactory(isDebuggable: Boolean): SSLSocketFactory? {
+    if (!isDebuggable) {
+        return null
+    }
+    val trustAllCerts = arrayOf<TrustManager>(
+        @SuppressLint("CustomX509TrustManager")
+        object : X509TrustManager {
+            @SuppressLint("TrustAllX509TrustManager")
+            override fun checkClientTrusted(
+                chain: Array<java.security.cert.X509Certificate>,
+                authType: String
+            ) {
+            }
+
+            @SuppressLint("TrustAllX509TrustManager")
+            override fun checkServerTrusted(
+                chain: Array<java.security.cert.X509Certificate>,
+                authType: String
+            ) {
+            }
+
+            override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> {
+                return arrayOf()
+            }
+        }
+    )
+    val sslContext = SSLContext.getInstance("TLS")
+    sslContext.init(null, trustAllCerts, java.security.SecureRandom())
+    return sslContext.socketFactory
+}
+
+/**
+ * Configures a plugin-scoped X509 TrustManager that accepts all certificates for debuggable builds.
+ * Does NOT modify the process-wide [HttpsURLConnection] default SSLSocketFactory.
  *
  * DO NOT CONFIGURE THE DOWNLOADER TO BYPASS CERTIFICATE VALIDATION IN RELEASE
  */
-fun acceptUntrustedCertificates() {
+fun acceptUntrustedCertificates(context: Context) {
+    if (!isDebuggableApp(context)) {
+        Log.e(
+            BDPlugin.TAG,
+            "Refusing to bypass TLS certificate validation in a non-debuggable build."
+        )
+        return
+    }
     try {
-        // Create a trust manager that does not validate certificate chains
-        val trustAllCerts = arrayOf<TrustManager>(
-            @SuppressLint("CustomX509TrustManager")
-            object : X509TrustManager {
-                @SuppressLint("TrustAllX509TrustManager")
-                override fun checkClientTrusted(
-                    chain: Array<java.security.cert.X509Certificate>,
-                    authType: String
-                ) {
-                }
-
-                @SuppressLint("TrustAllX509TrustManager")
-                override fun checkServerTrusted(
-                    chain: Array<java.security.cert.X509Certificate>,
-                    authType: String
-                ) {
-                }
-
-                override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> {
-                    return arrayOf()
-                }
-            })
-
-        // Install the all-trusting trust manager
-        val sslContext = SSLContext.getInstance("TLS")
-        sslContext.init(null, trustAllCerts, java.security.SecureRandom())
-        // Create an ssl socket factory with our all-trusting manager
-        HttpsURLConnection.setDefaultSSLSocketFactory(sslContext.socketFactory)
+        BDPlugin.customSslSocketFactory = createUntrustedSslSocketFactory(isDebuggable = true)
         Log.w(
-            BDPlugin.TAG, "Bypassing TLS certificate validation\n" +
-                    "HTTPS calls will NOT check the validity of the TLS certificate."
+            BDPlugin.TAG, "Bypassing TLS certificate validation for background_downloader\n" +
+                    "Plugin HTTPS calls will NOT check the validity of the TLS certificate."
         )
     } catch (e: Exception) {
         throw RuntimeException(e)

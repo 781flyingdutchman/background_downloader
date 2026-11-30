@@ -37,6 +37,7 @@ import java.net.URL
 import java.net.URLDecoder
 import java.net.MalformedURLException
 import java.util.UUID
+import javax.net.ssl.HttpsURLConnection
 import kotlin.concurrent.read
 import kotlin.concurrent.write
 import androidx.core.content.edit
@@ -717,6 +718,11 @@ open class TaskRunner(
             } as HttpURLConnection) {
                 activeConnection = this
                 try {
+                    if (this is HttpsURLConnection && isDebuggableApp(context.appContext)) {
+                        BDPlugin.customSslSocketFactory?.let { customFactory ->
+                            this.sslSocketFactory = customFactory
+                        }
+                    }
                     requestMethod = task.httpRequestMethod
                     connectTimeout = requestTimeoutSeconds * 1000
                     readTimeout = requestTimeoutSeconds * 1000

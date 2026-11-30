@@ -136,6 +136,8 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             Collections.synchronizedMap(mutableMapOf<String, Long>()) // <taskId, size>
         var haveLoggedProxyMessage = false
         var holdingQueue: HoldingQueue? = null
+        @Volatile
+        var customSslSocketFactory: javax.net.ssl.SSLSocketFactory? = null
 
         /**
          * Enqueue a WorkManager task based on the provided parameters
@@ -1492,11 +1494,15 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
     }
 
     /**
-     * Bypass the certificate validation
+     * Bypass the certificate validation (debuggable builds only, plugin-scoped)
      */
     private suspend fun methodConfigBypassTLSCertificateValidation(): Any? {
+        if (!isDebuggableApp(applicationContext)) {
+            Log.e(TAG, "Refusing to bypass TLS certificate validation in a non-debuggable build")
+            return null
+        }
         withContext(defaultScope.coroutineContext) {
-            acceptUntrustedCertificates()
+            acceptUntrustedCertificates(applicationContext)
         }
         return null
     }

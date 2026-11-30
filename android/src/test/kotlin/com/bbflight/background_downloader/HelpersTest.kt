@@ -2,10 +2,14 @@ package com.bbflight.background_downloader
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
+import javax.net.ssl.HttpsURLConnection
 
 class HelpersTest {
 
@@ -64,5 +68,14 @@ class HelpersTest {
         } finally {
             baseDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun untrustedSslSocketFactoryRequiresDebuggableAndNeverMutatesGlobalDefault() {
+        val originalDefault = HttpsURLConnection.getDefaultSSLSocketFactory()
+        assertNull(createUntrustedSslSocketFactory(isDebuggable = false))
+        val debugFactory = createUntrustedSslSocketFactory(isDebuggable = true)
+        assertNotNull(debugFactory)
+        assertSame(originalDefault, HttpsURLConnection.getDefaultSSLSocketFactory())
     }
 }
