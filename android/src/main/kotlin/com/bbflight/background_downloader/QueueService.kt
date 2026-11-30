@@ -7,6 +7,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Queue service that executes things on a queue, to ensure ordered execution
@@ -16,8 +19,14 @@ import kotlinx.coroutines.launch
 object QueueService {
     private val scope = CoroutineScope(Dispatchers.Default)
 
-    private val taskIdDeletionQueue = Channel<String>(capacity = Channel.UNLIMITED)
-    private var lastTaskIdAdditionTime: Long = 0
+    private data class DeletionItem(
+        val taskId: String,
+        val generation: Long,
+        val deleteAtMillis: Long
+    )
+
+    private val taskGeneration = ConcurrentHashMap<String, AtomicLong>()
+    private val taskIdDeletionQueue = Channel<DeletionItem>(capacity = Channel.UNLIMITED)
     private const val minTaskIdDeletionDelay: Long = 2000L //ms
 
     private val backgroundPostQueue = Channel<BackgroundPost>(capacity = Channel.UNLIMITED)
@@ -27,32 +36,33 @@ object QueueService {
      * Starts listening to the queues and processes each item
      *
      * taskIdDeletionQueue:
-     *    Each item is a taskId and it will be removed from the BDPlugin.pluginByTaskId,
-     *    BDPlugin.bgChannelByTaskId, BDPlugin.localResumeData
-     *    and BDPlugin.notificationConfigs maps
+     *    Each item is a [DeletionItem]; if the task's generation has not advanced since it was
+     *    scheduled for cleanup, its entries are removed from BDPlugin maps.
      *
      * backgroundPostQueue:
-     *    Each item is a [BackgroundPost] that will be posted on the UI thread, and its
-     *    success completer will complete with true if successfully posted
+     *    Each item is a [BackgroundPost] that will be invoked sequentially on [Dispatchers.Main],
+     *    with [BackgroundPost.onSuccess] / [BackgroundPost.onFail] dispatched on [Dispatchers.IO].
      */
     init {
         scope.launch {
-            for (taskId in taskIdDeletionQueue) {
-                val now = System.currentTimeMillis()
-                val elapsed = now - lastTaskIdAdditionTime
-                if (elapsed < minTaskIdDeletionDelay) {
-                    delay(minTaskIdDeletionDelay - elapsed)
+            for (item in taskIdDeletionQueue) {
+                val remaining = item.deleteAtMillis - System.currentTimeMillis()
+                if (remaining > 0) {
+                    delay(remaining)
                 }
-                BDPlugin.flutterEngineByTaskId.remove(taskId)
-                BDPlugin.bgChannelByTaskId.remove(taskId)
-                BDPlugin.localResumeData.remove(taskId)
-                BDPlugin.notificationConfigJsonStrings.remove(taskId)
+                val currentGen = taskGeneration[item.taskId]?.get() ?: 0L
+                if (currentGen == item.generation) {
+                    BDPlugin.flutterEngineByTaskId.remove(item.taskId)
+                    BDPlugin.bgChannelByTaskId.remove(item.taskId)
+                    BDPlugin.localResumeData.remove(item.taskId)
+                    BDPlugin.notificationConfigJsonStrings.remove(item.taskId)
+                }
             }
         }
         scope.launch {
             for (bgPost in backgroundPostQueue) {
                 val success = CompletableDeferred<Boolean>()
-                launch(Dispatchers.Main) {
+                withContext(Dispatchers.Main) {
                     try {
                         val argList = mutableListOf<Any>(
                             TaskWorker.taskToJsonString(bgPost.task)
@@ -83,25 +93,41 @@ object QueueService {
                             success.complete(false)
                         }
                     }
-                    val posted = !BDPlugin.forceFailPostOnBackgroundChannel && success.await()
-                    if (posted) {
-                        bgPost.onSuccess?.invoke()
-                    } else {
-                        bgPost.onFail?.invoke()
+                }
+                val posted = !BDPlugin.forceFailPostOnBackgroundChannel && success.await()
+                if (bgPost.onSuccess != null || bgPost.onFail != null) {
+                    scope.launch(Dispatchers.IO) {
+                        if (posted) {
+                            bgPost.onSuccess?.invoke()
+                        } else {
+                            bgPost.onFail?.invoke()
+                        }
                     }
                 }
             }
         }
     }
 
+    /**
+     * Advances the generation counter for [taskId] so any previously scheduled cleanup for an
+     * earlier run of the same taskId will not remove active state.
+     */
+    fun markTaskActive(taskId: String): Long =
+        taskGeneration.getOrPut(taskId) { AtomicLong(0L) }.incrementAndGet()
 
     /**
      * Remove this [taskId] from the [BDPlugin.bgChannelByTaskId] map and the
-     * [BDPlugin.localResumeData] map
+     * [BDPlugin.localResumeData] map if not superseded by a newer run.
      */
     suspend fun cleanupTaskId(taskId: String) {
-        lastTaskIdAdditionTime = System.currentTimeMillis()
-        taskIdDeletionQueue.send(taskId)
+        val currentGen = taskGeneration[taskId]?.get() ?: 0L
+        taskIdDeletionQueue.send(
+            DeletionItem(
+                taskId = taskId,
+                generation = currentGen,
+                deleteAtMillis = System.currentTimeMillis() + minTaskIdDeletionDelay
+            )
+        )
     }
 
     /**

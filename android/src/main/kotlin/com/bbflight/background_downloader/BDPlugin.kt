@@ -108,7 +108,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
         var notificationButtonText =
             Collections.synchronizedMap(mutableMapOf<String, String>()) // for localization
         var firstBackgroundChannel: MethodChannel? = null
-        var bgChannelByTaskId = Collections.synchronizedMap(mutableMapOf<String, MethodChannel>())
+        val bgChannelByTaskId = ConcurrentHashMap<String, MethodChannel>()
         var flutterEngineByTaskId =
             Collections.synchronizedMap(mutableMapOf<String, FlutterEngine>())
         var requireWifi = RequireWiFi.asSetByTask // global setting
@@ -169,6 +169,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             }
 
             Log.i(TAG, "Enqueuing task with id ${task.taskId}")
+            QueueService.markTaskActive(task.taskId)
             // store backgroundChannel to be used by this task
             val bgChannel = backgroundChannel(plugin)
             if (bgChannel != null) {
@@ -210,6 +211,14 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             }
 
             val taskRequiresWifi = taskRequiresWifi(task)
+            // Persist Task before scheduling so workers/UIDT/reset can always find it
+            prefsLock.write {
+                val tasksMap = getTaskMap(prefs)
+                tasksMap[task.taskId] = task
+                prefs.edit {
+                    putString(keyTasksMap, bdJson.encodeToString(tasksMap))
+                }
+            }
 
             var success = false
             if (useJobScheduler) {
@@ -346,15 +355,15 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                         notificationConfigJsonString = notificationConfigJsonString
                     ), success = true
                 )
-                // store Task in persistent storage, as Json representation keyed by taskId
-                prefsLock.write {
-                    val tasksMap = getTaskMap(prefs)
-                    tasksMap[task.taskId] = task
+                return true
+            }
+            prefsLock.write {
+                val tasksMap = getTaskMap(prefs)
+                if (tasksMap.remove(task.taskId) != null) {
                     prefs.edit {
                         putString(keyTasksMap, bdJson.encodeToString(tasksMap))
                     }
                 }
-                return true
             }
             return false
         }
@@ -614,6 +623,11 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
     private lateinit var mainScope: CoroutineScope
     private lateinit var defaultScope: CoroutineScope
     private var binaryMessenger: BinaryMessenger? = null
+    private var uriUtilsChannel: MethodChannel? = null
+    private var activityBinding: ActivityPluginBinding? = null
+    private val newIntentListener = PluginRegistry.NewIntentListener { intent ->
+        handleIntent(intent)
+    }
     var activity: Activity? = null
 
 
@@ -637,11 +651,12 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             flutterPluginBinding.binaryMessenger, "com.bbflight.background_downloader"
         )
         channel?.setMethodCallHandler(this)
-        val uriUtilsChannel = MethodChannel(
+        uriUtilsChannel = MethodChannel(
             flutterPluginBinding.binaryMessenger,
             "com.bbflight.background_downloader.uriutils"
-        )
-        uriUtilsChannel.setMethodCallHandler(UriUtilsMethodCallHelper(this))
+        ).also {
+            it.setMethodCallHandler(UriUtilsMethodCallHelper(this))
+        }
         val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
         requireWifi = RequireWiFi.entries[prefs.getInt(keyRequireWiFi, 0)]
         // Clear expired items on a background dispatcher to avoid blocking the main thread
@@ -651,7 +666,14 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             val allWorkInfos = withContext(Dispatchers.IO) {
                 workManager.getWorkInfosByTag(TAG).get()
             }
-            if (allWorkInfos.isEmpty()) {
+            val hasPendingJobs = if (Build.VERSION.SDK_INT >= 34) {
+                val jobScheduler =
+                    applicationContext.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+                jobScheduler.allPendingJobs.isNotEmpty()
+            } else {
+                false
+            }
+            if (allWorkInfos.isEmpty() && !hasPendingJobs) {
                 prefsLock.write {
                     // remove persistent storage if no jobs found at all
                     prefs.edit {
@@ -674,10 +696,14 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
         defaultScope.cancel()
         channel?.setMethodCallHandler(null)
         channel = null
-        bgChannelByTaskId =
-            bgChannelByTaskId.filter { it.value != backgroundChannel } as MutableMap
-        if (firstBackgroundChannel == backgroundChannel) {
-            firstBackgroundChannel = null
+        uriUtilsChannel?.setMethodCallHandler(null)
+        uriUtilsChannel = null
+        val detachedChannel = backgroundChannel
+        if (detachedChannel != null) {
+            bgChannelByTaskId.entries.removeAll { it.value == detachedChannel }
+            if (firstBackgroundChannel == detachedChannel) {
+                firstBackgroundChannel = null
+            }
         }
         backgroundChannel = null
         binaryMessenger = null
@@ -1782,11 +1808,10 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
     private fun attach(binding: ActivityPluginBinding) {
         detach()
         activity = binding.activity
+        activityBinding = binding
         binding.addRequestPermissionsResultListener(this)
         binding.addActivityResultListener(this)
-        binding.addOnNewIntentListener(fun(intent: Intent?): Boolean {
-            return handleIntent(intent)
-        })
+        binding.addOnNewIntentListener(newIntentListener)
         if (notificationButtonText.isEmpty()) {
             // store localized strings so they can be used in notifications even when the
             // activity is not alive
@@ -1799,11 +1824,15 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
     }
 
     /**
-     * Detach from activity
-     *
-     * Because we don't know which activity, we can't really do much here
+     * Detach from activity and unregister listeners
      */
     private fun detach() {
+        activityBinding?.let { binding ->
+            binding.removeRequestPermissionsResultListener(this)
+            binding.removeActivityResultListener(this)
+            binding.removeOnNewIntentListener(newIntentListener)
+        }
+        activityBinding = null
         activity = null
     }
 
