@@ -93,7 +93,24 @@ class GroupNotification(
     val name: String,
     val notificationConfig: NotificationConfig
 ) {
+    companion object {
+        /** Minimum time between notification updates caused by progress alone */
+        const val PROGRESS_UPDATE_INTERVAL_MS = 1000L
+    }
+
     private var notifications = ConcurrentHashMap<Task, NotificationType>()
+
+    /** Progress (0 to 1) of running tasks, by taskId */
+    private val taskProgress = ConcurrentHashMap<String, Double>()
+
+    /** True if the notification shows progress, so progress updates are worth posting */
+    private val showsProgress =
+        notificationConfig.progressBar || notificationConfig.running?.let {
+            it.title.contains("{progress}", ignoreCase = true) || it.body.contains("{progress}", ignoreCase = true)
+        } == true
+
+    private var shownProgressPercent = -1
+    private var shownProgressTime = 0L
 
     /** NotificationId derived from group name */
     val notificationId get() = "groupNotification$name".hashCode()
@@ -101,11 +118,17 @@ class GroupNotification(
     /** Total number of notifications in this group */
     val numTotal get() = notifications.size
 
-    /** Progress expressed as [numFinished]/[numTotal], except
-     * return 2.0 if numTotal is 0, to suggest that progress
-     * is undetermined
+    /** Progress of the group, from 0 to 1: a finished task counts whole and a
+     * running task as far as it got, so progress moves while tasks run rather
+     * than only when one finishes.
+     * Returns 2.0 if numTotal is 0, to suggest that progress is undetermined
      */
-    val progress get() = if (numTotal == 0) 2.0 else numFinished.toDouble() / numTotal.toDouble()
+    val progress get() = if (numTotal == 0) 2.0 else (numFinished + runningProgress) / numTotal.toDouble()
+
+    private val runningProgress
+        get() = notifications.entries.sumOf { (task, notificationType) ->
+            if (notificationType == NotificationType.running) taskProgress[task.taskId] ?: 0.0 else 0.0
+        }
 
     /** Number of "finished" notifications in this group.
      *
@@ -153,7 +176,30 @@ class GroupNotification(
         }
         val priorState = groupState
         notifications[task] = notificationType
+        taskProgress.remove(task.taskId)
         return priorState != groupState
+    }
+
+    /** Record the [progress] (0 to 1) of running [task], and return True if the
+     * notification should show it: it shows progress, the group's progress moved
+     * to another whole percentage, and the progress was last shown at least
+     * [PROGRESS_UPDATE_INTERVAL_MS] before [now]
+     *
+     * Must be synchronized to avoid concurrent modification
+     */
+    fun updateProgress(task: Task, progress: Double, now: Long): Boolean {
+        if (!showsProgress || notifications[task] != NotificationType.running) {
+            return false
+        }
+        taskProgress[task.taskId] = progress.coerceIn(0.0, 1.0)
+        return now - shownProgressTime >= PROGRESS_UPDATE_INTERVAL_MS &&
+                (this.progress * 100).roundToInt() != shownProgressPercent
+    }
+
+    /** Record that the notification now shows [progress], at time [now] */
+    fun progressShown(progress: Double, now: Long) {
+        shownProgressPercent = (progress * 100).roundToInt()
+        shownProgressTime = now
     }
 }
 
@@ -537,8 +583,11 @@ object NotificationService {
         val groupNotificationId = taskWorker.notificationConfig?.groupNotificationId
         if (groupNotificationId?.isNotEmpty() == true) {
             if (progress == 2.0 && timeRemaining == -1000L) {
-                // filter out progress updates, as they are irrelevant for group notifications
                 updateGroupNotification(taskWorker, groupNotificationId, notificationType)
+            } else if (notificationType == NotificationType.running && progress in 0.0..1.0) {
+                updateGroupNotification(
+                    taskWorker, groupNotificationId, notificationType, taskProgress = progress
+                )
             }
             return
         }
@@ -651,16 +700,28 @@ object NotificationService {
      *
      * A group notification aggregates the state of all tasks in a group and
      * presents a notification based on that value
+     *
+     * With [taskProgress], this is a progress update of a running task, which only
+     * refreshes the progress an existing group notification shows, at a limited rate
      */
     private suspend fun updateGroupNotification(
-        taskWorker: TaskJobContext, groupNotificationId: String, notificationType: NotificationType
+        taskWorker: TaskJobContext,
+        groupNotificationId: String,
+        notificationType: NotificationType,
+        taskProgress: Double? = null
     ) {
         mutex.withLock {
             val groupNotification =
-                groupNotifications[groupNotificationId] ?: GroupNotification(
+                groupNotifications[groupNotificationId] ?: if (taskProgress != null) return else GroupNotification(
                     groupNotificationId, taskWorker.notificationConfig!!
                 )
-            val stateChange = groupNotification.update(taskWorker.task, notificationType)
+            val stateChange = if (taskProgress != null) {
+                if (!groupNotification.updateProgress(
+                        taskWorker.task, taskProgress, System.currentTimeMillis()
+                    )
+                ) return
+                true
+            } else groupNotification.update(taskWorker.task, notificationType)
             groupNotifications[groupNotificationId] = groupNotification
             if (stateChange || taskWorker.runInForeground) {
                 // need to update the group notification
@@ -689,6 +750,9 @@ object NotificationService {
                         .setSilent(appIsInForeground())
                     // title and body interpolation of tokens
                     val progress = groupNotification.progress
+                    if (!isFinished) {
+                        groupNotification.progressShown(progress, System.currentTimeMillis())
+                    }
                     val numTotal = groupNotification.numTotal
                     val numFinished = groupNotification.numFinished
                     val numFailed = groupNotification.numFailed
