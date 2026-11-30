@@ -28,7 +28,7 @@ class Utils._() implements UtilsImpl {
   }
 
   @override
-  Future delete(String path) async {
+  Future delete(String path, {bool isCollection = false}) async {
     throw UnimplementedError('Web is not supported');
   }
 

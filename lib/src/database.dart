@@ -113,6 +113,9 @@ interface class Database._internal(PersistentStorage persistentStorage) {
 
   /// Delete records with these [taskIds]
   Future<void> deleteRecordsWithIds(Iterable<String> taskIds) async {
+    if (taskIds.any((id) => id.isEmpty)) {
+      throw ArgumentError('taskId cannot be empty');
+    }
     await Future.wait(
       taskIds.map((taskId) => _storage.removeTaskRecord(taskId)),
     );

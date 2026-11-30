@@ -15,6 +15,13 @@ final class DocumentRef._(final String _id, [final CollectionRef? _delegate])
 
   /// Returns an instance using the default [DocumentRef].
   factory DocumentRef(String id, [CollectionRef? delegate]) {
+    if (id.isEmpty ||
+        id == '.' ||
+        id == '..' ||
+        id.contains('/') ||
+        id.contains(r'\')) {
+      throw ArgumentError.value(id, 'id', 'Invalid DocumentRef identifier');
+    }
     final key = '${delegate?.path ?? ''}$id';
     return _cache.putIfAbsent(key, () => DocumentRef._(id, delegate));
   }
@@ -49,7 +56,7 @@ final class DocumentRef._(final String _id, [final CollectionRef? _delegate])
 
   @override
   Future delete() async {
-    await _utils.delete(path);
+    await _utils.delete(path, isCollection: false);
     _data.remove(id);
   }
 

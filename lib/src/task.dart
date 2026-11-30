@@ -710,6 +710,9 @@ sealed class Task extends Request implements Comparable {
 
   /// Validates common task invariants across constructors and JSON deserializers
   void _validateTask() {
+    if (taskId.isEmpty) {
+      throw ArgumentError('taskId cannot be empty');
+    }
     switch (this) {
       case final UriDownloadTask t:
         if (t.filename.isEmpty) {

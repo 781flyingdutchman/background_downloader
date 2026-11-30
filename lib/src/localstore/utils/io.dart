@@ -57,10 +57,21 @@ final class Utils._() implements UtilsImpl {
 
   String _resolvePath(String dbPath, String path) {
     var relativePath = path;
-    if (relativePath.startsWith('/') || relativePath.startsWith('\\')) {
+    while (relativePath.startsWith('/') || relativePath.startsWith(r'\')) {
       relativePath = relativePath.substring(1);
     }
-    return p.join(dbPath, relativePath);
+    final normalizedDb = p.normalize(p.absolute(dbPath));
+    final resolved = p.normalize(
+      p.absolute(p.join(normalizedDb, relativePath)),
+    );
+    if (!p.isWithin(normalizedDb, resolved)) {
+      throw ArgumentError.value(
+        path,
+        'path',
+        'Localstore path escapes database directory',
+      );
+    }
+    return resolved;
   }
 
   @override
@@ -113,8 +124,8 @@ final class Utils._() implements UtilsImpl {
       _writeFile(data, path);
 
   @override
-  Future delete(String path) async {
-    if (path.endsWith(Platform.pathSeparator)) {
+  Future delete(String path, {bool isCollection = false}) async {
+    if (isCollection) {
       await _deleteDirectory(path);
     } else {
       await _synchronized(path, () => _deleteFile(path));

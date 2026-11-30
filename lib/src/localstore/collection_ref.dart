@@ -92,6 +92,6 @@ final class CollectionRef._(
       }
     }
 
-    await _utils.delete(path);
+    await _utils.delete(path, isCollection: true);
   }
 }

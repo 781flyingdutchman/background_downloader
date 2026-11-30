@@ -7,6 +7,7 @@ import 'package:background_downloader/background_downloader.dart';
 import 'package:background_downloader/src/desktop/desktop_downloader.dart';
 import 'package:background_downloader/src/desktop/isolate.dart';
 import 'package:background_downloader/src/desktop/upload_isolate.dart';
+import 'package:background_downloader/src/localstore/localstore.dart';
 import 'package:background_downloader/src/uri/uri_helpers.dart';
 import 'package:background_downloader/src/utils.dart';
 import 'package:flutter/foundation.dart';
@@ -745,6 +746,128 @@ SFJA0W9rymfQCTZmKf4nnRios4BdsCFOrYZ3bjOHkVhrRNuTh56ATQ35zyFTslcj
       expect(() => config.applyToSecurityContext(ctx), returnsNormally);
     });
   });
+
+  group(
+    'SEC-10: Empty taskId Collection Wipe & LocalStore Traversal Prevention',
+    () {
+      test('Task constructor and Task.fromJson reject empty taskId', () {
+        expect(
+          () => DownloadTask(
+            taskId: '',
+            url: 'https://example.com/file.bin',
+            filename: 'file.bin',
+          ),
+          throwsArgumentError,
+        );
+        expect(
+          () => Task.createFromJson({
+            'taskType': 'DownloadTask',
+            'taskId': '',
+            'url': 'https://example.com/file.bin',
+            'filename': 'file.bin',
+          }),
+          throwsArgumentError,
+        );
+        expect(
+          () => Task.createFromJson({
+            'taskType': 'DownloadTask',
+            'url': 'https://example.com/file.bin',
+            'filename': 'file.bin',
+          }),
+          throwsArgumentError,
+        );
+      });
+
+      test('encodeStorageId is backward-compatible, collision-free, and blocks traversal & Windows device names', () {
+        expect(encodeStorageId('task_123-abc'), equals('task_123-abc'));
+        expect(
+          encodeStorageId('550e8400-e29b-41d4-a716-446655440000'),
+          equals('550e8400-e29b-41d4-a716-446655440000'),
+        );
+        expect(encodeStorageId('.'), equals('%2E'));
+        expect(encodeStorageId('..'), equals('%2E%2E'));
+        expect(encodeStorageId('CON'), equals('%43ON'));
+        expect(encodeStorageId('aux.json'), equals('%61ux.json'));
+        expect(encodeStorageId('café/1'), equals('café%2F1'));
+
+        // Bijective / no collisions across '/', '_', and '%2F'
+        final idSlash = encodeStorageId('a/b');
+        final idUnderscore = encodeStorageId('a_b');
+        final idEscaped = encodeStorageId('a%2Fb');
+        expect({idSlash, idUnderscore, idEscaped}.length, equals(3));
+
+        expect(() => encodeStorageId(''), throwsArgumentError);
+      });
+
+      test('LocalStorePersistentStorage prevents empty-ID wipes, ID collisions, and collection traversal', () async {
+        final supportDir = Directory(p.join(tempRoot.path, 'support'))
+          ..createSync(recursive: true);
+        expect(supportDir.existsSync(), isTrue);
+
+        final storage = LocalStorePersistentStorage();
+        await LocalStorePersistentStorage.testInitializeExecutor();
+
+        final tSlash = DownloadTask(
+          taskId: 'group/1',
+          url: 'https://example.com/1',
+          filename: 'one.bin',
+        );
+        final tUnderscore = DownloadTask(
+          taskId: 'group_1',
+          url: 'https://example.com/2',
+          filename: 'two.bin',
+        );
+        await LocalStorePersistentStorage.testStoreTaskRecord(
+          TaskRecord(tSlash, TaskStatus.enqueued, 0, 100),
+        );
+        await LocalStorePersistentStorage.testStoreTaskRecord(
+          TaskRecord(tUnderscore, TaskStatus.running, 0.5, 100),
+        );
+
+        final rSlash = await LocalStorePersistentStorage.testRetrieveTaskRecord(
+          'group/1',
+        );
+        final rUnderscore =
+            await LocalStorePersistentStorage.testRetrieveTaskRecord('group_1');
+        expect(rSlash?.task.filename, equals('one.bin'));
+        expect(rUnderscore?.task.filename, equals('two.bin'));
+
+        // Empty ID must throw on both public API and executor, and NEVER wipe stored records!
+        expect(() => storage.removeTaskRecord(''), throwsArgumentError);
+        expect(() => storage.removePausedTask(''), throwsArgumentError);
+        expect(() => storage.removeResumeData(''), throwsArgumentError);
+        expect(
+          () => LocalStorePersistentStorage.testRemoveTaskRecord(''),
+          throwsArgumentError,
+        );
+        expect(
+          (await LocalStorePersistentStorage.testRetrieveAllTaskRecords())
+              .length,
+          equals(2),
+        );
+
+        // Collection traversal / arbitrary collection names rejected on both public API and executor
+        await expectLater(storage.retrieveAll('../docs'), throwsArgumentError);
+        await expectLater(
+          storage.retrieveAll('arbitraryCollection'),
+          throwsArgumentError,
+        );
+        await expectLater(
+          LocalStorePersistentStorage.testRetrieveAll('../docs'),
+          throwsArgumentError,
+        );
+
+        // DocumentRef directly rejects empty, '.', '..', and path separators
+        final col = Localstore.instance.collection(
+          LocalStorePersistentStorage.taskRecordsPath,
+        );
+        expect(() => col.doc(''), throwsArgumentError);
+        expect(() => col.doc('.'), throwsArgumentError);
+        expect(() => col.doc('..'), throwsArgumentError);
+        expect(() => col.doc('a/b'), throwsArgumentError);
+      });
+    },
+  );
 }
 
 final class _MockRedirectSourceClient(
