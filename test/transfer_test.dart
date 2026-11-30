@@ -1591,5 +1591,71 @@ void main() {
         FileDownloader().unregisterCallbacks(group: customGroup);
       },
     );
+
+    test('H8: root cancelAll/pauseAll cover all groups and scoped trackTasks/pauseAll/resumeAll honor namespace isolation', () async {
+      final downloader = FileDownloader().downloaderForTesting;
+
+      // 1. Root cancelAll() includes tasksWaitingToRetry in non-default groups
+      final waitingCustomTask = DownloadTask(
+        taskId: 'h8_waiting_custom',
+        url: 'https://example.com/w.bin',
+        group: 'non_default_group',
+      );
+      downloader.tasksWaitingToRetry.add(waitingCustomTask);
+      await FileDownloader().cancelAll();
+      expect(
+        downloader.tasksWaitingToRetry,
+        isNot(contains(waitingCustomTask)),
+      );
+
+      // 2. Scoped trackTasks() tracks all groups under '$namespace.' prefix
+      final scoped = FileDownloader.scoped('ns_h8');
+      await scoped.trackTasks(markDownloadedComplete: false);
+      expect(downloader.isTrackingTasks, isTrue);
+      expect(downloader.isGroupTracked('ns_h8.default'), isTrue);
+      expect(downloader.isGroupTracked('ns_h8.models'), isTrue);
+      expect(downloader.isGroupTracked('other.models'), isFalse);
+
+      // 3. Scoped resumeAll(tasks:) and resumeAll() do not assert and isolate namespace
+      final t1 = DownloadTask(
+        taskId: 'h8_p1',
+        url: 'https://example.com/p1.bin',
+        group: 'models',
+        allowPause: true,
+      );
+      final t2 = DownloadTask(
+        taskId: 'h8_p2',
+        url: 'https://example.com/p2.bin',
+        group: 'ns_other.models',
+        allowPause: true,
+      );
+      final namespacedT1 = scoped.withNamespacedGroup(t1) as DownloadTask;
+      await testStorage.storePausedTask(namespacedT1);
+      await testStorage.storePausedTask(t2);
+      await testStorage.storeResumeData(
+        ResumeData(namespacedT1, 'resume-1', 10),
+      );
+      await testStorage.storeResumeData(ResumeData(t2, 'resume-2', 10));
+
+      final resumedAll = await scoped.resumeAll();
+      expect(resumedAll.map((t) => t.taskId), equals(['h8_p1']));
+      expect(resumedAll.first.group, equals('models'));
+
+      // Re-store t1 and test explicit resumeAll(tasks: [t1])
+      await testStorage.storePausedTask(namespacedT1);
+      await testStorage.storeResumeData(
+        ResumeData(namespacedT1, 'resume-1', 10),
+      );
+      final resumedExplicit = await scoped.resumeAll(tasks: [t1]);
+      expect(resumedExplicit.map((t) => t.taskId), equals(['h8_p1']));
+
+      // Scoped pauseAll(tasks: [t1]) and pauseAll() do not throw AssertionError
+      expect(await scoped.pauseAll(tasks: [t1]), isEmpty);
+      expect(await scoped.pauseAll(), isEmpty);
+
+      // Cleanup
+      await testStorage.removePausedTask(null);
+      await testStorage.removeResumeData(null);
+    });
   });
 }

@@ -104,6 +104,15 @@ abstract base class BaseDownloader {
   /// Groups tracked in persistent database
   final trackedGroups = <String?>{};
 
+  /// Group prefixes tracked in persistent database (e.g. for scoped instances)
+  final trackedGroupPrefixes = <String>{};
+
+  /// Returns true if [group] is currently tracked in the database
+  bool isGroupTracked(String group) =>
+      trackedGroups.contains(null) ||
+      trackedGroups.contains(group) ||
+      trackedGroupPrefixes.any(group.startsWith);
+
   /// Map of tasks and completer to indicate whether task can be resumed
   final canResumeTask = <Task, Completer<bool>>{};
 
@@ -588,7 +597,7 @@ abstract base class BaseDownloader {
       (null, final String group) => await FileDownloader().allTasks(
         group: group,
       ),
-      (null, null) => await FileDownloader().allTasks(),
+      (null, null) => await FileDownloader().allTasks(allGroups: true),
       _ => throw AssertionError(
         "Either 'tasks' or 'group' must be provided, or neither, but not both.",
       ),
@@ -677,11 +686,23 @@ abstract base class BaseDownloader {
   ///
   /// NOTE: on Android, when using [UriDownloadTask] the temp file is skipped
   /// and therefore the presence of the destination file is not marked as complete.
-  Future<void> trackTasks(String? group, bool markDownloadedComplete) async {
+  Future<void> trackTasks(
+    String? group,
+    bool markDownloadedComplete, {
+    bool isPrefix = false,
+  }) async {
     await ready; // no database operations until ready
-    trackedGroups.add(group);
+    if (isPrefix && group != null) {
+      trackedGroupPrefixes.add(group);
+    } else {
+      trackedGroups.add(group);
+    }
     if (markDownloadedComplete) {
-      final records = await database.allRecords(group: group);
+      final records = isPrefix && group != null
+          ? (await database.allRecords()).where(
+              (record) => record.task.group.startsWith(group),
+            )
+          : await database.allRecords(group: group);
       var startTime = DateTime.now();
       for (final record in records.where(
         (record) =>
@@ -709,7 +730,8 @@ abstract base class BaseDownloader {
   }
 
   /// Return true if we are tracking tasks
-  bool get isTrackingTasks => trackedGroups.isNotEmpty;
+  bool get isTrackingTasks =>
+      trackedGroups.isNotEmpty || trackedGroupPrefixes.isNotEmpty;
 
   /// Attempt to pause this [task]
   ///
@@ -729,8 +751,9 @@ abstract base class BaseDownloader {
               (null, final String group) => (await FileDownloader().allTasks(
                 group: group,
               )) as Iterable<Task>,
-              (null, null) =>
-                (await FileDownloader().allTasks()) as Iterable<Task>,
+              (null, null) => (await FileDownloader().allTasks(
+                allGroups: true,
+              )) as Iterable<Task>,
               _ => throw AssertionError(
                 "Either 'tasks' or 'group' must be provided, or neither, but not both.",
               ),
@@ -1193,7 +1216,7 @@ abstract base class BaseDownloader {
     int expectedFileSize,
     TaskException? taskException,
   ) async {
-    if (trackedGroups.contains(null) || trackedGroups.contains(task.group)) {
+    if (isGroupTracked(task.group)) {
       if (status == null && progress != null) {
         // update existing record with progress only (provided it's not 'paused')
         final existingRecord = await database.recordForId(task.taskId);
@@ -1257,6 +1280,7 @@ abstract base class BaseDownloader {
     groupTransferNotificationTapCallbacks.clear();
     notificationConfigs.clear();
     trackedGroups.clear();
+    trackedGroupPrefixes.clear();
     canResumeTask.clear();
     unawaited(
       removeResumeData().catchError((e) {

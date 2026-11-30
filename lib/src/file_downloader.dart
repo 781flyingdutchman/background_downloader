@@ -878,8 +878,9 @@ interface class FileDownloader {
   }) async {
     if (hasNamespace) {
       await _downloader.trackTasks(
-        namespacedGroup(null),
+        '$namespace.',
         markDownloadedComplete,
+        isPrefix: true,
       );
     } else {
       await _downloader.trackTasks(null, markDownloadedComplete);
@@ -1000,15 +1001,44 @@ interface class FileDownloader {
   Future<List<DownloadTask>> pauseAll({
     Iterable<DownloadTask>? tasks,
     String? group,
-  }) {
-    final nGroup = group != null
-        ? namespacedGroup(group)
-        : (hasNamespace ? namespacedGroup(null) : null);
-    final nTasks = tasks?.map((t) => withNamespacedGroup(t) as DownloadTask);
-    for (final taskQueue in _downloader.taskQueues) {
-      taskQueue.pauseAll(tasks: nTasks, group: nGroup);
+  }) async {
+    if (hasNamespace) {
+      if (tasks != null) {
+        final nTasks = tasks.map((t) => withNamespacedGroup(t) as DownloadTask);
+        for (final taskQueue in _downloader.taskQueues) {
+          taskQueue.pauseAll(tasks: nTasks);
+        }
+        final paused = await _downloader.pauseAll(tasks: nTasks);
+        return paused
+            .map((t) => withoutNamespacedGroup(t) as DownloadTask)
+            .toList(growable: false);
+      }
+      if (group != null) {
+        final nGroup = namespacedGroup(group);
+        for (final taskQueue in _downloader.taskQueues) {
+          taskQueue.pauseAll(group: nGroup);
+        }
+        final paused = await _downloader.pauseAll(group: nGroup);
+        return paused
+            .map((t) => withoutNamespacedGroup(t) as DownloadTask)
+            .toList(growable: false);
+      }
+      final scopedTasks = (await allTasks(allGroups: true))
+          .whereType<DownloadTask>()
+          .map((t) => withNamespacedGroup(t) as DownloadTask)
+          .toList(growable: false);
+      for (final taskQueue in _downloader.taskQueues) {
+        taskQueue.pauseAll(tasks: scopedTasks);
+      }
+      final paused = await _downloader.pauseAll(tasks: scopedTasks);
+      return paused
+          .map((t) => withoutNamespacedGroup(t) as DownloadTask)
+          .toList(growable: false);
     }
-    return _downloader.pauseAll(tasks: nTasks, group: nGroup);
+    for (final taskQueue in _downloader.taskQueues) {
+      taskQueue.pauseAll(tasks: tasks, group: group);
+    }
+    return _downloader.pauseAll(tasks: tasks, group: group);
   }
 
   /// Resume the task
@@ -1032,31 +1062,41 @@ interface class FileDownloader {
     String? group,
     Duration interval = const Duration(milliseconds: 50),
   }) async {
-    final nGroup = group != null
+    final nGroup = tasks == null && group != null
         ? namespacedGroup(group)
-        : (hasNamespace ? namespacedGroup(null) : null);
-    final nTasks = tasks?.map((t) => withNamespacedGroup(t) as DownloadTask);
-    final results = <Task>[];
+        : null;
+    final nTasks = tasks
+        ?.map((t) => withNamespacedGroup(t) as DownloadTask)
+        .toList(growable: false);
     final tasksToResume = switch ((nTasks, nGroup)) {
-      (final Iterable<DownloadTask> tasks, null) => tasks,
-      (null, final String group) =>
+      (final Iterable<DownloadTask> t, null) => t,
+      (null, final String g) =>
         (await _downloader.getPausedTasks()).whereType<DownloadTask>().where(
-          (task) => task.group == group,
+          (task) => task.group == g,
         ),
       (null, null) =>
-        (await _downloader.getPausedTasks()).whereType<DownloadTask>(),
+        hasNamespace
+            ? (await _downloader.getPausedTasks())
+                  .whereType<DownloadTask>()
+                  .where((task) => task.group.startsWith('$namespace.'))
+            : (await _downloader.getPausedTasks()).whereType<DownloadTask>(),
       _ => throw AssertionError(
         "Either 'tasks' or 'group' must be provided, or neither, but not both.",
       ),
-    };
+    }.toList(growable: false);
+    final results = <Task>[];
     for (final task in tasksToResume) {
-      if (await resume(task)) {
+      if (await _downloader.resume(task)) {
         results.add(withoutNamespacedGroup(task));
       }
       await Future.delayed(interval);
     }
     for (final taskQueue in _downloader.taskQueues) {
-      taskQueue.resumeAll(tasks: nTasks, group: nGroup);
+      if (hasNamespace && tasks == null && group == null) {
+        taskQueue.resumeAll(tasks: tasksToResume);
+      } else {
+        taskQueue.resumeAll(tasks: nTasks, group: nGroup);
+      }
     }
     return results;
   }
