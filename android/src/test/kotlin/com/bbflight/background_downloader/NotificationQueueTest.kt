@@ -2,6 +2,7 @@ package com.bbflight.background_downloader
 
 import android.app.Notification
 import android.content.Context
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -109,5 +110,13 @@ class NotificationQueueTest {
         val first = NotificationService.dequeueNextNotificationLocked(queue)
         assertSame(secondUpdate, first)
         assertEquals(0, queue.size)
+    }
+
+    @Test
+    fun updateNotificationWithoutConfigDoesNotEnqueueOrCancelIdZero() = runBlocking {
+        val worker = FakeJobContext(notificationId = 0, runInForeground = false)
+        worker.notificationConfig = null
+        NotificationService.updateNotification(worker, TaskStatus.complete)
+        assertEquals(0, worker.notificationId)
     }
 }

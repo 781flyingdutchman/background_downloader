@@ -276,7 +276,7 @@ class NotificationReceiver : BroadcastReceiver() {
                                 notificationConfigJsonString
                             )
                         } catch (e: Exception) {
-                            if (Build.VERSION.SDK_INT > Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
                                 // If resume button is clicked when app is in background,
                                 // bring app to foreground before attempting resume.
                                 val launchIntent =
@@ -534,9 +534,10 @@ object NotificationService {
         progress: Double = 2.0,
         timeRemaining: Long = -1000
     ) {
+        val notificationConfig = taskWorker.notificationConfig ?: return
         val notificationType = notificationTypeForTaskStatus(taskStatus)
-        val groupNotificationId = taskWorker.notificationConfig?.groupNotificationId
-        if (groupNotificationId?.isNotEmpty() == true) {
+        val groupNotificationId = notificationConfig.groupNotificationId
+        if (groupNotificationId.isNotEmpty()) {
             if (progress == 2.0 && timeRemaining == -1000L) {
                 // filter out progress updates, as they are irrelevant for group notifications
                 updateGroupNotification(taskWorker, groupNotificationId, notificationType)
@@ -1314,13 +1315,16 @@ object NotificationService {
             )
         } else {
             // remove the notification
-            with(NotificationManagerCompat.from(notificationData.taskWorker.appContext)) {
-                cancel(notificationData.taskWorker.notificationId)
+            val notificationId = notificationData.taskWorker.notificationId
+            if (notificationId != 0) {
+                with(NotificationManagerCompat.from(notificationData.taskWorker.appContext)) {
+                    cancel(notificationId)
+                }
+                NotificationTapStore.remove(
+                    notificationData.taskWorker.appContext,
+                    notificationId
+                )
             }
-            NotificationTapStore.remove(
-                notificationData.taskWorker.appContext,
-                notificationData.taskWorker.notificationId
-            )
         }
     }
 

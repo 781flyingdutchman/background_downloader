@@ -9,7 +9,9 @@ import androidx.core.net.toFile
 import androidx.documentfile.provider.DocumentFile
 import androidx.preference.PreferenceManager
 import com.bbflight.background_downloader.UriUtils.unpack
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.BufferedInputStream
 import java.io.File
@@ -433,21 +435,15 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                 TAG,
                 "Task ${task.taskId} paused due to timeout, will resume in 1 second"
             )
-            val success = BDPlugin.doEnqueue(
-                context.appContext,
-                task,
-                notificationConfigJsonString,
-                ResumeData(task, tempFilePath, resumeStart, eTagHeader),
-                1000
+            val resumeData = ResumeData(task, tempFilePath, resumeStart, eTagHeader)
+            val enqueueItem = EnqueueItem(
+                context = context.appContext,
+                task = task,
+                notificationConfigJsonString = notificationConfigJsonString,
+                resumeData = resumeData
             )
-            if (!success) {
-                Log.w(TAG, "Task ${task.taskId} timed out and could not re-enqueue to resume")
-                taskException = TaskException(
-                    ExceptionType.general,
-                    description = "Task timed out and could not re-enqueue to resume"
-                )
-                cleanup(usesUri, destUri)
-                return TaskStatus.failed
+            CoroutineScope(Dispatchers.Default).launch {
+                enqueueItem.reEnqueue(afterDelayMillis = 1000)
             }
             return TaskStatus.paused
         }
