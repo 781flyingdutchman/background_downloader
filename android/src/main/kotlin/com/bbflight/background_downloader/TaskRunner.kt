@@ -611,13 +611,13 @@ open class TaskRunner(
                 status = doTask()
             } catch (e: Exception) {
                 Log.w(TAG, "TaskRunner.run execution failed for taskId ${task.taskId}: $e")
-                if (e is CancellationException) {
-                    if (BDPlugin.cancelUpdateSentForTaskId.containsKey(task.taskId)) {
-                        status = TaskStatus.canceled
-                    }
-                    // else status remains .failed (system cancellation)
+                if (isTaskCanceled() ||
+                    (e is CancellationException && BDPlugin.cancelUpdateSentForTaskId.containsKey(task.taskId))
+                ) {
+                    status = TaskStatus.canceled
+                } else {
+                    setTaskException(e)
                 }
-                setTaskException(e)
             } finally {
                 timeoutJob.cancel()
                 withContext(NonCancellable) {
@@ -625,9 +625,15 @@ open class TaskRunner(
                     // a pause request that was not acted upon must not affect a later run
                     BDPlugin.pausedTaskIds.remove(task.taskId)
                     val slotReleased = slotReleasedByCancel()
+                    val finalStatus = if (status != TaskStatus.complete && isTaskCanceled()) {
+                        taskException = null
+                        TaskStatus.canceled
+                    } else {
+                        status
+                    }
                     processStatusUpdate(
                         task,
-                        status,
+                        finalStatus,
                         prefs,
                         taskException,
                         responseBody,
@@ -637,11 +643,11 @@ open class TaskRunner(
                         charSet,
                         context.appContext
                     )
-                    if (status != TaskStatus.failed || task.retriesRemaining == 0) {
+                    if (finalStatus != TaskStatus.failed || task.retriesRemaining == 0) {
                         // update only if not failed, or no retries remaining
-                        context.updateNotification(task, status)
+                        context.updateNotification(task, finalStatus)
                     }
-                    if (!slotReleased && (context.runId != null || status != TaskStatus.canceled)) {
+                    if (!slotReleased && (context.runId != null || finalStatus != TaskStatus.canceled)) {
                         // let the holdingQueue know this task is no longer active
                         // except a canceled UIDT run, handled directly in cancellation and reset methods
                         BDPlugin.holdingQueue?.taskFinished(task)
@@ -672,6 +678,10 @@ open class TaskRunner(
         }
         hasDeliveredResult = true
     }
+
+    private fun isTaskCanceled(): Boolean =
+        BDPlugin.canceledTaskIds.contains(task.taskId) ||
+            BDPlugin.cancelUpdateSentForTaskId.containsKey(task.taskId)
 
     /**
      * Returns true if a cancel already released this run's holding queue slot, which a
@@ -1072,23 +1082,32 @@ open class TaskRunner(
                 }
                 testerJob = launch {
                     while (isActive) {
-                        // check if task is stopped (canceled), paused or timed out
-                        if (context.isTaskStopped) {
+                        // check if task is canceled, stopped, paused or timed out.
+                        // Complete doneCompleter BEFORE disconnecting activeConnection so
+                        // readerJob's resulting SocketException cannot beat testerJob.
+                        if (isTaskCanceled()) {
+                            doneCompleter.complete(TaskStatus.canceled)
                             activeConnection?.disconnect()
+                            break
+                        }
+                        if (context.isTaskStopped) {
+                            val stoppedStatus =
+                                if (isTaskCanceled()) TaskStatus.canceled else TaskStatus.failed
                             Log.w(TAG, "Task ${task.taskId} stopped")
-                            doneCompleter.complete(TaskStatus.failed)
+                            doneCompleter.complete(stoppedStatus)
+                            activeConnection?.disconnect()
                             break
                         }
                         // 'pause' is signalled by adding the taskId to a static list
                         if (BDPlugin.pausedTaskIds.contains(task.taskId)) {
-                            activeConnection?.disconnect()
                             doneCompleter.complete(TaskStatus.paused)
+                            activeConnection?.disconnect()
                             break
                         }
                         if (isTimedOut && !runInForeground) {
-                            activeConnection?.disconnect()
                             // special use of .enqueued status, see [processDownload]
                             doneCompleter.complete(TaskStatus.enqueued)
+                            activeConnection?.disconnect()
                             break
                         }
                         delay(100)
@@ -1096,6 +1115,12 @@ open class TaskRunner(
                 }
                 return@withContext doneCompleter.await()
             } catch (e: Exception) {
+                if (isTaskCanceled()) {
+                    return@withContext TaskStatus.canceled
+                }
+                if (BDPlugin.pausedTaskIds.contains(task.taskId)) {
+                    return@withContext TaskStatus.paused
+                }
                 Log.i(TAG, "Exception for taskId ${task.taskId}: $e")
                 setTaskException(e)
                 return@withContext TaskStatus.failed
