@@ -105,14 +105,20 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
     private suspend fun processBinaryUpload(
         connection: HttpURLConnection
     ): TaskStatus {
-        val (filename, fileUri) = UriUtils.unpack(task.filename)
+        val (filename, fileUri) = if (task.isUriTask()) {
+            UriUtils.unpack(task.filename)
+        } else {
+            Pair(task.filename, null)
+        }
         var resolvedMimeType = task.mimeType
         val (fileSize, inputStream) = withContext(Dispatchers.IO) { // Use Dispatchers.IO for file operations
             if (fileUri != null) {
                 try {
                     if (filename == null) {
                         // attempt to set a filename for the uploaded file in the task object
-                        val derivedFilename = getFileNameFromUri(fileUri)
+                        val rawDerived = getFileNameFromUri(fileUri)
+                        val derivedFilename =
+                            if (rawDerived != null) sanitizeFilename(rawDerived).ifEmpty { null } else null
                         if (derivedFilename != null) {
                             task = task.copyWith(filename = UriUtils.pack(derivedFilename, fileUri))
                         }
@@ -320,15 +326,16 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
         // upload or use chunked encoding.
         val separator = "$lineFeed--$boundary$lineFeed" // between files
         val terminator = "$lineFeed--$boundary--$lineFeed" // after last file
-        val fileUri = UriUtils.uriFromStringValue(task.filename)
-        val filePath = task.filePath(context.appContext)
+        val topLevelFileUri =
+            if (task.isUriTask()) UriUtils.uriFromStringValue(task.filename) else null
         // fileData's second field contains either a file path or a Uri string
-        val filesData = if (filePath.isNotEmpty()) {
-            listOf(
-                Triple(task.fileField, fileUri?.toString() ?: filePath, task.mimeType)
-            )
-        } else {
+        val filesData = if (task.taskType == "MultiUploadTask") {
             task.extractFilesData(context.appContext)
+        } else {
+            val target = topLevelFileUri?.toString() ?: task.filePath(context.appContext)
+            listOf(
+                Triple(task.fileField, target, task.mimeType)
+            )
         }
         val contentDispositionStrings = ArrayList<String>()
         val contentTypeStrings = ArrayList<String>()
@@ -406,7 +413,7 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                     }
                     // determine the file name
                     val name = if (fileUri != null) {
-                        getFileNameFromUri(fileUri) ?: "unknown"
+                        sanitizeFilename(getFileNameFromUri(fileUri) ?: "unknown").ifEmpty { "unknown" }
                     } else {
                         File(pathOrUriString).name
                     }

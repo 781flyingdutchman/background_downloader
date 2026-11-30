@@ -93,18 +93,28 @@ public class Uploader : NSObject, URLSessionTaskDelegate, StreamDelegate {
         // and file length, so that we can calculate total size of upload
         let separator = "\(lineFeed)--\(boundary)\(lineFeed)" // between files
         let terminator = "\(lineFeed)--\(boundary)--\(lineFeed)" // after last file
-        let maybeFileUri = uriFromStringValue(maybePacked: task.filename)
+        let maybeFileUri = isUriTask(task: task) ? uriFromStringValue(maybePacked: task.filename) : nil
         let maybeDecodedFileUri = maybeFileUri != nil ? decodeToFileUrl(uri: maybeFileUri!) : nil
-        guard let filePath = getFilePath(for: task) else {return false}
-        let filesData = filePath.isEmpty
-        ? extractFilesData(task: task) // MultiUpload case
-        : [(task.fileField!,maybeDecodedFileUri?.path ?? filePath, task.mimeType!)] // one file Upload case
+        let filesData: [(String, String, String)]
+        if isMultiUploadTask(task: task) {
+            filesData = extractFilesData(task: task)
+        } else if let decodedPath = maybeDecodedFileUri?.path {
+            guard let field = task.fileField, let mime = task.mimeType else { return false }
+            filesData = [(field, decodedPath, mime)]
+        } else {
+            guard let filePath = getFilePath(for: task),
+                  let field = task.fileField,
+                  let mime = task.mimeType else { return false }
+            filesData = [(field, filePath, mime)]
+        }
         for (fileField, path, mimeType) in filesData {
             if !FileManager.default.fileExists(atPath: path) {
                 os_log("File to upload does not exist at %@", log: log, type: .error, path)
                 return false
             }
-            let derivedFilename = path.components(separatedBy: "/").last!
+            let rawLeafName = path.components(separatedBy: "/").last ?? "unknown"
+            let sanitizedLeafName = sanitizeFilename(rawLeafName)
+            let derivedFilename = sanitizedLeafName.isEmpty ? "unknown" : sanitizedLeafName
             if filesData.count == 1 && task.taskType != "MultiUploadTask" {
                 // only for single file uploads do we set the task's filename property
                 let newTask = task.copyWith(filename: maybeFileUri != nil

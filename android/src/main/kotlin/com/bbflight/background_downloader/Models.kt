@@ -243,6 +243,15 @@ class Task(
         if (isMultiUploadTask() && withFilename == null) {
             return ""
         }
+        if (isUriTask() && withFilename == null) {
+            val (unpackedFilename, unpackedUri) = UriUtils.unpack(filename)
+            if (unpackedFilename.isNullOrEmpty() && unpackedUri?.scheme == "file") {
+                val uriPath = unpackedUri.path
+                if (!uriPath.isNullOrEmpty()) {
+                    return uriPath
+                }
+            }
+        }
         val rawFilename = withFilename ?: if (isUriTask()) {
             UriUtils.unpack(filename).first ?: ""
         } else {
