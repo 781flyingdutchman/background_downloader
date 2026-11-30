@@ -1118,7 +1118,7 @@ open class TaskRunner(
      */
     fun responseErrorContent(connection: HttpURLConnection): String? {
         try {
-            return connection.errorStream.bufferedReader().readText()
+            return readBoundedUtf8String(connection.errorStream, maxErrorBodyBytes)
         } catch (e: Exception) {
             Log.i(
                 TAG,

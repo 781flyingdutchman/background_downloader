@@ -59,21 +59,21 @@ class HoldingQueue {
      *
      * To prevent deadlock when called when the lock is already obtained, set [reEntry]
      */
-    func taskFinished(_ task: Task, reEntry: Bool = false) async {
-        if !reEntry {
-            await stateLock.lock()
-        }
+    func taskFinished(_ task: Task) async {
+        await stateLock.lock()
         let host = getHost(task)
-        concurrent -= 1
-        concurrentByHost[host]? -= 1
-        concurrentByGroup[task.group]? -= 1
+        concurrent = max(0, concurrent - 1)
+        if let hostCount = concurrentByHost[host] {
+            concurrentByHost[host] = max(0, hostCount - 1)
+        }
+        if let groupCount = concurrentByGroup[task.group] {
+            concurrentByGroup[task.group] = max(0, groupCount - 1)
+        }
         if let index = enqueuedTaskIds.firstIndex(of: task.taskId) {
             enqueuedTaskIds.remove(at: index)
         }
         advanceQueue()
-        if (!reEntry) {
-            await stateLock.unlock()
-        }
+        await stateLock.unlock()
     }
     
     /**
@@ -255,7 +255,7 @@ struct EnqueueItem : Comparable {
         if !success {
             os_log("Delayed or retried enqueue failed for taskId %@", log: log, type: .info, task.taskId)
             processStatusUpdate(task: task, status: .failed, taskException: TaskException(type: .general, description: "Delayed or retried enqueue failed"))
-            await BDPlugin.holdingQueue?.taskFinished(task, reEntry: true)
+            await BDPlugin.holdingQueue?.taskFinished(task)
             // register the failure with the notification service (for accurate groupnotification count)
             await registerEnqueue(task: task, notificationConfigJsonString: notificationConfigJsonString, success: false)
         }

@@ -416,24 +416,32 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 if let match = regex?.firstMatch(in: rangeHeader, options: [], range: range) {
                     if let startRange = Range(match.range(at: 1), in: rangeHeader),
                        let start = UInt64(rangeHeader[startRange]) {
-                        let contentLength: UInt64
-                        if let endRange = Range(match.range(at: 2), in: rangeHeader),
-                           let end = UInt64(rangeHeader[endRange]) {
-                            contentLength = end - start + 1
-                        } else {
-                            // get file size to determine contentLength
-                            do {
-                                let attributes = try FileManager.default.attributesOfItem(atPath: fileUrl.path)
-                                if let fileSize = attributes[.size] as? UInt64 {
-                                    contentLength = fileSize - start
-                                } else {
-                                    os_log("Could not get file size", log: log, type: .info)
-                                    return false
-                                }
-                            } catch {
+                        let fileSize: UInt64
+                        do {
+                            let attributes = try FileManager.default.attributesOfItem(atPath: fileUrl.path)
+                            guard let size = attributes[.size] as? UInt64 else {
                                 os_log("Could not get file size", log: log, type: .info)
                                 return false
                             }
+                            fileSize = size
+                        } catch {
+                            os_log("Could not get file size", log: log, type: .info)
+                            return false
+                        }
+                        let contentLength: UInt64
+                        if let endRange = Range(match.range(at: 2), in: rangeHeader),
+                           let end = UInt64(rangeHeader[endRange]) {
+                            guard start <= end && end < fileSize else {
+                                os_log("Invalid Range header bounds %@ for file size %llu", log: log, type: .info, rangeHeader, fileSize)
+                                return false
+                            }
+                            contentLength = end - start + 1
+                        } else {
+                            guard start < fileSize else {
+                                os_log("Invalid Range start %@ for file size %llu", log: log, type: .info, rangeHeader, fileSize)
+                                return false
+                            }
+                            contentLength = fileSize - start
                         }
                         // create the partial file for upload
                         if let tempFileUrl = createTempFileWithRange(from: fileUrl, start: start, contentLength: contentLength) {
@@ -540,7 +548,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         })
         tasksToCancel.forEach({$0.cancel()})
         // cancel all ParallelDownloadTasks (they would not have shown up in tasksToCancel)
-        taskIdsRemaining.forEach { ParallelDownloader.downloads[$0]?.cancelTask() }
+        taskIdsRemaining.forEach { ParallelDownloader.getDownload(for: $0)?.cancelTask() }
         result(true)
         await BDPlugin.holdingQueue?.stateLock.unlock()
     }
@@ -611,7 +619,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             BDPlugin.propertyLock.withLock({
                 _ = BDPlugin.taskIdsProgrammaticallyCanceledAfterStart.remove(taskId)
             })
-            if let parallelDownloadTask = ParallelDownloader.downloads[taskId] {
+            if let parallelDownloadTask = ParallelDownloader.getDownload(for: taskId) {
                 if await parallelDownloadTask.pauseTask() {
                     os_log("Paused task with taskId %@", log: log, type: .info, taskId)
                     return true
@@ -635,7 +643,10 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             processStatusUpdate(task: task, status: .paused)
             os_log("Paused task with taskId %@", log: log, type: .info, taskId)
             // update 'paused' notification if needed
-            if let notificationConfigJsonString = BDPlugin.notificationConfigJsonStrings[taskId],
+            let notificationConfigJsonString = BDPlugin.propertyLock.withLock {
+                BDPlugin.notificationConfigJsonStrings[taskId]
+            }
+            if let notificationConfigJsonString = notificationConfigJsonString,
                let notificationConfig = notificationConfigFrom(jsonString: notificationConfigJsonString)
             {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
@@ -835,7 +846,8 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             let taskId = args[0] as? String,
             let chunkTaskId = args[1] as? String,
             let statusRawvalue = args[2] as? Int,
-            let parallelDownloadTask = ParallelDownloader.downloads[taskId]
+            let status = TaskStatus(rawValue: statusRawvalue),
+            let parallelDownloadTask = ParallelDownloader.getDownload(for: taskId)
         else {
             os_log("Could not process chunkStatusUpdate", log: log, type: .info)
             result(nil)
@@ -844,7 +856,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         let exceptionJson = args[3] as? String
         let exception = exceptionJson != nil ? taskException(jsonString: exceptionJson!) : nil
         let responseBody = args[4] as? String
-        parallelDownloadTask.chunkStatusUpdate(chunkTaskId: chunkTaskId, status: TaskStatus.init(rawValue: statusRawvalue)!, taskException: exception, responseBody: responseBody)
+        parallelDownloadTask.chunkStatusUpdate(chunkTaskId: chunkTaskId, status: status, taskException: exception, responseBody: responseBody)
         result(nil)
     }
     
@@ -854,7 +866,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             let taskId = args[0] as? String,
             let chunkTaskId = args[1] as? String,
             let progress = args[2] as? Double,
-            let parallelDownloadTask = ParallelDownloader.downloads[taskId]
+            let parallelDownloadTask = ParallelDownloader.getDownload(for: taskId)
         else {
             result(nil)
             return

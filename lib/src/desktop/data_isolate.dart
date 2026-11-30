@@ -31,7 +31,13 @@ Future<void> doDataTask(
       responseHeaders = response.headers;
       responseStatusCode = response.statusCode;
       extractContentType(response.headers);
-      responseBody = await responseContent(response);
+      responseBody = await responseContent(
+        response,
+        timeout: requestTimeout,
+        maxBytes: okResponses.contains(response.statusCode)
+            ? DesktopDownloader.maxResponseBodyBytes
+            : DesktopDownloader.maxErrorBodyBytes,
+      );
       if (okResponses.contains(response.statusCode)) {
         resultStatus = TaskStatus.complete;
       } else {

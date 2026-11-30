@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:async/async.dart';
 import 'package:flutter/foundation.dart';
@@ -126,7 +127,11 @@ Future<void> doTask((RootIsolateToken, SendPort) isolateArguments) async {
         tempFilePathConfig,
         sendPort,
       ),
-      UploadTask() => doUploadTask(task, sendPort),
+      UploadTask() => doUploadTask(
+        task,
+        sendPort,
+        requestTimeout: requestTimeout ?? const Duration(seconds: 60),
+      ),
       DataTask() => doDataTask(
         task,
         requestTimeout ?? const Duration(seconds: 60),
@@ -511,15 +516,43 @@ void setTaskError(dynamic e) {
   };
 }
 
-/// Return the response's content as a String, or null if unable
-Future<String?> responseContent(http.StreamedResponse response) {
+/// Return the response's content as a UTF-8 String (up to [maxBytes]), or null
+/// if unable or canceled.
+///
+/// Applies [timeout] per stream chunk and decodes invalid UTF-8 sequences
+/// lossily so non-UTF-8 server responses never crash or hang worker isolates.
+Future<String?> responseContent(
+  http.StreamedResponse response, {
+  Duration? timeout,
+  int? maxBytes,
+}) async {
   try {
-    return response.stream.bytesToString();
+    final byteLimit = maxBytes ?? DesktopDownloader.maxResponseBodyBytes;
+    final builder = BytesBuilder(copy: false);
+    final stream = timeout != null
+        ? response.stream.timeout(timeout)
+        : response.stream;
+    await for (final chunk in stream) {
+      if (isCanceled) {
+        return null;
+      }
+      final remaining = byteLimit - builder.length;
+      if (remaining <= 0) {
+        break;
+      }
+      if (chunk.length <= remaining) {
+        builder.add(chunk);
+      } else {
+        builder.add(chunk.sublist(0, remaining));
+        break;
+      }
+    }
+    return utf8.decode(builder.takeBytes(), allowMalformed: true);
   } catch (e) {
     log.fine(
       'Could not read response content from httpResponseCode ${response.statusCode}: $e',
     );
-    return Future.value(null);
+    return null;
   }
 }
 

@@ -118,7 +118,11 @@ Future<void> doDownloadTask(
         );
       } else {
         // not an OK response
-        responseBody = await responseContent(response);
+        responseBody = await responseContent(
+          response,
+          timeout: requestTimeout,
+          maxBytes: DesktopDownloader.maxErrorBodyBytes,
+        );
         if (response.statusCode == 404) {
           resultStatus = TaskStatus.notFound;
         } else {

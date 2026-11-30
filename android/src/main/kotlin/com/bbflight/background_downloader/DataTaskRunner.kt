@@ -18,7 +18,7 @@ class DataTaskRunner(context: TaskJobContext) : TaskRunner(context) {
             extractContentType(connection.headerFields)
             // transfer the bytes from the server to the temp file
             return try {
-                responseBody = connection.inputStream.bufferedReader().readText()
+                responseBody = readBoundedUtf8String(connection.inputStream, maxResponseBodyBytes)
                 TaskStatus.complete
             } catch (e: Exception) {
                 Log.i(

@@ -248,6 +248,33 @@ fun getUriFromFilePath(context: Context, filePath: String): String? {
 
 private val controlCharsRegEx = Regex("""[\u0000-\u001F\u007F]""")
 
+const val maxErrorBodyBytes = 256 * 1024 // 256 KB
+const val maxResponseBodyBytes = 10 * 1024 * 1024 // 10 MB
+
+/**
+ * Reads up to [maxBytes] bytes from [inputStream] and decodes them as UTF-8 (replacing invalid
+ * byte sequences rather than crashing or allocating unbounded heap memory).
+ */
+fun readBoundedUtf8String(inputStream: java.io.InputStream?, maxBytes: Int = maxResponseBodyBytes): String? {
+    if (inputStream == null || maxBytes <= 0) {
+        return null
+    }
+    return inputStream.use { stream ->
+        val out = java.io.ByteArrayOutputStream(minOf(maxBytes, 8192))
+        val buffer = ByteArray(8192)
+        var remaining = maxBytes
+        while (remaining > 0) {
+            val read = stream.read(buffer, 0, minOf(buffer.size, remaining))
+            if (read == -1) {
+                break
+            }
+            out.write(buffer, 0, read)
+            remaining -= read
+        }
+        String(out.toByteArray(), Charsets.UTF_8)
+    }
+}
+
 /**
  * Strips ASCII control characters (`0x00`–`0x1F`, `0x7F`), including `\r` and `\n`,
  * to prevent HTTP / multipart header injection.

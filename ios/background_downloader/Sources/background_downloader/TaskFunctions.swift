@@ -329,18 +329,26 @@ func uniqueFilename(task: Task, unique: Bool) -> Task {
     while exists {
         let range = NSMakeRange(0, newTask.filename.utf16.count)
         let extMatch = extensionRegEx.firstMatch(in: newTask.filename, options: [], range: range)
-        let extString = extMatch != nil ? String(newTask.filename[Range(extMatch!.range, in: newTask.filename)!]) : ""
+        let extString: String
+        if let extMatch = extMatch, let swiftExtRange = Range(extMatch.range, in: newTask.filename) {
+            extString = String(newTask.filename[swiftExtRange])
+        } else {
+            extString = ""
+        }
         let seqMatch = sequenceRegEx.firstMatch(in: newTask.filename, options: [], range: range)
-        let seqString = seqMatch != nil ? String(newTask.filename[Range(seqMatch!.range(at: 1), in: newTask.filename)!]) : ""
-        let newSequence = seqString.isEmpty ? 1 : Int(seqString)! + 1
+        let seqString: String
+        if let seqMatch = seqMatch, let swiftSeqGroupRange = Range(seqMatch.range(at: 1), in: newTask.filename) {
+            seqString = String(newTask.filename[swiftSeqGroupRange])
+        } else {
+            seqString = ""
+        }
+        let newSequence = (Int(seqString) ?? 0) + 1
         let newFilename: String
-        if seqMatch == nil {
+        if let seqMatch = seqMatch, let swiftSeqRange = Range(seqMatch.range, in: newTask.filename) {
+            newFilename = "\(newTask.filename[..<swiftSeqRange.lowerBound])(\(newSequence))\(extString)"
+        } else {
             let baseNameWithoutExtension = stripFileExtension(newTask.filename)
             newFilename = "\(baseNameWithoutExtension) (\(newSequence))\(extString)"
-        } else {
-            let startOfSeq = seqMatch!.range.location
-            let index = newTask.filename.index(newTask.filename.startIndex, offsetBy: startOfSeq)
-            newFilename = "\(newTask.filename.prefix(upTo: index))(\(newSequence))\(extString)"
         }
         newTask = newTask.copyWith(filename: newFilename)
         guard let filePath = getFilePath(for: newTask) else {

@@ -215,6 +215,15 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                     if (match.groupValues.size > 2 && match.groupValues[2].isNotEmpty()) {
                         end = match.groupValues[2].toLong()
                     }
+                    if (start < 0 || start > end || end >= fileSize) {
+                        val message = "Range header $rangeHeader out of bounds for fileSize $fileSize"
+                        Log.w(TAG, message)
+                        taskException = TaskException(
+                            ExceptionType.general,
+                            description = message
+                        )
+                        return TaskStatus.failed
+                    }
                 } else {
                     val message = "Invalid Range header $rangeHeader"
                     Log.w(TAG, message)
@@ -557,7 +566,7 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
      */
     private fun extractResponseBody(connection: HttpURLConnection) {
         try {
-            responseBody = connection.inputStream.bufferedReader().readText()
+            responseBody = readBoundedUtf8String(connection.inputStream, maxResponseBodyBytes)
             return
         } catch (e: Exception) {
             Log.i(

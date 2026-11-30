@@ -337,14 +337,14 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         })
         let notificationConfig = getNotificationConfigFrom(urlSessionTask: downloadTask)
         if response.statusCode == 404 {
-            let responseBody = readFile(url: location)
+            let responseBody = readFile(url: location, maxBytes: UrlSessionDelegate.maxErrorBodyBytes)
             processStatusUpdate(task: task, status: TaskStatus.notFound, responseBody: responseBody, responseHeaders: responseHeaders, responseStatusCode: response.statusCode)
             updateNotification(task: task, notificationType: .error, notificationConfig: notificationConfig)
             return
         }
         if !(200...206).contains(response.statusCode)   {
             os_log("TaskId %@ returned response code %d", log: log,  type: .info, task.taskId, response.statusCode)
-            let responseBody = readFile(url: location)
+            let responseBody = readFile(url: location, maxBytes: UrlSessionDelegate.maxErrorBodyBytes)
             processStatusUpdate(task: task, status: TaskStatus.failed, taskException: TaskException(type: .httpResponse, httpResponseCode: response.statusCode, description: responseBody?.isEmpty == false ? responseBody! : HTTPURLResponse.localizedString(forStatusCode: response.statusCode)))
             if task.retriesRemaining == 0 {
                 // update notification only if no retries remaining
@@ -459,7 +459,7 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                 }
             } else {
                 // this is a DataTask, so we read the file as the responseBody
-                responseBody = readFile(url: location)
+                responseBody = readFile(url: location, maxBytes: UrlSessionDelegate.maxResponseBodyBytes)
                 try? FileManager.default.removeItem(at: location);
                 finalStatus = .complete
             }
@@ -470,6 +470,9 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
     
     //MARK: URLSessionDataDelegate
     
+    static let maxErrorBodyBytes = 256 * 1024 // 256 KB
+    static let maxResponseBodyBytes = 10 * 1024 * 1024 // 10 MB
+
     /// Collects incoming data following a file upload, by appending the data block to a static dictionary keyed by taskId
     public func urlSession(
         _ session: URLSession,
@@ -484,8 +487,16 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         }
         BDPlugin.propertyLock.withLock({
             var dataList = BDPlugin.responseBodyData[task.taskId] ?? []
-            dataList.append(data)
-            BDPlugin.responseBodyData[task.taskId] = dataList
+            let currentSize = dataList.reduce(0) { $0 + $1.count }
+            let remaining = UrlSessionDelegate.maxResponseBodyBytes - currentSize
+            if remaining > 0 {
+                if data.count <= remaining {
+                    dataList.append(data)
+                } else {
+                    dataList.append(data.prefix(remaining))
+                }
+                BDPlugin.responseBodyData[task.taskId] = dataList
+            }
         })
     }
     
@@ -507,12 +518,15 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
     
     //MARK: Helpers
     
-    /// Read the contents of a file to a String, or nil if unable
-    private func readFile(url: URL) -> String? {
+    /// Read up to `maxBytes` of a file to a UTF-8 String (lossily decoding invalid bytes), or nil if unable
+    private func readFile(url: URL, maxBytes: Int = maxResponseBodyBytes) -> String? {
         do {
-            let data = try Data(contentsOf: url)
-            let string = String(data: data, encoding: .utf8)
-            return string
+            let handle = try FileHandle(forReadingFrom: url)
+            defer {
+                try? handle.close()
+            }
+            let data = try handle.read(upToCount: maxBytes) ?? Data()
+            return String(decoding: data, as: UTF8.self)
         } catch {
             return nil
         }
@@ -520,21 +534,15 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
     
     /// Get response body for upload task with this [taskId]
     private func getResponseBody(taskId: String) -> String? {
-        guard let dataList = BDPlugin.propertyLock.withLock( { BDPlugin.responseBodyData[taskId] }) else {
+        guard let dataList = BDPlugin.propertyLock.withLock( { BDPlugin.responseBodyData[taskId] }),
+              !dataList.isEmpty else {
             return nil
         }
-        var allData: Data? = nil
+        var allData = Data()
         dataList.forEach { data in
-            if allData == nil {
-                allData = data
-            } else {
-                allData?.append(data)
-            }
+            allData.append(data)
         }
-        if (allData == nil) {
-            return nil
-        }
-        return String(data: allData!, encoding: .utf8)!
+        return String(decoding: allData, as: UTF8.self)
     }
     
     //MARK: UrlSession and related Task helpers
@@ -639,7 +647,7 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
             )
             var headers = authTask!.headers
             headers.merge(newAuth.getExpandedAccessHeaders()) { (_, new) in new }
-            authTask = authTask!.copyWith(url: uri.absoluteString, headers: headers)
+            authTask = authTask!.copyWith(url: uri?.absoluteString ?? authTask!.url, headers: headers)
         }
         authTask = authTask ?? task
         guard task.options?.hasOnStartCallback() == true else { return (authTask!, taskWasModified) }

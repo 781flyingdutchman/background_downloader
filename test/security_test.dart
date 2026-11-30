@@ -1,15 +1,18 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 
 import 'package:background_downloader/background_downloader.dart';
 import 'package:background_downloader/src/desktop/desktop_downloader.dart';
+import 'package:background_downloader/src/desktop/isolate.dart';
 import 'package:background_downloader/src/desktop/upload_isolate.dart';
 import 'package:background_downloader/src/uri/uri_helpers.dart';
 import 'package:background_downloader/src/utils.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 
 void main() {
@@ -508,6 +511,76 @@ void main() {
         Request.cookieHeader([cPath], 'https://example.com/admin/users'),
         equals({'Cookie': 'admin=token'}),
       );
+    });
+  });
+
+  group('SEC-08: Bounded Response Reading, Non-UTF-8 Safety, Timeouts, & Upload Error Handling', () {
+    test('responseContent caps oversized streams, decodes invalid UTF-8 lossily, and enforces chunk timeouts', () async {
+      isCanceled = false;
+      // 1. Oversized + invalid UTF-8 bytes
+      final bigStream = Stream<List<int>>.fromIterable([
+        [0xFF, 0xFE, 0x41, 0x42, 0x43],
+        List<int>.filled(1024, 0x44),
+      ]);
+      final res1 = http.StreamedResponse(bigStream, 200);
+      final body1 = await responseContent(res1, maxBytes: 10);
+      expect(body1, isNotNull);
+      expect(body1, contains('ABC'));
+      expect(body1!.length, lessThanOrEqualTo(10));
+
+      // 2. Stalled tarpit stream times out cleanly without hanging
+      final controller = StreamController<List<int>>();
+      controller.add(utf8.encode('partial'));
+      final resStalled = http.StreamedResponse(controller.stream, 500);
+      final bodyStalled = await responseContent(
+        resStalled,
+        timeout: const Duration(milliseconds: 80),
+        maxBytes: 1024,
+      );
+      expect(bodyStalled, isNull);
+      await controller.close();
+    });
+
+    test('binaryUpload rejects out-of-bounds Range headers and handles connection refusal without hanging', () async {
+      final docsDir = Directory(p.join(tempRoot.path, 'docs'))
+        ..createSync(recursive: true);
+      File(p.join(docsDir.path, 'bin_upload.dat'))
+          .writeAsBytesSync([1, 2, 3, 4, 5]);
+
+      final receivePort = ReceivePort();
+      try {
+        // Out-of-bounds Range header
+        final badRangeTask = UploadTask(
+          url: 'http://127.0.0.1:1/upload',
+          filename: 'bin_upload.dat',
+          post: 'binary',
+          headers: {'Range': 'bytes=4-10'},
+        );
+        final (_, status1) = await binaryUpload(
+          badRangeTask,
+          receivePort.sendPort,
+        );
+        expect(status1, equals(TaskStatus.failed));
+
+        // Closed loopback port connection failure does not deadlock requestCompleter
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        final closedPort = server.port;
+        await server.close(force: true);
+
+        final connFailTask = UploadTask(
+          url: 'http://127.0.0.1:$closedPort/upload',
+          filename: 'bin_upload.dat',
+          post: 'binary',
+        );
+        final (_, status2) = await binaryUpload(
+          connFailTask,
+          receivePort.sendPort,
+          requestTimeout: const Duration(seconds: 2),
+        );
+        expect(status2, equals(TaskStatus.failed));
+      } finally {
+        receivePort.close();
+      }
     });
   });
 }

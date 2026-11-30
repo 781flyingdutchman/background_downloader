@@ -113,4 +113,13 @@ class HelpersTest {
             sanitizeHeaderValue("text/plain\r\nX-Injected: 1\u0000\u007f")
         )
     }
+
+    @Test
+    fun readBoundedUtf8StringCapsBytesAndHandlesInvalidUtf8() {
+        val raw = byteArrayOf(0xFF.toByte(), 0x41, 0x42, 0x43, 0x44, 0x45, 0x46)
+        val result = readBoundedUtf8String(raw.inputStream(), maxBytes = 4)
+        assertNotNull(result)
+        assertTrue(result!!.contains("ABC"))
+        assertFalse(result.contains("DEF"))
+    }
 }

@@ -70,7 +70,20 @@ func scheduleParallelDownload(task: Task, taskDescription: String, baseRequest: 
 public class ParallelDownloader: NSObject {
     // downloads is the list of active parallel downloads, used to route child
     // status and progress updates
-    static var downloads: [String : ParallelDownloader] = [:] // keyed by parentTask.taskId
+    private static let downloadsLock = NSLock()
+    private static var _downloads: [String : ParallelDownloader] = [:] // keyed by parentTask.taskId
+
+    static func getDownload(for taskId: String) -> ParallelDownloader? {
+        downloadsLock.withLock { _downloads[taskId] }
+    }
+
+    static func setDownload(_ downloader: ParallelDownloader, for taskId: String) {
+        downloadsLock.withLock { _downloads[taskId] = downloader }
+    }
+
+    static func removeDownload(for taskId: String) {
+        _ = downloadsLock.withLock { _downloads.removeValue(forKey: taskId) }
+    }
     var parentTask: Task
     var chunks: [Chunk] = []
     var parallelDownloadContentLength: Int64 = 0
@@ -119,11 +132,11 @@ public class ParallelDownloader: NSObject {
             return false
         }
         extractContentType(responseHeaders: responseHeaders, task: self.parentTask)
-        ParallelDownloader.downloads[parentTask.taskId] = self
+        ParallelDownloader.setDownload(self, for: parentTask.taskId)
         chunks = createChunks(task: parentTask, contentLength: parallelDownloadContentLength)
         let success = !chunks.isEmpty && enqueueChunkTasks()
         if !success {
-            ParallelDownloader.downloads.removeValue(forKey: parentTask.taskId)
+            ParallelDownloader.removeDownload(for: parentTask.taskId)
         }
         return success
     }
@@ -132,7 +145,7 @@ public class ParallelDownloader: NSObject {
     /// The Dart side will resume each chunk task, so we just wait for the
     /// completer to complete
     func resume(resumeData: String) -> Bool {
-        ParallelDownloader.downloads[parentTask.taskId] = self
+        ParallelDownloader.setDownload(self, for: parentTask.taskId)
         let decoder = JSONDecoder()
         guard
             let chunkList = try? decoder.decode([Chunk].self, from: resumeData.data(using: .utf8)!)
@@ -431,8 +444,8 @@ public class ParallelDownloader: NSObject {
             BDPlugin.mimeTypes.removeValue(forKey: taskId)
             BDPlugin.charSets.removeValue(forKey: taskId)
             BDPlugin.tasksWithModifications.removeValue(forKey: taskId)
-            ParallelDownloader.downloads.removeValue(forKey: taskId)
         })
+        ParallelDownloader.removeDownload(for: taskId)
     }
 }
 

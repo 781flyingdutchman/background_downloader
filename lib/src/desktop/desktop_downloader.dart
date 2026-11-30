@@ -33,6 +33,8 @@ const okResponses = [200, 201, 202, 203, 204, 205, 206];
 final class DesktopDownloader._internal() extends BaseDownloader {
   static final _log = Logger('DesktopDownloader');
   static const unlimited = 1 << 20;
+  static var maxResponseBodyBytes = 10 * 1024 * 1024; // 10 MB default cap
+  static var maxErrorBodyBytes = 256 * 1024; // 256 KB default error body cap
   var maxConcurrent = 10;
   var maxConcurrentByHost = unlimited;
   var maxConcurrentByGroup = unlimited;
