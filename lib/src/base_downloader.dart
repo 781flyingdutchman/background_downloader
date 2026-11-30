@@ -1268,6 +1268,14 @@ abstract base class BaseDownloader {
         log.fine('Error removing paused task in destroy: $e');
       }),
     );
+    if (_storage case final LocalStorePersistentStorage localStorage
+        when localStorage.isInitialized) {
+      unawaited(
+        localStorage.clearCache().catchError((e) {
+          log.fine('Error clearing localstore cache in destroy: $e');
+        }),
+      );
+    }
     resetUpdatesStreamController();
   }
 }

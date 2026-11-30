@@ -58,6 +58,14 @@ final class DocumentRef._(final String _id, [final CollectionRef? _delegate])
   Future delete() async {
     await _utils.delete(path, isCollection: false);
     _data.remove(id);
+    _cache.remove('${_delegate?.path ?? ''}$_id');
+  }
+
+  static void _clearCache() {
+    for (final ref in _cache.values) {
+      ref._data.clear();
+    }
+    _cache.clear();
   }
 
   @override

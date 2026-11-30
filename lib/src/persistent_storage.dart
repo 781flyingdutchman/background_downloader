@@ -117,8 +117,13 @@ class LocalStorePersistentStorage implements PersistentStorage {
 
   final log = Logger('LocalStorePersistentStorage');
   SendPort? _sendPort;
+  Isolate? _isolate;
+  ReceivePort? _responsePort;
   final _responseCompleters = <int, Completer<dynamic>>{};
   int _nextRequestId = 0;
+
+  /// Whether the background storage isolate has completed initialization
+  bool get isInitialized => _sendPort != null;
 
   @override
   (String, int) get currentDatabaseVersion => ('Localstore', 1);
@@ -144,24 +149,53 @@ class LocalStorePersistentStorage implements PersistentStorage {
   }
 
   Future<void> _doInitialize() async {
+    ReceivePort? startupReceivePort;
     try {
-      final receivePort = ReceivePort();
-      await Isolate.spawn(_isolateEntry, receivePort.sendPort);
-      _sendPort = await receivePort.first as SendPort;
+      startupReceivePort = ReceivePort();
+      _isolate = await Isolate.spawn(
+        _isolateEntry,
+        startupReceivePort.sendPort,
+      );
+      final isolateSendPort = await startupReceivePort.first as SendPort;
+      startupReceivePort.close();
+      startupReceivePort = null;
 
-      // Listen for responses
+      // Listen for responses before running isolate initialization/migration
       final responsePort = ReceivePort();
-      _sendPort!.send(responsePort.sendPort); // Send response port to isolate
+      _responsePort = responsePort;
+      isolateSendPort.send(responsePort.sendPort);
       responsePort.listen(_handleResponse);
 
-      // Initialize the executor in the isolate
-      // pass the RootIsolateToken to allow background isolate to use platform channels
-      // for path_provider
+      // Initialize the executor in the isolate (including v0 -> v1 migration)
+      // BEFORE publishing _sendPort so concurrent requests wait for migration.
       final rootIsolateToken = RootIsolateToken.instance;
-      await _sendRequest(_StorageCommand.initialize, [rootIsolateToken]);
+      await _sendOnPort(isolateSendPort, _StorageCommand.initialize, [
+        rootIsolateToken,
+      ]);
+      _sendPort = isolateSendPort;
     } catch (e) {
-      _initializationFuture = null; // allow retry
+      startupReceivePort?.close();
+      await close();
       rethrow;
+    }
+  }
+
+  /// Shuts down the background storage isolate and closes open receive ports.
+  Future<void> close() async {
+    _sendPort = null;
+    _initializationFuture = null;
+    _responsePort?.close();
+    _responsePort = null;
+    _isolate?.kill(priority: Isolate.immediate);
+    _isolate = null;
+    if (_responseCompleters.isNotEmpty) {
+      final error = StateError('LocalStorePersistentStorage closed');
+      for (final completer in _responseCompleters.values) {
+        if (!completer.isCompleted) {
+          completer.completeError(error);
+        }
+      }
+      _responseCompleters.clear();
     }
   }
 
@@ -182,15 +216,23 @@ class LocalStorePersistentStorage implements PersistentStorage {
     }
   }
 
+  Future<T> _sendOnPort<T>(
+    SendPort port,
+    _StorageCommand method,
+    List<dynamic> args,
+  ) {
+    final completer = Completer<T>();
+    final requestId = _nextRequestId++;
+    _responseCompleters[requestId] = completer;
+    port.send([requestId, method, args]);
+    return completer.future;
+  }
+
   Future<T> _sendRequest<T>(_StorageCommand method, List<dynamic> args) async {
     if (_sendPort == null) {
       await initialize();
     }
-    final completer = Completer<T>();
-    final requestId = _nextRequestId++;
-    _responseCompleters[requestId] = completer;
-    _sendPort!.send([requestId, method, args]);
-    return completer.future;
+    return _sendOnPort<T>(_sendPort!, method, args);
   }
 
   @override
@@ -350,9 +392,6 @@ void _isolateEntry(SendPort mainSendPort) {
         dynamic result;
         if (method == _StorageCommand.initialize) {
           final token = args[0] as RootIsolateToken?;
-          if (token != null) {
-            BackgroundIsolateBinaryMessenger.ensureInitialized(token);
-          }
           if (token != null) {
             BackgroundIsolateBinaryMessenger.ensureInitialized(token);
           }
@@ -786,29 +825,33 @@ class BasePersistentStorageMigrator() implements PersistentStorageMigrator {
   ///    from
   Future<bool> migrateFromLocalStore(PersistentStorage toStorage) async {
     final localStore = LocalStorePersistentStorage();
-    if (await migrateFromPersistentStorage(localStore, toStorage)) {
-      // delete all paths related to LocalStore
-      final supportDir = await getApplicationSupportDirectory();
-      await Future.wait(
-        [
-          _LocalStorePersistentStorageExecutor.resumeDataPath,
-          _LocalStorePersistentStorageExecutor.pausedTasksPath,
-          _LocalStorePersistentStorageExecutor.taskRecordsPath,
-          _LocalStorePersistentStorageExecutor.metaDataCollection,
-        ].map((collectionPath) async {
-          try {
-            final path = join(supportDir.path, collectionPath);
-            if (await Directory(path).exists()) {
-              log.finest('Removing directory $path for LocalStore');
-              await Directory(path).delete(recursive: true);
+    try {
+      if (await migrateFromPersistentStorage(localStore, toStorage)) {
+        // delete all paths related to LocalStore
+        final supportDir = await getApplicationSupportDirectory();
+        await Future.wait(
+          [
+            _LocalStorePersistentStorageExecutor.resumeDataPath,
+            _LocalStorePersistentStorageExecutor.pausedTasksPath,
+            _LocalStorePersistentStorageExecutor.taskRecordsPath,
+            _LocalStorePersistentStorageExecutor.metaDataCollection,
+          ].map((collectionPath) async {
+            try {
+              final path = join(supportDir.path, collectionPath);
+              if (await Directory(path).exists()) {
+                log.finest('Removing directory $path for LocalStore');
+                await Directory(path).delete(recursive: true);
+              }
+            } catch (e) {
+              log.fine('Error deleting collection path $collectionPath: $e');
             }
-          } catch (e) {
-            log.fine('Error deleting collection path $collectionPath: $e');
-          }
-        }),
-      );
-      return true; // we migrated a database
+          }),
+        );
+        return true; // we migrated a database
+      }
+      return false; // we did not migrate a database
+    } finally {
+      await localStore.close();
     }
-    return false; // we did not migrate a database
   }
 }

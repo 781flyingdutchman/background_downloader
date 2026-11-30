@@ -20,6 +20,8 @@ final class Localstore._() implements LocalstoreImpl {
   /// Clears the cache - needed only if filesystem has been manipulated directly
   void clearCache() {
     Utils.instance.clearCache();
+    DocumentRef._clearCache();
+    CollectionRef._clearCache();
   }
 
   @override

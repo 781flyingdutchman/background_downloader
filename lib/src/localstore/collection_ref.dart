@@ -84,14 +84,16 @@ final class CollectionRef._(
 
   @override
   Future<void> delete() async {
-    final docs = await _utils.get(path, true, _conditions);
-    if (docs != null) {
-      for (final key in docs.keys) {
-        final id = key.split(pathSeparatorRegEx).last;
-        DocumentRef(id, this)._data.clear();
+    DocumentRef._cache.removeWhere((key, ref) {
+      if (key.startsWith(path)) {
+        ref._data.clear();
+        return true;
       }
-    }
+      return false;
+    });
 
     await _utils.delete(path, isCollection: true);
   }
+
+  static void _clearCache() => _cache.clear();
 }
