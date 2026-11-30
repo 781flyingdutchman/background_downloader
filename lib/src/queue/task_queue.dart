@@ -175,7 +175,7 @@ class MemoryTaskQueue implements TaskQueue {
     } else {
       removeTasksWithGroup(group);
       final tasksToRemove = enqueued
-          .where((task) => task.group != group)
+          .where((task) => task.group == group)
           .toList(growable: false);
       for (final task in tasksToRemove) {
         if (enqueued.remove(task)) {
