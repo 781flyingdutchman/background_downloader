@@ -1,4 +1,3 @@
-import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' show Random;
@@ -401,6 +400,56 @@ sealed class Task extends Request implements Comparable {
   /// [stallTimeout] optional duration after which an inactive running transfer is kicked/resumed
   Task({
     String? taskId,
+    required String url,
+    Map<String, String>? urlQueryParameters,
+    String? filename,
+    Map<String, String>? headers,
+    String? httpRequestMethod,
+    Object? post,
+    String directory = '',
+    BaseDirectory baseDirectory = BaseDirectory.applicationDocuments,
+    String group = 'default',
+    Updates updates = Updates.status,
+    bool requiresWiFi = false,
+    int retries = 0,
+    String metaData = '',
+    String displayName = '',
+    bool allowPause = false,
+    int priority = 5,
+    DateTime? creationTime,
+    TaskOptions? options,
+    Set<TransferHint>? transferHints,
+    TaskNotificationConfig? notificationConfig,
+    Duration? stallTimeout,
+  }) : this._raw(
+         taskId: taskId,
+         url: url,
+         urlQueryParameters: urlQueryParameters,
+         filename: filename,
+         headers: headers,
+         httpRequestMethod: httpRequestMethod,
+         post: post,
+         directory: directory,
+         baseDirectory: baseDirectory,
+         group: group,
+         updates: _updatesFromHints(updates, transferHints),
+         requiresWiFi: requiresWiFi,
+         retries: retries,
+         metaData: metaData,
+         displayName: displayName,
+         allowPause:
+             allowPause ||
+             (post == null && _allowPauseFromHints(transferHints)),
+         priority: _priorityFromHints(priority, transferHints),
+         creationTime: creationTime,
+         options: options,
+         transferHints: transferHints,
+         notificationConfig: notificationConfig,
+         stallTimeout: stallTimeout,
+       );
+
+  Task._raw({
+    String? taskId,
     required super.url,
     super.urlQueryParameters,
     String? filename,
@@ -410,13 +459,13 @@ sealed class Task extends Request implements Comparable {
     String directory = '',
     this.baseDirectory = BaseDirectory.applicationDocuments,
     this.group = 'default',
-    Updates updates = Updates.status,
+    required this.updates,
     this.requiresWiFi = false,
     super.retries,
     this.metaData = '',
     this.displayName = '',
-    bool allowPause = false,
-    int priority = 5,
+    required this.allowPause,
+    required this.priority,
     super.creationTime,
     this.options,
     this.transferHints,
@@ -430,27 +479,35 @@ sealed class Task extends Request implements Comparable {
                : _random.nextInt(1 << 32).toString()),
        directory = (directory.startsWith('/') || directory.startsWith(r'\'))
            ? directory.replaceFirst(_startsWithPathSeparatorRegExp, '')
-           : directory,
-       updates = (transferHints?.contains(TransferHint.smallFile) == true)
-           ? Updates.status
-           : updates,
-       allowPause =
-           allowPause ||
-           (transferHints?.contains(TransferHint.userInitiated) == true) ||
-           (transferHints?.contains(TransferHint.largeFile) == true),
-       priority =
-           (transferHints?.contains(TransferHint.userInitiated) == true &&
-               priority == 5)
-           ? 0
-           : (transferHints?.contains(TransferHint.lowPriority) == true &&
-                 priority == 5)
-           ? 10
-           : priority {
+           : directory {
     if (filename?.isEmpty == true) {
       throw ArgumentError('Filename cannot be empty');
     }
     _validateTask();
   }
+
+  static Updates _updatesFromHints(
+    Updates updates,
+    Set<TransferHint>? transferHints,
+  ) => (transferHints?.contains(TransferHint.smallFile) == true)
+      ? Updates.status
+      : updates;
+
+  static bool _allowPauseFromHints(Set<TransferHint>? transferHints) =>
+      (transferHints?.contains(TransferHint.userInitiated) == true) ||
+      (transferHints?.contains(TransferHint.largeFile) == true);
+
+  static int _priorityFromHints(
+    int priority,
+    Set<TransferHint>? transferHints,
+  ) =>
+      (transferHints?.contains(TransferHint.userInitiated) == true &&
+          priority == 5)
+      ? 0
+      : (transferHints?.contains(TransferHint.lowPriority) == true &&
+            priority == 5)
+      ? 10
+      : priority;
 
   /// Create a new [Task] subclass from the provided [json]
   ///
@@ -914,6 +971,30 @@ final class DownloadTask extends Task {
     super.stallTimeout,
   });
 
+  DownloadTask._raw({
+    super.taskId,
+    required super.url,
+    super.filename,
+    super.headers,
+    super.httpRequestMethod,
+    super.post,
+    super.directory,
+    super.baseDirectory,
+    super.group,
+    required super.updates,
+    super.requiresWiFi,
+    super.retries,
+    required super.allowPause,
+    required super.priority,
+    super.metaData,
+    super.displayName,
+    super.creationTime,
+    super.options,
+    super.transferHints,
+    super.notificationConfig,
+    super.stallTimeout,
+  }) : super._raw();
+
   /// List of task types supported by [DownloadTask.fromJson]
   static final _taskTypes = [
     'DownloadTask',
@@ -957,7 +1038,7 @@ final class DownloadTask extends Task {
     Set<TransferHint>? transferHints,
     TaskNotificationConfig? notificationConfig,
     Duration? stallTimeout,
-  }) => DownloadTask(
+  }) => DownloadTask._raw(
     taskId: taskId ?? this.taskId,
     url: url ?? this.url,
     filename: filename ?? this.filename,
@@ -1106,10 +1187,10 @@ final class UploadTask extends Task {
     super.directory,
     super.baseDirectory,
     super.group,
-    super.updates,
+    Updates updates = Updates.status,
     super.requiresWiFi,
     super.retries,
-    super.priority,
+    int priority = 5,
     super.metaData,
     super.displayName,
     super.creationTime,
@@ -1143,12 +1224,43 @@ final class UploadTask extends Task {
        ),
        fields = fields ?? {},
        mimeType = _resolveMimeType(mimeType, filename),
-       super(
+       super._raw(
          post:
              post ??
              (transferHints?.contains(TransferHint.binaryUpload) == true
                  ? 'binary'
                  : null),
+         httpRequestMethod: httpRequestMethod ?? 'POST',
+         updates: Task._updatesFromHints(updates, transferHints),
+         allowPause: false,
+         priority: Task._priorityFromHints(priority, transferHints),
+       );
+
+  UploadTask._raw({
+    super.taskId,
+    required super.url,
+    required String super.filename,
+    super.headers,
+    String? httpRequestMethod,
+    String? super.post,
+    this.fileField = 'file',
+    required this.mimeType,
+    required this.fields,
+    super.directory,
+    super.baseDirectory,
+    super.group,
+    required super.updates,
+    super.requiresWiFi,
+    super.retries,
+    required super.priority,
+    super.metaData,
+    super.displayName,
+    super.creationTime,
+    super.options,
+    super.transferHints,
+    super.notificationConfig,
+    super.stallTimeout,
+  }) : super._raw(
          httpRequestMethod: httpRequestMethod ?? 'POST',
          allowPause: false,
        );
@@ -1178,10 +1290,10 @@ final class UploadTask extends Task {
     String? mimeType,
     Map<String, String>? fields,
     super.group,
-    super.updates,
+    Updates updates = Updates.status,
     super.requiresWiFi,
     super.retries,
-    super.priority,
+    int priority = 5,
     super.metaData,
     super.displayName,
     super.creationTime,
@@ -1192,7 +1304,7 @@ final class UploadTask extends Task {
   }) : fields = fields ?? {},
        mimeType =
            mimeType ?? lookupMimeType(file.path) ?? 'application/octet-stream',
-       super(
+       super._raw(
          baseDirectory: BaseDirectory.root,
          directory: p.dirname(file.absolute.path),
          filename: p.basename(file.absolute.path),
@@ -1202,7 +1314,9 @@ final class UploadTask extends Task {
                  ? 'binary'
                  : null),
          httpRequestMethod: httpRequestMethod ?? 'POST',
+         updates: Task._updatesFromHints(updates, transferHints),
          allowPause: false,
+         priority: Task._priorityFromHints(priority, transferHints),
        );
 
   /// List of task types  supported by [UploadTask.fromJson]
@@ -1295,7 +1409,7 @@ final class UploadTask extends Task {
     Set<TransferHint>? transferHints,
     TaskNotificationConfig? notificationConfig,
     Duration? stallTimeout,
-  }) => UploadTask(
+  }) => UploadTask._raw(
     taskId: taskId ?? this.taskId,
     url: url ?? this.url,
     filename: filename ?? this.filename,
@@ -1481,6 +1595,31 @@ final class MultiUploadTask extends UploadTask {
       mimeTypes = List.from(jsonDecode(json['mimeType'] as String? ?? '[]')),
       super.fromJson();
 
+  MultiUploadTask._raw({
+    super.taskId,
+    required super.url,
+    required this.fileFields,
+    required this.filenames,
+    required this.mimeTypes,
+    super.headers,
+    super.httpRequestMethod,
+    required super.fields,
+    super.directory,
+    super.baseDirectory,
+    super.group,
+    required super.updates,
+    super.requiresWiFi,
+    required super.priority,
+    super.retries,
+    super.metaData,
+    super.displayName,
+    super.creationTime,
+    super.options,
+    super.transferHints,
+    super.notificationConfig,
+    super.stallTimeout,
+  }) : super._raw(filename: 'multi-upload', fileField: '', mimeType: '');
+
   @override
   MultiUploadTask copyWith({
     String? taskId,
@@ -1508,10 +1647,12 @@ final class MultiUploadTask extends UploadTask {
     Set<TransferHint>? transferHints,
     TaskNotificationConfig? notificationConfig,
     Duration? stallTimeout,
-  }) => MultiUploadTask(
+  }) => MultiUploadTask._raw(
     taskId: taskId ?? this.taskId,
     url: url ?? this.url,
-    files: fileFields.indexed.map(_toRecord).toList(),
+    fileFields: fileFields,
+    filenames: filenames,
+    mimeTypes: mimeTypes,
     headers: headers ?? this.headers,
     httpRequestMethod: httpRequestMethod ?? this.httpRequestMethod,
     fields: fields ?? this.fields,
@@ -1530,11 +1671,6 @@ final class MultiUploadTask extends UploadTask {
     notificationConfig: notificationConfig ?? this.notificationConfig,
     stallTimeout: stallTimeout ?? this.stallTimeout,
   )..retriesRemaining = retriesRemaining ?? this.retriesRemaining;
-
-  /// Zips the fileField, filename and mimeType at an index to
-  /// a record
-  (String, String, String) _toRecord((int, String) record) =>
-      (fileFields[record.$1], filenames[record.$1], mimeTypes[record.$1]);
 
   @override
   String get taskType => 'MultiUploadTask';
@@ -1654,6 +1790,47 @@ final class ParallelDownloadTask extends DownloadTask {
   @override
   String get taskType => 'ParallelDownloadTask';
 
+  ParallelDownloadTask._raw({
+    super.taskId,
+    required dynamic url,
+    super.filename,
+    super.headers,
+    super.httpRequestMethod,
+    this.chunks = 1,
+    super.directory,
+    super.baseDirectory,
+    super.group,
+    required super.updates,
+    super.requiresWiFi,
+    super.retries,
+    required super.allowPause,
+    required super.priority,
+    super.metaData,
+    super.displayName,
+    super.creationTime,
+    super.options,
+    super.transferHints,
+    super.notificationConfig,
+    super.stallTimeout,
+  }) : assert(
+         url is String || url is List<String>,
+         'The `url` parameter must be a string or a list of strings',
+       ),
+       assert(
+         url is String || (url is List<String> && url.isNotEmpty),
+         'The list of urls must not be empty',
+       ),
+       urls = url is String ? [url] : List<String>.from(url as List<String>),
+       super._raw(url: url is String ? url : (url as List<String>).first) {
+    if (chunks < 1) {
+      throw ArgumentError.value(chunks, 'chunks', 'Must be at least 1');
+    }
+    if (urls.isEmpty) {
+      throw ArgumentError.value(urls, 'urls', 'Must not be empty');
+    }
+    retriesRemaining = 0;
+  }
+
   @override
   ParallelDownloadTask copyWith({
     String? taskId,
@@ -1678,7 +1855,7 @@ final class ParallelDownloadTask extends DownloadTask {
     Set<TransferHint>? transferHints,
     TaskNotificationConfig? notificationConfig,
     Duration? stallTimeout,
-  }) => ParallelDownloadTask(
+  }) => ParallelDownloadTask._raw(
     taskId: taskId ?? this.taskId,
     url: url ?? urls,
     filename: filename ?? this.filename,
@@ -1749,12 +1926,12 @@ final class DataTask extends Task {
     Map<String, dynamic>? json,
     String? contentType,
     super.group,
-    super.updates = Updates.status,
+    Updates updates = Updates.status,
     super.requiresWiFi,
     super.retries,
     super.metaData,
     super.displayName,
-    super.priority,
+    int priority = 5,
     super.creationTime,
     super.options,
     super.transferHints,
@@ -1764,10 +1941,12 @@ final class DataTask extends Task {
          const [Updates.status, Updates.none].contains(updates),
          'DataTasks can only provide status updates',
        ),
-       super(
+       super._raw(
          post: json != null ? jsonEncode(json) : post,
          baseDirectory: BaseDirectory.temporary,
+         updates: Task._updatesFromHints(updates, transferHints),
          allowPause: false,
+         priority: Task._priorityFromHints(priority, transferHints),
        ) {
     // if no content-type header set, it is set to [contentType] or
     // (if post or json is given) to text/plain or application/json
@@ -1793,6 +1972,30 @@ final class DataTask extends Task {
     }
   }
 
+  DataTask._raw({
+    super.taskId,
+    required super.url,
+    super.headers,
+    super.httpRequestMethod,
+    String? super.post,
+    super.group,
+    required super.updates,
+    super.requiresWiFi,
+    super.retries,
+    super.metaData,
+    super.displayName,
+    required super.priority,
+    super.creationTime,
+    super.options,
+    super.transferHints,
+    super.notificationConfig,
+    super.stallTimeout,
+  }) : assert(
+         const [Updates.status, Updates.none].contains(updates),
+         'DataTasks can only provide status updates',
+       ),
+       super._raw(baseDirectory: BaseDirectory.temporary, allowPause: false);
+
   @override
   Task copyWith({
     String? taskId,
@@ -1817,7 +2020,7 @@ final class DataTask extends Task {
     Set<TransferHint>? transferHints,
     TaskNotificationConfig? notificationConfig,
     Duration? stallTimeout,
-  }) => DataTask(
+  }) => DataTask._raw(
     taskId: taskId ?? this.taskId,
     url: url ?? this.url,
     headers: headers ?? this.headers,

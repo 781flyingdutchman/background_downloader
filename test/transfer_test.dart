@@ -886,6 +886,69 @@ void main() {
       );
       expect(uploadWithProgress.updates, equals(Updates.status));
     });
+
+    test('C6: TransferHint userInitiated/largeFile do not crash UploadTask, DataTask, or POST DownloadTask', () {
+      final binaryUpload = UploadTask(
+        url: 'https://example.com/upload',
+        filename: 'big.bin',
+        transferHints: {
+          TransferHint.userInitiated,
+          TransferHint.largeFile,
+          TransferHint.binaryUpload,
+        },
+      );
+      expect(binaryUpload.allowPause, isFalse);
+      expect(binaryUpload.priority, equals(0));
+      expect(binaryUpload.post, equals('binary'));
+
+      final multipartUpload = UploadTask(
+        url: 'https://example.com/upload',
+        filename: 'big.bin',
+        transferHints: {TransferHint.userInitiated},
+      );
+      expect(multipartUpload.allowPause, isFalse);
+      expect(multipartUpload.priority, equals(0));
+
+      final postData = DataTask(
+        url: 'https://example.com/api',
+        post: 'payload',
+        transferHints: {TransferHint.userInitiated},
+      );
+      expect(postData.allowPause, isFalse);
+      expect(postData.priority, equals(0));
+
+      final postDownload = DownloadTask(
+        url: 'https://example.com/dl',
+        post: 'query',
+        transferHints: {TransferHint.userInitiated},
+      );
+      expect(postDownload.allowPause, isFalse);
+      expect(postDownload.priority, equals(0));
+    });
+
+    test('C6: copyWith preserves explicit updates, allowPause, and priority overrides', () {
+      final smallTask = DownloadTask(
+        url: 'https://example.com/small.bin',
+        filename: 'small.bin',
+        transferHints: {TransferHint.smallFile},
+      );
+      expect(smallTask.updates, equals(Updates.status));
+      expect(
+        smallTask.copyWith(updates: Updates.statusAndProgress).updates,
+        equals(Updates.statusAndProgress),
+      );
+
+      final userInitTask = DownloadTask(
+        url: 'https://example.com/big.bin',
+        filename: 'big.bin',
+        transferHints: {TransferHint.userInitiated},
+      );
+      expect(userInitTask.allowPause, isTrue);
+      expect(userInitTask.priority, equals(0));
+      final copied = userInitTask.copyWith(allowPause: false, priority: 5);
+      expect(copied.allowPause, isFalse);
+      expect(copied.priority, equals(5));
+    });
   });
 
   group('UI Widgets for Transfer', () {

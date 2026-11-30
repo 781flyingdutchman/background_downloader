@@ -127,6 +127,37 @@ final class UriDownloadTask extends DownloadTask with _UriTaskMixin {
     );
   }
 
+  UriDownloadTask._raw({
+    super.taskId,
+    required super.url,
+    super.filename,
+    super.headers,
+    super.httpRequestMethod,
+    super.post,
+    required Uri directoryUri,
+    super.group,
+    required super.updates,
+    super.requiresWiFi,
+    super.retries,
+    required super.allowPause,
+    required super.priority,
+    super.metaData,
+    super.displayName,
+    super.creationTime,
+    super.options,
+    super.transferHints,
+    super.notificationConfig,
+    super.stallTimeout,
+  }) : super._raw(
+         baseDirectory: BaseDirectory.root,
+         directory: directoryUri.toString(),
+       ) {
+    assert(
+      Task.allowedUriSchemes.contains(directoryUri.scheme),
+      'Directory URI scheme must be one of ${Task.allowedUriSchemes}',
+    );
+  }
+
   /// Creates [Task] object from JsonMap
   ///
   /// Only used by subclasses. Use [Task.createFromJson] to create a properly
@@ -158,28 +189,52 @@ final class UriDownloadTask extends DownloadTask with _UriTaskMixin {
     Set<TransferHint>? transferHints,
     TaskNotificationConfig? notificationConfig,
     Duration? stallTimeout,
-  }) => UriDownloadTask(
-    taskId: taskId ?? this.taskId,
-    url: url ?? this.url,
-    filename: filename ?? this.filename,
-    headers: headers ?? this.headers,
-    httpRequestMethod: httpRequestMethod ?? this.httpRequestMethod,
-    post: post ?? postBody,
-    directoryUri: directoryUri ?? this.directoryUri ?? Uri.base,
-    group: group ?? this.group,
-    updates: updates ?? this.updates,
-    requiresWiFi: requiresWiFi ?? this.requiresWiFi,
-    retries: retries ?? this.retries,
-    allowPause: allowPause ?? this.allowPause,
-    priority: priority ?? this.priority,
-    metaData: metaData ?? this.metaData,
-    displayName: displayName ?? this.displayName,
-    creationTime: creationTime ?? this.creationTime,
-    options: options ?? this.options,
-    transferHints: transferHints ?? this.transferHints,
-    notificationConfig: notificationConfig ?? this.notificationConfig,
-    stallTimeout: stallTimeout ?? this.stallTimeout,
-  )..retriesRemaining = retriesRemaining ?? this.retriesRemaining;
+  }) {
+    final targetDirUri = directoryUri ?? this.directoryUri ?? Uri.base;
+    final resolvedRawFilename = (filename == null && directoryUri == null)
+        ? super.filename
+        : () {
+            final name = filename ?? this.filename;
+            if (name == DownloadTask.suggestedFilename) {
+              return DownloadTask.suggestedFilename;
+            }
+            if (targetDirUri.scheme == 'file') {
+              if (!isValidFilename(name)) {
+                throw ArgumentError('Invalid filename: $name');
+              }
+              final basePath = targetDirUri.path.endsWith('/')
+                  ? targetDirUri.path
+                  : '${targetDirUri.path}/';
+              return pack(
+                name,
+                Uri.file('$basePath$name', windows: Platform.isWindows),
+              );
+            }
+            return name;
+          }();
+    return UriDownloadTask._raw(
+      taskId: taskId ?? this.taskId,
+      url: url ?? this.url,
+      filename: resolvedRawFilename,
+      headers: headers ?? this.headers,
+      httpRequestMethod: httpRequestMethod ?? this.httpRequestMethod,
+      post: post ?? postBody,
+      directoryUri: targetDirUri,
+      group: group ?? this.group,
+      updates: updates ?? this.updates,
+      requiresWiFi: requiresWiFi ?? this.requiresWiFi,
+      retries: retries ?? this.retries,
+      allowPause: allowPause ?? this.allowPause,
+      priority: priority ?? this.priority,
+      metaData: metaData ?? this.metaData,
+      displayName: displayName ?? this.displayName,
+      creationTime: creationTime ?? this.creationTime,
+      options: options ?? this.options,
+      transferHints: transferHints ?? this.transferHints,
+      notificationConfig: notificationConfig ?? this.notificationConfig,
+      stallTimeout: stallTimeout ?? this.stallTimeout,
+    )..retriesRemaining = retriesRemaining ?? this.retriesRemaining;
+  }
 
   @override
   String get taskType => 'UriDownloadTask';
@@ -231,6 +286,44 @@ final class UriUploadTask extends UploadTask with _UriTaskMixin {
     );
   }
 
+  UriUploadTask._raw({
+    required Uri fileUri,
+    super.taskId,
+    required super.url,
+    String? filename,
+    super.headers,
+    String? httpRequestMethod,
+    super.post,
+    super.fileField = 'file',
+    String? mimeType,
+    Map<String, String>? fields,
+    super.group,
+    required super.updates,
+    super.requiresWiFi,
+    super.retries,
+    required super.priority,
+    super.metaData,
+    super.displayName,
+    super.creationTime,
+    super.options,
+    super.transferHints,
+    super.notificationConfig,
+    super.stallTimeout,
+  }) : super._raw(
+         baseDirectory: BaseDirectory.root,
+         filename: filename != null
+             ? pack(filename, fileUri)
+             : fileUri.toString(),
+         httpRequestMethod: httpRequestMethod ?? 'POST',
+         mimeType: mimeType ?? 'application/octet-stream',
+         fields: fields ?? {},
+       ) {
+    assert(
+      Task.allowedUriSchemes.contains(fileUri.scheme),
+      'URI scheme must be one of ${Task.allowedUriSchemes}',
+    );
+  }
+
   /// Creates [Task] object from JsonMap
   ///
   /// Only used by subclasses. Use [Task.createFromJson] to create a properly
@@ -265,7 +358,7 @@ final class UriUploadTask extends UploadTask with _UriTaskMixin {
     Set<TransferHint>? transferHints,
     TaskNotificationConfig? notificationConfig,
     Duration? stallTimeout,
-  }) => UriUploadTask(
+  }) => UriUploadTask._raw(
     fileUri: fileUri ?? this.fileUri ?? Uri.base,
     taskId: taskId ?? this.taskId,
     url: url ?? this.url,
