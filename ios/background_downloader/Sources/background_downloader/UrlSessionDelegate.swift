@@ -12,6 +12,7 @@ import os.log
 public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownloadDelegate, URLSessionDataDelegate {
     
     static let instance = UrlSessionDelegate()
+    private static let sessionLock = NSLock()
     static var urlSession: URLSession?
     public static var sessionIdentifier = "com.bbflight.background_downloader.Downloader"
     public static var backgroundCompletionHandler: (() -> Void)?
@@ -142,9 +143,9 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         if let tempUploadUrl = BDPlugin.propertyLock.withLock({ BDPlugin.tasksWithTempUploadFile.removeValue(forKey: bgdTask.taskId) }) {
             try? FileManager.default.removeItem(at: tempUploadUrl)
         }
-        if BDPlugin.holdingQueue != nil {
+        if let hq = BDPlugin.currentHoldingQueue() {
             _Concurrency.Task {
-                await BDPlugin.holdingQueue?.taskFinished(bgdTask)
+                await hq.taskFinished(bgdTask)
             }
         }
         let responseBody = getResponseBody(taskId: bgdTask.taskId)
@@ -642,6 +643,8 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
     /// Configures defaultResourceTimeout, defaultRequestTimeout and proxy based on configuration parameters,
     /// or defaults
     static func createUrlSession() -> Void {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
         if UrlSessionDelegate.urlSession != nil {
             return
         }

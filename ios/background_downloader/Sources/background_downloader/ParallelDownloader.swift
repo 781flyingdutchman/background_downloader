@@ -61,12 +61,15 @@ func scheduleParallelDownload(task: Task, taskDescription: String, baseRequest: 
                     else if !parallelDownload.start(responseStatusCode: httpResponse.statusCode, contentLengthFromHeader: Int64(httpResponse.value(forHTTPHeaderField: "Content-Length") ?? "-1") ?? -1, responseHeaders: httpResponse.allHeaderFields ) {
                         os_log("Cannot chunk or enqueue download", log: log, type: .info)
                     } else {
-                        if BDPlugin.holdingQueue?.enqueuedTaskIds.contains(effectiveTask.taskId) != true {
-                            // only send .enqueued if we didn't already do that when
-                            // enqueueing with the holdingQueue
-                            processStatusUpdate(task: effectiveTask, status: TaskStatus.enqueued)
+                        _Concurrency.Task {
+                            let isHeld = await BDPlugin.currentHoldingQueue()?.isEnqueued(effectiveTask.taskId) ?? false
+                            if !isHeld {
+                                // only send .enqueued if we didn't already do that when
+                                // enqueueing with the holdingQueue
+                                processStatusUpdate(task: effectiveTask, status: TaskStatus.enqueued)
+                            }
+                            continuation.resume(returning: true)
                         }
-                        continuation.resume(returning: true)
                         return
                     }
                 } else {

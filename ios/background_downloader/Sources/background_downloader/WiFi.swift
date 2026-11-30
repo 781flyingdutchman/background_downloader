@@ -16,88 +16,112 @@ enum RequireWiFi: Int {
     forNoTasks
 }
 
+/// Actor that serializes re-enqueue operations and signals completion only after
+/// every queued item before the `nil` sentinel has finished re-enqueuing.
+private actor ReEnqueueProcessor {
+    private var pendingItems = [EnqueueItem?]()
+    private var isProcessing = false
+
+    func enqueue(_ item: EnqueueItem?, onDone: @escaping () -> Void) {
+        pendingItems.append(item)
+        if !isProcessing {
+            isProcessing = true
+            _Concurrency.Task {
+                await self.drain(onDone: onDone)
+            }
+        }
+    }
+
+    private func drain(onDone: @escaping () -> Void) async {
+        while !pendingItems.isEmpty {
+            let next = pendingItems.removeFirst()
+            guard let item = next else {
+                onDone()
+                continue
+            }
+            let timeSinceCreated = Date().timeIntervalSince(item.created)
+            if timeSinceCreated < 0.3 {
+                try? await _Concurrency.Task.sleep(nanoseconds: UInt64((0.3 - timeSinceCreated) * 1_000_000_000))
+            }
+            await item.enqueue()
+            try? await _Concurrency.Task.sleep(nanoseconds: 20_000_000)
+        }
+        isProcessing = false
+    }
+}
+
 /// Manages changes to WiFi requirement, by re-enqueuing tasks if needed
 class WiFiQueue {
     static let shared = WiFiQueue()
     private let requireWiFiChangeQueue = DispatchQueue(label: "com.bbflight.background_downloader.requireWiFiChangeQueue", target: DispatchQueue.global())
-    private let reEnqueueQueue = DispatchQueue(label: "com.bbflight.background_downloader.reEnqueueQueue", target: DispatchQueue.global())
+    private let reEnqueueProcessor = ReEnqueueProcessor()
     private let requireWiFiChangeSemaphore = DispatchSemaphore(value: 0)
 
     // Private initializer to prevent creating new instances
     private init() {}
-    
+
     // Change the application level WiFi requirement and re-enqueue tasks as necessary
     func requireWiFiChange(requireWiFi: RequireWiFi, rescheduleRunningTasks: Bool, alsoRestartUploads: Bool) {
         requireWiFiChangeQueue.async {
-            _Concurrency.Task {
+            let defaults = UserDefaults.standard
+            defaults.setValue(requireWiFi.rawValue, forKey: BDPlugin.keyRequireWiFi)
+            BDPlugin.propertyLock.withLock {
                 BDPlugin.requireWiFi = requireWiFi
-                let defaults = UserDefaults.standard
-                defaults.setValue(requireWiFi.rawValue, forKey: BDPlugin.keyRequireWiFi)
+            }
+            _Concurrency.Task {
                 UrlSessionDelegate.createUrlSession()
                 guard let urlSessionTasks = await UrlSessionDelegate.urlSession?.allTasks
                 else {
                     self.reEnqueuesDone()
                     return
                 }
-                var haveReEnqueued = false
-                urlSessionTasks.forEach { urlSessionTask in
-                    if ((urlSessionTask is URLSessionDownloadTask || urlSessionTask is URLSessionUploadTask) && (urlSessionTask.state == .running || urlSessionTask.state == .suspended)) {
-                        guard let task = getTaskFrom(urlSessionTask: urlSessionTask) else {
-                            return
+                let tasksToCancel = BDPlugin.propertyLock.withLock { () -> [URLSessionTask] in
+                    var toCancel = [URLSessionTask]()
+                    for urlSessionTask in urlSessionTasks {
+                        guard (urlSessionTask is URLSessionDownloadTask || urlSessionTask is URLSessionUploadTask),
+                              (urlSessionTask.state == .running || urlSessionTask.state == .suspended),
+                              let task = getTaskFrom(urlSessionTask: urlSessionTask) else {
+                            continue
                         }
                         // compare with the request the task was created with, which the URLSession
                         // keeps across app launches, so tasks created by an earlier launch are included
                         let urlSessionTaskRequiresWiFi = urlSessionTask.originalRequest?.allowsCellularAccess == false
-                        BDPlugin.propertyLock.withLock {
-                            if taskRequiresWiFi(task: task) != urlSessionTaskRequiresWiFi {
-                                // requirement differs, so we need to re-enqueue
-                                if BDPlugin.progressInfo[task.taskId] == nil {
-                                    // enqueued only, so ensure it is re-enqueued and cancel
-                                    haveReEnqueued = true
-                                    BDPlugin.tasksToReEnqueue.insert(task)
-                                    urlSessionTask.cancel()
-                                } else {
-                                    if (rescheduleRunningTasks && isDownloadTask(task: task)) || (alsoRestartUploads && isUploadTask(task: task)) {
-                                        // cancel without resume data so the new URLRequest (with the updated
-                                        // allowsCellularAccess setting) is used; downloadTask(withResumeData:)
-                                        // would reuse the request embedded in the resume data
-                                        haveReEnqueued = true
-                                        BDPlugin.tasksToReEnqueue.insert(task)
-                                        urlSessionTask.cancel()
-                                    }
-                                }
+                        if taskRequiresWiFi(task: task) != urlSessionTaskRequiresWiFi {
+                            let shouldReEnqueue = BDPlugin.progressInfo[task.taskId] == nil ||
+                                (rescheduleRunningTasks && isDownloadTask(task: task)) ||
+                                (alsoRestartUploads && isUploadTask(task: task))
+                            if shouldReEnqueue {
+                                BDPlugin.tasksToReEnqueue.insert(task)
+                                toCancel.append(urlSessionTask)
                             }
                         }
                     }
+                    return toCancel
                 }
-                if !haveReEnqueued {
+                if tasksToCancel.isEmpty {
                     self.reEnqueuesDone() // nothing left to do
+                } else {
+                    tasksToCancel.forEach { $0.cancel() }
                 }
             }
-            self.requireWiFiChangeSemaphore.wait() // wait for re-enqueues to complete
+            if self.requireWiFiChangeSemaphore.wait(timeout: .now() + 10.0) == .timedOut {
+                os_log("Timed out waiting for WiFi change re-enqueues to finish", log: log, type: .info)
+                BDPlugin.propertyLock.withLock {
+                    BDPlugin.tasksToReEnqueue.removeAll()
+                }
+            }
         }
     }
-    
+
     func reEnqueuesDone() {
         self.requireWiFiChangeSemaphore.signal()
     }
-    
-    
+
     /// Re-enqueue this task and associated data. Nil signals end of batch
     func reEnqueue(_ enqueueItem: EnqueueItem?) {
-        reEnqueueQueue.async {
-            _Concurrency.Task {
-                guard let reEnqueueData = enqueueItem else {
-                    // nil value indicates end of batch of re-enqueues
-                    self.reEnqueuesDone()
-                    return
-                }
-                let timeSinceCreated = Date().timeIntervalSince(reEnqueueData.created)
-                if timeSinceCreated < 0.3 {
-                    try await _Concurrency.Task.sleep(nanoseconds: UInt64((0.3 - timeSinceCreated) * 1_000_000_000))
-                }
-                await enqueueItem?.enqueue()
-                try await _Concurrency.Task.sleep(nanoseconds: 20_000_000)
+        _Concurrency.Task {
+            await reEnqueueProcessor.enqueue(enqueueItem) { [weak self] in
+                self?.reEnqueuesDone()
             }
         }
     }
