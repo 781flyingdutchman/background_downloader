@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:background_downloader/background_downloader.dart';
 import 'package:background_downloader/src/desktop/desktop_downloader.dart';
 import 'package:background_downloader/src/utils.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
@@ -260,6 +261,74 @@ void main() {
         () => FileDownloader().uri.createDirectory(parentDir.uri, '../escape'),
         throwsArgumentError,
       );
+    });
+  });
+
+  group('SEC-02: Safe Desktop openFile Execution & Executable Blocking', () {
+    tearDown(() {
+      DesktopDownloader.openFileLauncherForTesting = null;
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    test(
+      'openFile blocks dangerous executable/script extensions before OS launch',
+      () async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+        var launcherCalled = false;
+        DesktopDownloader.openFileLauncherForTesting = (_, _) async {
+          launcherCalled = true;
+          return true;
+        };
+
+        final dir = Directory(p.join(tempRoot.path, 'sec02'))
+          ..createSync(recursive: true);
+        for (final ext in [
+          '.exe',
+          '.bat',
+          '.cmd',
+          '.ps1',
+          '.vbs',
+          '.hta',
+          '.msi',
+          '.lnk',
+          '.command',
+        ]) {
+          final f = File(p.join(dir.path, 'payload$ext'))
+            ..writeAsStringSync('x');
+          expect(
+            await DesktopDownloader().openFile(null, f.path, null),
+            isFalse,
+            reason: 'Should block $ext',
+          );
+        }
+        expect(launcherCalled, isFalse);
+      },
+    );
+
+    test('openFile canonicalizes relative paths to absolute and preserves shell metacharacters literally', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      String? launchedPath;
+      TargetPlatform? launchedPlatform;
+      DesktopDownloader.openFileLauncherForTesting =
+          (platform, resolvedPath) async {
+            launchedPlatform = platform;
+            launchedPath = resolvedPath;
+            return true;
+          };
+
+      final dir = Directory(p.join(tempRoot.path, 'sec02_safe'))
+        ..createSync(recursive: true);
+      final trickyFile = File(p.join(dir.path, 'report&calc%PATH%.pdf'))
+        ..writeAsStringSync('pdf');
+      final relativeDashPath = p.relative(trickyFile.path);
+
+      expect(
+        await DesktopDownloader().openFile(null, relativeDashPath, null),
+        isTrue,
+      );
+      expect(launchedPlatform, equals(TargetPlatform.macOS));
+      expect(launchedPath, equals(trickyFile.absolute.path));
+      expect(p.isAbsolute(launchedPath!), isTrue);
     });
   });
 }

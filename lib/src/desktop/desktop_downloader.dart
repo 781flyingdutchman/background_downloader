@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
 
@@ -601,29 +602,123 @@ final class DesktopDownloader._internal() extends BaseDownloader {
     return resolvedPath;
   }
 
+  static const _blockedExecutableExtensions = {
+    '.exe',
+    '.bat',
+    '.cmd',
+    '.com',
+    '.scr',
+    '.pif',
+    '.msi',
+    '.msp',
+    '.hta',
+    '.vbs',
+    '.vbe',
+    '.jse',
+    '.wsf',
+    '.wsh',
+    '.ps1',
+    '.lnk',
+    '.reg',
+    '.command',
+    '.workflow',
+  };
+
+  /// Optional test hook overriding OS launcher invocation in [openFile].
+  @visibleForTesting
+  static Future<bool> Function(TargetPlatform platform, String resolvedPath)?
+  openFileLauncherForTesting;
+
+  /// Returns `true` if [filePath] has a dangerous executable or script extension
+  /// that should not be launched automatically via [openFile].
+  @visibleForTesting
+  static bool isBlockedExecutablePath(String filePath) =>
+      _blockedExecutableExtensions.contains(
+        path.extension(filePath).toLowerCase(),
+      );
+
   @override
   Future<bool> openFile(Task? task, String? filePath, String? mimeType) async {
-    final executable = defaultTargetPlatform == TargetPlatform.linux
-        ? 'xdg-open'
-        : defaultTargetPlatform == TargetPlatform.macOS
-        ? 'open'
-        : 'start';
     filePath ??= await task!.filePath();
-    if (!await File(filePath).exists()) {
-      _log.fine('File to open does not exist: $filePath');
+    if (filePath.isEmpty) {
       return false;
     }
-    // On Windows, 'start' treats its first quoted argument as the window
-    // title, so pass an empty title before the (possibly quoted) filePath
-    final result = defaultTargetPlatform == TargetPlatform.windows
-        ? await Process.run('cmd', ['/c', 'start', '', filePath])
-        : await Process.run(executable, [filePath], runInShell: true);
+    final resolvedPath = path.normalize(File(filePath).absolute.path);
+    if (!await File(resolvedPath).exists()) {
+      _log.fine('File to open does not exist: $resolvedPath');
+      return false;
+    }
+    if (isBlockedExecutablePath(resolvedPath)) {
+      _log.warning(
+        'Refusing to open potentially dangerous executable file: $resolvedPath',
+      );
+      return false;
+    }
+    if (openFileLauncherForTesting != null) {
+      return openFileLauncherForTesting!(defaultTargetPlatform, resolvedPath);
+    }
+    return switch (defaultTargetPlatform) {
+      TargetPlatform.linux => _runOpenProcess('xdg-open', resolvedPath),
+      TargetPlatform.macOS => _runOpenProcess('open', resolvedPath),
+      TargetPlatform.windows => Future.value(
+        _shellExecuteWindows(resolvedPath),
+      ),
+      _ => throw UnsupportedError(
+        'Unsupported desktop platform: $defaultTargetPlatform',
+      ),
+    };
+  }
+
+  Future<bool> _runOpenProcess(String executable, String resolvedPath) async {
+    final result = await Process.run(executable, [resolvedPath]);
     if (result.exitCode != 0) {
       _log.fine(
         'openFile command $executable returned exit code ${result.exitCode}',
       );
     }
     return result.exitCode == 0;
+  }
+
+  static bool _shellExecuteWindows(String resolvedPath) {
+    final kernel32 = DynamicLibrary.open('kernel32.dll');
+    final shell32 = DynamicLibrary.open('shell32.dll');
+    final localAlloc = kernel32
+        .lookupFunction<_LocalAllocNative, _LocalAllocDart>('LocalAlloc');
+    final localFree = kernel32.lookupFunction<_LocalFreeNative, _LocalFreeDart>(
+      'LocalFree',
+    );
+    final shellExecuteW = shell32
+        .lookupFunction<_ShellExecuteWNative, _ShellExecuteWDart>(
+          'ShellExecuteW',
+        );
+    final opPtr = _toUtf16Win32('open', localAlloc);
+    final filePtr = _toUtf16Win32(resolvedPath, localAlloc);
+    try {
+      final code = shellExecuteW(0, opPtr, filePtr, nullptr, nullptr, 1);
+      if (code <= 32) {
+        _log.fine('ShellExecuteW returned error code $code for $resolvedPath');
+      }
+      return code > 32;
+    } finally {
+      localFree(opPtr.cast());
+      localFree(filePtr.cast());
+    }
+  }
+
+  static Pointer<Uint16> _toUtf16Win32(
+    String value,
+    _LocalAllocDart localAlloc,
+  ) {
+    final units = value.codeUnits;
+    // LPTR = 0x0040 allocates fixed zero-initialized memory
+    final ptr = localAlloc(0x0040, (units.length + 1) * 2).cast<Uint16>();
+    if (ptr == nullptr) {
+      throw StateError('LocalAlloc failed allocating UTF-16 buffer');
+    }
+    ptr.asTypedList(units.length + 1)
+      ..setAll(0, units)
+      ..[units.length] = 0;
+    return ptr;
   }
 
   @override
@@ -932,3 +1027,27 @@ final class _RedirectClient(final http.Client _inner) extends http.BaseClient {
     super.close();
   }
 }
+
+typedef _LocalAllocNative = Pointer<Void> Function(
+  Uint32 uFlags,
+  IntPtr uBytes,
+);
+typedef _LocalAllocDart = Pointer<Void> Function(int uFlags, int uBytes);
+typedef _LocalFreeNative = Pointer<Void> Function(Pointer<Void> hMem);
+typedef _LocalFreeDart = Pointer<Void> Function(Pointer<Void> hMem);
+typedef _ShellExecuteWNative = IntPtr Function(
+  IntPtr hwnd,
+  Pointer<Uint16> lpOperation,
+  Pointer<Uint16> lpFile,
+  Pointer<Uint16> lpParameters,
+  Pointer<Uint16> lpDirectory,
+  Int32 nShowCmd,
+);
+typedef _ShellExecuteWDart = int Function(
+  int hwnd,
+  Pointer<Uint16> lpOperation,
+  Pointer<Uint16> lpFile,
+  Pointer<Uint16> lpParameters,
+  Pointer<Uint16> lpDirectory,
+  int nShowCmd,
+);
