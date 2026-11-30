@@ -127,7 +127,6 @@ Future<(Task, TaskStatus)> binaryUpload(
     var transferBytesResult = TaskStatus.failed;
     client
         .send(request)
-        .timeout(requestTimeout)
         .then((response) async {
           // request completed, so send status update and finish
           resultStatus =
@@ -184,7 +183,9 @@ Future<(Task, TaskStatus)> binaryUpload(
       // cancellation overrides other results
       resultStatus = TaskStatus.canceled;
     } else {
-      await requestCompleter.future; // wait for request to complete
+      await requestCompleter.future.timeout(
+        requestTimeout,
+      ); // wait for request to complete
     }
   } catch (e) {
     resultStatus = TaskStatus.failed;
@@ -309,7 +310,6 @@ Future<(Task, TaskStatus)> multipartUpload(
     var transferBytesResult = TaskStatus.failed;
     client
         .send(request)
-        .timeout(requestTimeout)
         .then((response) async {
           // request completed, so send status update and finish
           resultStatus =
@@ -384,7 +384,9 @@ Future<(Task, TaskStatus)> multipartUpload(
     if (!requestCompleter.isCompleted) {
       unawaited(request.sink.close().catchError((_) {}));
     }
-    await requestCompleter.future; // wait for request to complete
+    await requestCompleter.future.timeout(
+      requestTimeout,
+    ); // wait for request to complete
   } catch (e) {
     resultStatus = TaskStatus.failed;
     setTaskError(e);

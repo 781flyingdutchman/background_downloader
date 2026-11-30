@@ -108,4 +108,47 @@ void main() {
       debugDefaultTargetPlatformOverride = null;
     }
   });
+
+  test('H1: upload times out with TaskConnectionException when server stalls after body', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    final tempDir = await Directory.systemTemp.createTemp('bgd_h1_');
+    File('${tempDir.path}/h1.bin').writeAsBytesSync(List<int>.filled(1024, 65));
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final serverSub = server.listen((request) async {
+      await request.drain<void>();
+      await Future.delayed(const Duration(milliseconds: 1200));
+      try {
+        request.response.statusCode = 200;
+        await request.response.close();
+      } catch (_) {}
+    });
+    try {
+      await FileDownloader().configure(
+        desktopConfig: (
+          Config.requestTimeout,
+          const Duration(milliseconds: 300),
+        ),
+      );
+      final task = UploadTask(
+        url: 'http://127.0.0.1:${server.port}/upload',
+        directory: tempDir.path,
+        baseDirectory: BaseDirectory.root,
+        filename: 'h1.bin',
+        post: 'binary',
+      );
+      final result = await FileDownloader()
+          .upload(task)
+          .timeout(const Duration(seconds: 5));
+      expect(result.status, equals(TaskStatus.failed));
+      expect(result.exception, isA<TaskConnectionException>());
+    } finally {
+      await FileDownloader().configure(
+        desktopConfig: (Config.requestTimeout, const Duration(seconds: 60)),
+      );
+      await serverSub.cancel();
+      await server.close(force: true);
+      await tempDir.delete(recursive: true);
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
 }
