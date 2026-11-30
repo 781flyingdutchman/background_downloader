@@ -398,7 +398,10 @@ class ParallelDownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) 
         task: Task,
         headers: MutableMap<String, MutableList<String>>
     ): List<Chunk> {
-        val numChunks = task.urls.size * task.chunks
+        val requestedChunks = task.urls.size * task.chunks
+        if (requestedChunks <= 0) {
+            throw IllegalStateException("Number of chunks must be greater than 0")
+        }
         try {
             val contentLength = getContentLength(headers, task)
             if (contentLength <= 0) {
@@ -408,18 +411,25 @@ class ParallelDownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) 
             context.updateEstimatedNetworkBytes(contentLength, 0L)
             try {
                 headers.entries
-                    .first { (it.key == "accept-ranges" || it.key == "Accept-Ranges") && it.value.first() == "bytes" }
+                    .first { it.key.equals("accept-ranges", ignoreCase = true) && it.value.firstOrNull()?.equals("bytes", ignoreCase = true) == true }
             } catch (_: NoSuchElementException) {
                 throw IllegalStateException("Server does not accept ranges - cannot chunk download")
             }
-            val chunkSize = (contentLength / numChunks) + 1
-            return (0 until numChunks).map { i ->
+            val actualChunks = min(requestedChunks.toLong(), contentLength).toInt()
+            val baseSize = contentLength / actualChunks
+            val remainder = contentLength % actualChunks
+            var offset = 0L
+            return (0 until actualChunks).map { i ->
+                val size = baseSize + if (i < remainder) 1L else 0L
+                val from = offset
+                val to = offset + size - 1L
+                offset += size
                 Chunk(
                     parentTask = task,
                     url = task.urls[i % task.urls.size],
                     filename = "com.bbflight.background_downloader.${Random.nextInt().absoluteValue}",
-                    from = i * chunkSize,
-                    to = min(i * chunkSize + chunkSize - 1, contentLength - 1)
+                    from = from,
+                    to = to
                 )
             }
         } catch (_: NoSuchElementException) {

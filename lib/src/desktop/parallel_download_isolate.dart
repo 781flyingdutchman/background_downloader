@@ -65,52 +65,58 @@ Future<void> doParallelDownloadTask(
 ) async {
   parentTask = task;
   if (!isResume) {
-    // start the download by creating [Chunk]s and enqueuing chunk tasks
-    final response = await DesktopDownloader.httpClientForUrl(task.url)
-        .head(Uri.parse(task.url), headers: task.headers)
-        .timeout(requestTimeout);
-    responseHeaders = response.headers;
-    responseStatusCode = response.statusCode;
-    if ([200, 201, 202, 203, 204, 205, 206].contains(response.statusCode)) {
-      // get suggested filename if needed, and change task and parentTask
-      if (!task.hasFilename) {
-        task = (await taskWithSuggestedFilename(
-          task,
-          response.headers,
-          true,
-        )) as ParallelDownloadTask;
-        parentTask = task;
-        log.finest(
-          'Suggested filename for taskId ${task.taskId}: ${task.filename}',
-        );
-      }
-      extractContentType(response.headers);
-      chunks = createChunks(task, response.headers);
-      for (final chunk in chunks) {
-        // Ask main isolate to enqueue the child task. Updates related to the child
-        // will be sent to this isolate (the child's metaData contains the parent taskId).
-        sendPort.send(('enqueueChild', chunk.task));
-      }
-      // wait for all chunk tasks to complete
-      final statusUpdate = await parallelTaskStatusUpdateCompleter.future;
-      processStatusUpdateInIsolate(task, statusUpdate.status, sendPort);
-    } else {
-      log.fine(
-        'TaskId ${task.taskId}: Invalid server response code ${response.statusCode}',
-      );
-      // not an OK response
-      responseBody = response.body;
-      if (response.statusCode == 404) {
-        processStatusUpdateInIsolate(task, TaskStatus.notFound, sendPort);
+    try {
+      // start the download by creating [Chunk]s and enqueuing chunk tasks
+      final response = await DesktopDownloader.httpClientForUrl(task.url)
+          .head(Uri.parse(task.url), headers: task.headers)
+          .timeout(requestTimeout);
+      responseHeaders = response.headers;
+      responseStatusCode = response.statusCode;
+      if ([200, 201, 202, 203, 204, 205, 206].contains(response.statusCode)) {
+        // get suggested filename if needed, and change task and parentTask
+        if (!task.hasFilename) {
+          task = (await taskWithSuggestedFilename(
+            task,
+            response.headers,
+            true,
+          )) as ParallelDownloadTask;
+          parentTask = task;
+          log.finest(
+            'Suggested filename for taskId ${task.taskId}: ${task.filename}',
+          );
+        }
+        extractContentType(response.headers);
+        chunks = createChunks(task, response.headers);
+        for (final chunk in chunks) {
+          // Ask main isolate to enqueue the child task. Updates related to the child
+          // will be sent to this isolate (the child's metaData contains the parent taskId).
+          sendPort.send(('enqueueChild', chunk.task));
+        }
+        // wait for all chunk tasks to complete
+        final statusUpdate = await parallelTaskStatusUpdateCompleter.future;
+        processStatusUpdateInIsolate(task, statusUpdate.status, sendPort);
       } else {
-        taskException = TaskHttpException(
-          responseBody?.isNotEmpty == true
-              ? responseBody!
-              : response.reasonPhrase ?? 'Invalid HTTP Request',
-          response.statusCode,
+        log.fine(
+          'TaskId ${task.taskId}: Invalid server response code ${response.statusCode}',
         );
-        processStatusUpdateInIsolate(task, TaskStatus.failed, sendPort);
+        // not an OK response
+        responseBody = response.body;
+        if (response.statusCode == 404) {
+          processStatusUpdateInIsolate(task, TaskStatus.notFound, sendPort);
+        } else {
+          taskException = TaskHttpException(
+            responseBody?.isNotEmpty == true
+                ? responseBody!
+                : response.reasonPhrase ?? 'Invalid HTTP Request',
+            response.statusCode,
+          );
+          processStatusUpdateInIsolate(task, TaskStatus.failed, sendPort);
+        }
       }
+    } catch (e) {
+      logError(task, e.toString());
+      setTaskError(e);
+      processStatusUpdateInIsolate(task, TaskStatus.failed, sendPort);
     }
   } else {
     // resume: reconstruct [chunks] and wait for all chunk tasks to complete
@@ -417,40 +423,52 @@ List<Chunk> createChunks(
   ParallelDownloadTask task,
   Map<String, String> headers,
 ) {
+  final requestedChunks = task.urls.length * task.chunks;
+  if (requestedChunks <= 0) {
+    throw StateError('Number of chunks must be greater than 0');
+  }
+  final int contentLength;
   try {
-    final numChunks = task.urls.length * task.chunks;
-    final contentLength = getContentLength(headers, task);
-    if (contentLength <= 0) {
-      throw StateError(
-        'Server does not provide content length - cannot chunk download. '
-        'If you know the length, set Range or Known-Content-Length header',
-      );
-    }
-    parallelDownloadContentLength = contentLength;
-    try {
-      headers.entries.firstWhere(
-        (element) =>
-            element.key.toLowerCase() == 'accept-ranges' &&
-            element.value == 'bytes',
-      );
-    } on StateError {
-      throw StateError('Server does not accept ranges - cannot chunk download');
-    }
-    final chunkSize = (contentLength / numChunks).ceil();
-    return [
-      for (var i = 0; i < numChunks; i++)
-        Chunk(
-          parentTask: task,
-          url: task.urls[i % task.urls.length],
-          filename: generateSecureTempFilename('chunk_'),
-          fromByte: i * chunkSize,
-          toByte: min(i * chunkSize + chunkSize - 1, contentLength - 1),
-        ),
-    ];
+    contentLength = getContentLength(headers, task);
   } on StateError {
     throw StateError(
       'Server does not provide content length - cannot chunk download. '
       'If you know the length, set Range or Known-Content-Length header',
     );
   }
+  if (contentLength <= 0) {
+    throw StateError(
+      'Server does not provide content length - cannot chunk download. '
+      'If you know the length, set Range or Known-Content-Length header',
+    );
+  }
+  parallelDownloadContentLength = contentLength;
+  final acceptsRanges = headers.entries.any(
+    (element) =>
+        element.key.toLowerCase() == 'accept-ranges' &&
+        element.value.toLowerCase() == 'bytes',
+  );
+  if (!acceptsRanges) {
+    throw StateError('Server does not accept ranges - cannot chunk download');
+  }
+  final actualChunks = min(requestedChunks, contentLength);
+  final baseSize = contentLength ~/ actualChunks;
+  final remainder = contentLength % actualChunks;
+  var offset = 0;
+  return [
+    for (var i = 0; i < actualChunks; i++)
+      () {
+        final size = baseSize + (i < remainder ? 1 : 0);
+        final from = offset;
+        final to = offset + size - 1;
+        offset += size;
+        return Chunk(
+          parentTask: task,
+          url: task.urls[i % task.urls.length],
+          filename: generateSecureTempFilename('chunk_'),
+          fromByte: from,
+          toByte: to,
+        );
+      }(),
+  ];
 }

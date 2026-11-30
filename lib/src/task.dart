@@ -1624,6 +1624,12 @@ final class ParallelDownloadTask extends DownloadTask {
                url.map((e) => urlWithQueryParameters(e, urlQueryParameters)),
              ),
        super(url: url is String ? url : url.first) {
+    if (chunks < 1) {
+      throw ArgumentError.value(chunks, 'chunks', 'Must be at least 1');
+    }
+    if (urls.isEmpty) {
+      throw ArgumentError.value(urls, 'urls', 'Must not be empty');
+    }
     retriesRemaining = 0; // chunk tasks will retry instead, based on [retries]
   }
 
@@ -1635,7 +1641,7 @@ final class ParallelDownloadTask extends DownloadTask {
         'because key "taskType" is not "ParallelDownloadTask".',
       ),
       urls = List.from(json['urls'] as List<dynamic>? ?? []),
-      chunks = json['chunks'] as int? ?? 1,
+      chunks = (json['chunks'] as int? ?? 1).clamp(1, 1 << 30),
       super.fromJson();
 
   @override

@@ -23,7 +23,13 @@ void main() {
     );
     expect(
       () => createChunks(task, {'content-length': '100'}),
-      throwsA(const TypeMatcher<StateError>()),
+      throwsA(
+        isA<StateError>().having(
+          (e) => e.message,
+          'message',
+          contains('Server does not accept ranges'),
+        ),
+      ),
     );
     expect(
       () => createChunks(task, {'accept-ranges': 'bytes'}),
@@ -68,11 +74,11 @@ void main() {
     expect(chunk.url, equals(task.url));
     expect(chunk.filename.isNotEmpty, isTrue);
     expect(chunk.fromByte, equals(34));
-    expect(chunk.toByte, equals(67));
+    expect(chunk.toByte, equals(66));
     chunk = chunks[2];
     expect(chunk.url, equals(task.url));
     expect(chunk.filename.isNotEmpty, isTrue);
-    expect(chunk.fromByte, equals(68));
+    expect(chunk.fromByte, equals(67));
     expect(chunk.toByte, equals(99));
     // two urls, two chunks
     task = ParallelDownloadTask(
@@ -104,6 +110,36 @@ void main() {
     expect(chunk.filename.isNotEmpty, isTrue);
     expect(chunk.fromByte, equals(75));
     expect(chunk.toByte, equals(99));
+
+    // C5 edge cases: high chunk counts relative to contentLength
+    for (final (len, numChunks) in [(100, 11), (6, 4), (2, 5), (12, 4)]) {
+      final edgeTask = ParallelDownloadTask(
+        url: urlWithContentLength,
+        chunks: numChunks,
+      );
+      final edgeChunks = createChunks(edgeTask, {
+        'content-length': '$len',
+        'accept-ranges': 'bytes',
+      });
+      expect(edgeChunks.length, equals(len < numChunks ? len : numChunks));
+      var expectedFrom = 0;
+      for (final c in edgeChunks) {
+        expect(c.fromByte, equals(expectedFrom));
+        expect(c.toByte, greaterThanOrEqualTo(c.fromByte));
+        expect(c.toByte, lessThan(len));
+        expectedFrom = c.toByte + 1;
+      }
+      expect(expectedFrom, equals(len));
+    }
+
+    expect(
+      () => ParallelDownloadTask(url: urlWithContentLength, chunks: 0),
+      throwsArgumentError,
+    );
+    expect(
+      () => ParallelDownloadTask(url: urlWithContentLength, chunks: -2),
+      throwsArgumentError,
+    );
   });
 
   test('updates', () {

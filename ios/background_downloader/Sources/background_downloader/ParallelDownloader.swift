@@ -206,21 +206,32 @@ public class ParallelDownloader: NSObject {
     /// Throws a StateError if any information is missing, which should lead
     /// to a failure of the [ParallelDownloadTask]
     func createChunks(task: Task, contentLength: Int64) -> [Chunk] {
-        let numChunks = task.urls!.count * task.chunks!
+        let requestedChunks = (task.urls?.count ?? 0) * (task.chunks ?? 0)
+        if requestedChunks <= 0 {
+            os_log("Invalid chunk count %d - cannot chunk download", log: log, type: .info, requestedChunks)
+            return []
+        }
         if contentLength <= 0 {
             os_log("Server does not provide content length - cannot chunk download", log: log, type: .info)
             return []
         }
         parallelDownloadContentLength = contentLength
-        let chunkSize = (contentLength / Int64(numChunks)) + 1
+        let actualChunks = min(Int64(requestedChunks), contentLength)
+        let baseSize = contentLength / actualChunks
+        let remainder = contentLength % actualChunks
+        var offset: Int64 = 0
         var chunksList: [Chunk] = []
-        for i in 0..<numChunks {
+        for i in 0..<Int(actualChunks) {
+            let size = baseSize + (Int64(i) < remainder ? 1 : 0)
+            let from = offset
+            let to = offset + size - 1
+            offset += size
             chunksList.append(Chunk(
                 parentTask: task,
                 url: task.urls![i % task.urls!.count],
                 filename: "\(Int.random(in: 1..<1 << 32))",
-                fromByte: Int64(i) * chunkSize,
-                toByte: min(Int64(i) * chunkSize + chunkSize - 1, contentLength - 1)))
+                fromByte: from,
+                toByte: to))
         }
         return chunksList
     }
