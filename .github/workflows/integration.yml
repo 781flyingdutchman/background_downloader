@@ -35,7 +35,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: Telosnex/telosnex_ci_tools/actions/setup-flutter@2b3e8c2aeffd68d7aeb371c35e58699357aefffc # v0.5.25
+      - uses: Telosnex/telosnex_ci_tools/actions/setup-flutter@ce70699967e8bffa8e79161ce19e988740fc8339 # v0.5.26
       - run: flutter pub get
         working-directory: example
       - name: Start the download server
@@ -68,7 +68,7 @@ jobs:
           sudo mkdir -p /run/dbus
           sudo dbus-daemon --system --fork
           sudo NetworkManager
-      - uses: Telosnex/telosnex_ci_tools/actions/setup-flutter@2b3e8c2aeffd68d7aeb371c35e58699357aefffc # v0.5.25
+      - uses: Telosnex/telosnex_ci_tools/actions/setup-flutter@ce70699967e8bffa8e79161ce19e988740fc8339 # v0.5.26
       - run: flutter pub get
         working-directory: example
       - name: Start the download server
@@ -107,7 +107,7 @@ jobs:
           # access. connectivity_plus cannot reach NetworkManager here.
           sudo mkdir -p /run/dbus
           sudo dbus-daemon --system --fork
-      - uses: Telosnex/telosnex_ci_tools/actions/setup-flutter@2b3e8c2aeffd68d7aeb371c35e58699357aefffc # v0.5.25
+      - uses: Telosnex/telosnex_ci_tools/actions/setup-flutter@ce70699967e8bffa8e79161ce19e988740fc8339 # v0.5.26
       - run: flutter pub get
         working-directory: example
       - name: Start the download server
@@ -145,10 +145,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: Telosnex/telosnex_ci_tools/actions/setup-flutter@2b3e8c2aeffd68d7aeb371c35e58699357aefffc # v0.5.25
+      - uses: Telosnex/telosnex_ci_tools/actions/setup-flutter@ce70699967e8bffa8e79161ce19e988740fc8339 # v0.5.26
       - run: flutter pub get
         working-directory: example
-      - uses: Telosnex/telosnex_ci_tools/actions/ios-simulator-boot@2b3e8c2aeffd68d7aeb371c35e58699357aefffc # v0.5.25
+      - uses: Telosnex/telosnex_ci_tools/actions/ios-simulator-boot@ce70699967e8bffa8e79161ce19e988740fc8339 # v0.5.26
         id: simulator
       - name: Start the download server
         working-directory: example
@@ -159,7 +159,7 @@ jobs:
           "$RUNNER_TEMP/download_server.exe" > "$RUNNER_TEMP/download_server.log" 2>&1 &
           curl --fail --silent --show-error -o /dev/null --retry 60 --retry-all-errors --retry-delay 1 http://127.0.0.1:8080/files/1MB-test.bin \
             || { cat "$RUNNER_TEMP/download_server.log"; exit 1; }
-      - uses: Telosnex/telosnex_ci_tools/actions/ios-flutter-test@2b3e8c2aeffd68d7aeb371c35e58699357aefffc # v0.5.25
+      - uses: Telosnex/telosnex_ci_tools/actions/ios-flutter-test@ce70699967e8bffa8e79161ce19e988740fc8339 # v0.5.26
         with:
           target: integration_test/download_test.dart
           working-directory: example
@@ -173,10 +173,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: Telosnex/telosnex_ci_tools/actions/setup-flutter@2b3e8c2aeffd68d7aeb371c35e58699357aefffc # v0.5.25
+      - uses: Telosnex/telosnex_ci_tools/actions/setup-flutter@ce70699967e8bffa8e79161ce19e988740fc8339 # v0.5.26
       - run: flutter pub get
         working-directory: example
-      - uses: Telosnex/telosnex_ci_tools/actions/android-emulator@2b3e8c2aeffd68d7aeb371c35e58699357aefffc # v0.5.25
+      - uses: Telosnex/telosnex_ci_tools/actions/android-emulator@ce70699967e8bffa8e79161ce19e988740fc8339 # v0.5.26
         id: emulator
       - name: Start the download server
         working-directory: example
