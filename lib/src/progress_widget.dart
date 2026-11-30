@@ -61,6 +61,22 @@ class _DownloadProgressIndicatorState extends State<DownloadProgressIndicator> {
   void initState() {
     super.initState();
     isCollapsed = widget.maxExpandable == 0;
+    _subscribeToUpdates();
+  }
+
+  @override
+  void didUpdateWidget(DownloadProgressIndicator oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.updates != widget.updates) {
+      downloadUpdates?.cancel();
+      _subscribeToUpdates();
+    }
+    if (inProgress.isEmpty) {
+      isCollapsed = widget.maxExpandable == 0;
+    }
+  }
+
+  void _subscribeToUpdates() {
     downloadUpdates = widget.updates.listen((update) {
       if (update is TaskStatusUpdate) {
         switch (update.status) {
@@ -72,7 +88,7 @@ class _DownloadProgressIndicatorState extends State<DownloadProgressIndicator> {
               DateTime.now().millisecondsSinceEpoch,
             );
 
-          case .waitingToRetry:
+          case .enqueued || .waitingToRetry:
             break;
 
           case .paused:
@@ -104,9 +120,9 @@ class _DownloadProgressIndicatorState extends State<DownloadProgressIndicator> {
             // task finished
             _finish(update.task);
         }
-        if (mounted) {
-          setState(() {});
-        }
+      }
+      if (mounted) {
+        setState(() {});
       }
     });
   }
@@ -205,6 +221,7 @@ class const _DownloadProgressItem(
 ) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
+    final currentTask = task;
     final messageText = message
         .replaceAll(
           _fileNameRegEx,
@@ -231,18 +248,20 @@ class const _DownloadProgressItem(
               ),
             ),
             if (showPauseButton &&
-                task.allowPause &&
-                !pausedTasks.contains(task))
+                currentTask is DownloadTask &&
+                currentTask.allowPause &&
+                !pausedTasks.contains(currentTask))
               IconButton(
-                onPressed: () => FileDownloader().pause(task as DownloadTask),
+                onPressed: () => FileDownloader().pause(currentTask),
                 icon: const Icon(Icons.pause),
                 color: Theme.of(context).primaryColor,
               ),
             if (showPauseButton &&
-                task.allowPause &&
-                pausedTasks.contains(task))
+                currentTask is DownloadTask &&
+                currentTask.allowPause &&
+                pausedTasks.contains(currentTask))
               IconButton(
-                onPressed: () => FileDownloader().resume(task as DownloadTask),
+                onPressed: () => FileDownloader().resume(currentTask),
                 icon: const Icon(Icons.play_arrow),
                 color: Theme.of(context).primaryColor,
               ),
