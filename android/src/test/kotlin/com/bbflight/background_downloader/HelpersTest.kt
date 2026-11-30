@@ -199,4 +199,34 @@ class HelpersTest {
         assertEquals("Downloading evil_{metadata}_$1.pdf (42%)", rendered)
         assertFalse(rendered.contains("INTERNAL_SECRET_METADATA"))
     }
+
+    @Test
+    fun hasInsufficientSpaceIgnoresNegativeTrackedBytesAndChecksThreshold() {
+        assertTrue(BDPlugin.remainingBytesToDownload is java.util.concurrent.ConcurrentHashMap)
+        assertFalse(
+            hasInsufficientSpace(
+                availableBytes = 100L shl 20,
+                trackedRemainingBytes = listOf(10L shl 20),
+                contentLength = -1L,
+                requiredFreeSpaceMb = 50
+            )
+        )
+        // Negative tracked bytes must not inflate available space
+        assertTrue(
+            hasInsufficientSpace(
+                availableBytes = 60L shl 20,
+                trackedRemainingBytes = listOf(-(50L shl 20), 5L shl 20),
+                contentLength = 10L shl 20,
+                requiredFreeSpaceMb = 50
+            )
+        )
+        assertFalse(
+            hasInsufficientSpace(
+                availableBytes = 100L shl 20,
+                trackedRemainingBytes = listOf(10L shl 20),
+                contentLength = 20L shl 20,
+                requiredFreeSpaceMb = 50
+            )
+        )
+    }
 }

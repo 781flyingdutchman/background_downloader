@@ -278,16 +278,18 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                 }
                 extractContentType(responseHeaders: response.allHeaderFields, task: task)
                 // obtain content length override, if needed and available
-                if totalBytesExpectedToWrite == -1 {
+                var resolvedContentLength = totalBytesExpectedToWrite
+                if resolvedContentLength == -1 {
                     let contentLength = getContentLength(responseHeaders: response.allHeaderFields, task: task)
                     if contentLength != -1 {
+                        resolvedContentLength = contentLength
                         BDPlugin.propertyLock.withLock({
                             BDPlugin.tasksWithContentLengthOverride[task.taskId] = contentLength
                         })
                     }
                 }
                 // Check if there is enough space
-                if insufficientSpace(contentLength: totalBytesExpectedToWrite) {
+                if insufficientSpace(contentLength: resolvedContentLength) {
                     let notProgrammaticallyCancelled = BDPlugin.propertyLock.withLock({
                         !BDPlugin.taskIdsProgrammaticallyCanceledAfterStart.contains(task.taskId)
                     })
@@ -319,7 +321,11 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         }
         let contentLength = BDPlugin.propertyLock.withLock({
             let l = totalBytesExpectedToWrite != -1 ? totalBytesExpectedToWrite : BDPlugin.tasksWithContentLengthOverride[task.taskId] ?? -1
-            BDPlugin.remainingBytesToDownload[task.taskId] = l - totalBytesWritten
+            if l > 0 {
+                BDPlugin.remainingBytesToDownload[task.taskId] = max(0, l - totalBytesWritten)
+            } else {
+                BDPlugin.remainingBytesToDownload.removeValue(forKey: task.taskId)
+            }
             return l
         })
         updateProgress(task: task, totalBytesExpected: contentLength, totalBytesDone: totalBytesWritten)

@@ -111,8 +111,30 @@ fun insufficientSpace(applicationContext: Context, contentLength: Long): Boolean
     val path = Environment.getDataDirectory()
     val stat = StatFs(path.path)
     val available = stat.blockSizeLong * stat.availableBlocksLong
-    return available - (BDPlugin.remainingBytesToDownload.values.sum()
-            + contentLength) < (checkValue.toLong() shl 20)
+    return hasInsufficientSpace(
+        availableBytes = available,
+        trackedRemainingBytes = BDPlugin.remainingBytesToDownload.values,
+        contentLength = contentLength,
+        requiredFreeSpaceMb = checkValue
+    )
+}
+
+internal fun hasInsufficientSpace(
+    availableBytes: Long,
+    trackedRemainingBytes: Collection<Long>,
+    contentLength: Long,
+    requiredFreeSpaceMb: Int
+): Boolean {
+    if (contentLength <= 0 || requiredFreeSpaceMb <= 0) {
+        return false
+    }
+    var sum = 0L
+    for (bytes in trackedRemainingBytes) {
+        if (bytes > 0) {
+            sum += bytes
+        }
+    }
+    return availableBytes - (sum + contentLength) < (requiredFreeSpaceMb.toLong() shl 20)
 }
 
 /**

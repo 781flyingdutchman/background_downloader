@@ -265,7 +265,11 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                     } else os
                 }
             }
-            BDPlugin.remainingBytesToDownload[task.taskId] = contentLength
+            if (contentLength > 0) {
+                BDPlugin.remainingBytesToDownload[task.taskId] = contentLength
+            } else {
+                BDPlugin.remainingBytesToDownload.remove(task.taskId)
+            }
             determineRunInForeground(task, contentLength) // sets 'runInForeground'
             context.updateEstimatedNetworkBytes(contentLength, 0L)
             // transfer the bytes from the server to the output stream

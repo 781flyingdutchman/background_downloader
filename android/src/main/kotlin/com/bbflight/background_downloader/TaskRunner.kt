@@ -1057,7 +1057,7 @@ open class TaskRunner(
                                     BDPlugin.remainingBytesToDownload[task.taskId]
                                 if (remainingBytes != null) {
                                     BDPlugin.remainingBytesToDownload[task.taskId] =
-                                        remainingBytes - numBytes
+                                        maxOf(0L, remainingBytes - numBytes)
                                 }
                             }
                             val expectedFileSize = contentLength + startByte

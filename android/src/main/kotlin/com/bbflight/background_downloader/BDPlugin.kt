@@ -136,7 +136,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
         var forceFailPostOnBackgroundChannel = false
         val prefsLock = ReentrantReadWriteLock()
         val remainingBytesToDownload =
-            Collections.synchronizedMap(mutableMapOf<String, Long>()) // <taskId, size>
+            ConcurrentHashMap<String, Long>() // <taskId, size>
         var haveLoggedProxyMessage = false
         var holdingQueue: HoldingQueue? = null
         @Volatile
