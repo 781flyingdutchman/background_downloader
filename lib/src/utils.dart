@@ -198,8 +198,16 @@ bool isValidFilename(String filename) {
 /// Resolves symbolic links on the deepest existing ancestor of [rawPath] and
 /// appends any remaining normalized segments so symlinked roots (e.g. `/var` ->
 /// `/private/var` on macOS/iOS) compare consistently before file creation.
-String resolveCanonicalPath(String rawPath) {
+String resolveCanonicalPath(String rawPath) =>
+    _resolveCanonicalPath(rawPath, depth: 0);
+
+const _maxSymlinkDepth = 40;
+
+String _resolveCanonicalPath(String rawPath, {required int depth}) {
   final normalized = path.normalize(path.absolute(rawPath));
+  if (depth >= _maxSymlinkDepth) {
+    return normalized;
+  }
   final tailSegments = <String>[];
   var current = normalized;
   while (true) {
@@ -214,6 +222,21 @@ String resolveCanonicalPath(String rawPath) {
             : path.normalize(
                 path.joinAll([resolved, ...tailSegments.reversed]),
               );
+      } on FileSystemException {
+        return normalized;
+      }
+    }
+    if (FileSystemEntity.typeSync(current, followLinks: false) ==
+        FileSystemEntityType.link) {
+      try {
+        final target = Link(current).targetSync();
+        final resolvedTarget = path.isAbsolute(target)
+            ? target
+            : path.join(path.dirname(current), target);
+        final nextPath = tailSegments.isEmpty
+            ? resolvedTarget
+            : path.joinAll([resolvedTarget, ...tailSegments.reversed]);
+        return _resolveCanonicalPath(nextPath, depth: depth + 1);
       } on FileSystemException {
         return normalized;
       }

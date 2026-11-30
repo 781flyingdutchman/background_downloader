@@ -283,6 +283,44 @@ void main() {
         throwsArgumentError,
       );
     });
+
+    test('H5: resolveCanonicalPath resolves dangling symlinks and prevents traversal escapes', () async {
+      final baseDir = Directory(p.join(tempRoot.path, 'h5_base'))
+        ..createSync(recursive: true);
+      final outsideTarget = p.join(
+        tempRoot.path,
+        'outside_nonexistent',
+        'pwn.txt',
+      );
+      final danglingFileLink = Link(p.join(baseDir.path, 'dangling_file'));
+      await danglingFileLink.create(outsideTarget);
+
+      expect(
+        isPathWithinDirectory(danglingFileLink.path, baseDir.path),
+        isFalse,
+      );
+      expect(
+        resolveCanonicalPath(danglingFileLink.path),
+        equals(resolveCanonicalPath(outsideTarget)),
+      );
+
+      final danglingDirLink = Link(p.join(baseDir.path, 'dangling_dir'));
+      await danglingDirLink.create(p.join('..', 'outside_missing_dir'));
+      expect(
+        isPathWithinDirectory(
+          p.join(danglingDirLink.path, 'sub', 'payload.bin'),
+          baseDir.path,
+        ),
+        isFalse,
+      );
+
+      // Cycle guard does not stack-overflow on symlink loops
+      final loopA = Link(p.join(baseDir.path, 'loop_a'));
+      final loopB = Link(p.join(baseDir.path, 'loop_b'));
+      await loopA.create(loopB.path);
+      await loopB.create(loopA.path);
+      expect(() => resolveCanonicalPath(loopA.path), returnsNormally);
+    });
   });
 
   group('SEC-02: Safe Desktop openFile Execution & Executable Blocking', () {
