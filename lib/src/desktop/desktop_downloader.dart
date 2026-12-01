@@ -1024,8 +1024,8 @@ final class DesktopDownloader._internal() extends BaseDownloader {
     return IOClient(client);
   }
 
-  /// Recreates the HTTP client instances used for Requests and isolate downloads/uploads
-  static void _recreateClient() {
+  /// Closes all cached HTTP clients without creating any new ones
+  static void closeHttpClients() {
     for (final client in _clientsCache.values) {
       client.close();
     }
@@ -1038,6 +1038,11 @@ final class DesktopDownloader._internal() extends BaseDownloader {
     _rawClientsCache.clear();
     _defaultRawClient?.close();
     _defaultRawClient = null;
+  }
+
+  /// Recreates the HTTP client instances used for Requests and isolate downloads/uploads
+  static void _recreateClient() {
+    closeHttpClients();
     if (bypassTLSCertificateValidation) {
       if (kReleaseMode) {
         throw ArgumentError(

@@ -17,19 +17,19 @@ Future<void> doDataTask(
   Duration requestTimeout,
   SendPort sendPort,
 ) async {
-  final client = DesktopDownloader.httpClientForUrl(task.url);
-  final request = http.Request(task.httpRequestMethod, Uri.parse(task.url));
-  request.headers.addAll(task.headers);
-  request.maxRedirects = defaultMaxRedirects;
-  if (task.post is String) {
-    request.body = task.post!;
-  }
   var resultStatus = TaskStatus.failed;
   if (isCanceled) {
     await processStatusUpdateInIsolate(task, TaskStatus.canceled, sendPort);
     return;
   }
   try {
+    final client = DesktopDownloader.httpClientForUrl(task.url);
+    final request = http.Request(task.httpRequestMethod, Uri.parse(task.url));
+    request.headers.addAll(task.headers);
+    request.maxRedirects = defaultMaxRedirects;
+    if (task.post is String) {
+      request.body = task.post!;
+    }
     final response = await client.send(request).timeout(requestTimeout);
     if (!isCanceled) {
       responseHeaders = response.headers;

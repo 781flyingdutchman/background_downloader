@@ -32,6 +32,7 @@ var bytesTotalAtLastProgressUpdate = 0;
 var networkSpeed = 0.0; // in MB/s
 var isPaused = false;
 var isCanceled = false;
+var _sentFinalStatus = false;
 final cancelCompleter = Completer<void>();
 
 // additional parameters for final TaskStatusUpdate
@@ -80,6 +81,8 @@ Future<void> doTask((RootIsolateToken, SendPort) isolateArguments) async {
       sendPort.send(('log', (rec.message)));
     }
   });
+  _sentFinalStatus = false;
+  var activeTask = originalTask;
   try {
     // process native callbacks beforeTaskStart, onTaskStart and onAuth
     final statusUpdate = await originalTask.options?.beforeTaskStartCallBack
@@ -105,6 +108,7 @@ Future<void> doTask((RootIsolateToken, SendPort) isolateArguments) async {
     final task = await getModifiedTask(
       originalTask,
     ); // processes onStart and onAuth
+    activeTask = task;
     // start listener/processor for incoming messages
     unawaited(listenToIncomingMessages(task, messagesToIsolate, sendPort));
     await processStatusUpdateInIsolate(task, TaskStatus.running, sendPort);
@@ -148,8 +152,19 @@ Future<void> doTask((RootIsolateToken, SendPort) isolateArguments) async {
         _ => throw UnimplementedError(),
       };
     }
+  } catch (e, stackTrace) {
+    logError(activeTask, e.toString());
+    log.fine('Stack trace: $stackTrace');
+    if (!_sentFinalStatus) {
+      setTaskError(e);
+      await processStatusUpdateInIsolate(
+        activeTask,
+        TaskStatus.failed,
+        sendPort,
+      );
+    }
   } finally {
-    DesktopDownloader.httpClient.close();
+    DesktopDownloader.closeHttpClients();
     receivePort.close();
     sendPort.send('done'); // signals end
   }
@@ -332,6 +347,7 @@ Future<void> processStatusUpdateInIsolate(
     ));
   }
   if (status.isFinalState) {
+    _sentFinalStatus = true;
     await task.options?.onTaskFinishedCallBack?.call(statusUpdate);
   }
 }

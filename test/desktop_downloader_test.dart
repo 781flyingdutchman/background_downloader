@@ -383,4 +383,42 @@ void main() {
       debugDefaultTargetPlatformOverride = null;
     }
   });
+
+  test(
+    'mTLS invalid certificate bytes fail download cleanly instead of hanging',
+    () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      final tempDir = await Directory.systemTemp.createTemp('bgd_mtls_fail_');
+      try {
+        const localConfig = MTLSConfig(
+          host: '127.0.0.1',
+          certificateBytes: [1, 2, 3],
+          privateKeyBytes: [4, 5, 6],
+        );
+        await FileDownloader().configure(
+          desktopConfig: [
+            (Config.tempFilePath, tempDir.path),
+            (Config.mTLS, localConfig),
+          ],
+        );
+        final task = DownloadTask(
+          url: 'http://127.0.0.1:1/file.bin',
+          directory: tempDir.path,
+          baseDirectory: BaseDirectory.root,
+          filename: 'file.bin',
+        );
+        final result = await FileDownloader()
+            .download(task)
+            .timeout(const Duration(seconds: 5));
+        expect(result.status, equals(TaskStatus.failed));
+        expect(result.exception?.description, contains('Certificate'));
+      } finally {
+        await FileDownloader().configure(
+          desktopConfig: [(Config.tempFilePath, false), (Config.mTLS, false)],
+        );
+        await tempDir.delete(recursive: true);
+        debugDefaultTargetPlatformOverride = null;
+      }
+    },
+  );
 }

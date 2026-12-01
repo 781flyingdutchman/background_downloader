@@ -64,28 +64,6 @@ Future<void> doDownloadTask(
   isResume =
       isResume &&
       await determineIfResumeIsPossible(tempFilePath, requiredStartByte);
-  final client = DesktopDownloader.httpClientForUrl(downloadTask.url);
-  final request = http.Request(
-    downloadTask.httpRequestMethod,
-    Uri.parse(downloadTask.url),
-  );
-  request.headers.addAll(downloadTask.headers);
-  request.maxRedirects = defaultMaxRedirects;
-  request.persistentConnection = false;
-  if (isResume) {
-    final taskRangeHeader = downloadTask.headers['Range'] ?? '';
-    final taskRange = parseRange(taskRangeHeader);
-    taskRangeStartByte = taskRange.$1;
-    final resumeRange = (taskRangeStartByte + requiredStartByte, taskRange.$2);
-    final newRangeString = 'bytes=${resumeRange.$1}-${resumeRange.$2 ?? ""}';
-    request.headers['Range'] = newRangeString;
-  }
-  switch (downloadTask.postBody) {
-    case final Uint8List bytes:
-      request.bodyBytes = bytes;
-    case final String post:
-      request.body = post;
-  }
   var resultStatus = TaskStatus.failed;
   if (isCanceled) {
     await processStatusUpdateInIsolate(
@@ -96,6 +74,31 @@ Future<void> doDownloadTask(
     return;
   }
   try {
+    final client = DesktopDownloader.httpClientForUrl(downloadTask.url);
+    final request = http.Request(
+      downloadTask.httpRequestMethod,
+      Uri.parse(downloadTask.url),
+    );
+    request.headers.addAll(downloadTask.headers);
+    request.maxRedirects = defaultMaxRedirects;
+    request.persistentConnection = false;
+    if (isResume) {
+      final taskRangeHeader = downloadTask.headers['Range'] ?? '';
+      final taskRange = parseRange(taskRangeHeader);
+      taskRangeStartByte = taskRange.$1;
+      final resumeRange = (
+        taskRangeStartByte + requiredStartByte,
+        taskRange.$2,
+      );
+      final newRangeString = 'bytes=${resumeRange.$1}-${resumeRange.$2 ?? ""}';
+      request.headers['Range'] = newRangeString;
+    }
+    switch (downloadTask.postBody) {
+      case final Uint8List bytes:
+        request.bodyBytes = bytes;
+      case final String post:
+        request.body = post;
+    }
     final response = await client.send(request).timeout(requestTimeout);
     if (!isCanceled) {
       eTagHeader = response.headers['etag'] ?? response.headers['ETag'];
