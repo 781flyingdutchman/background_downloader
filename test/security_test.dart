@@ -15,6 +15,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
+import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -24,6 +25,7 @@ void main() {
 
   setUpAll(() async {
     tempRoot = await Directory.systemTemp.createTemp('bgd_security_test_');
+    PathProviderPlatform.instance = _ChannelPathProvider();
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(
           const MethodChannel('plugins.flutter.io/path_provider'),
@@ -1058,4 +1060,35 @@ final class _MockRedirectSourceClient(
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) =>
       _handler(request);
+}
+
+/// Sends every request to the mocked path_provider channel, on every host OS.
+///
+/// The default method channel provider throws for getDownloadsDirectory when
+/// the host is not macOS. The tests pretend to be macOS on every CI host.
+class _ChannelPathProvider extends PathProviderPlatform {
+  static const _channel = MethodChannel('plugins.flutter.io/path_provider');
+
+  Future<String?> _path(String method) => _channel.invokeMethod<String>(method);
+
+  @override
+  Future<String?> getTemporaryPath() => _path('getTemporaryDirectory');
+
+  @override
+  Future<String?> getApplicationSupportPath() =>
+      _path('getApplicationSupportDirectory');
+
+  @override
+  Future<String?> getLibraryPath() => _path('getLibraryDirectory');
+
+  @override
+  Future<String?> getApplicationDocumentsPath() =>
+      _path('getApplicationDocumentsDirectory');
+
+  @override
+  Future<String?> getApplicationCachePath() =>
+      _path('getApplicationCacheDirectory');
+
+  @override
+  Future<String?> getDownloadsPath() => _path('getDownloadsDirectory');
 }
