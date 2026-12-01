@@ -27,7 +27,15 @@ enum TransferHoldReason {
 ///
 /// Provides reactive [ValueNotifier] handles for Flutter UI data-binding,
 /// broadcast streams for events, and awaitable [result] and [file] Futures.
-class Transfer {
+/// Creates a new [Transfer] handle.
+class Transfer(
+  Task task, [
+  FileDownloader? downloader,
+  TaskStatus initialStatus = TaskStatus.enqueued,
+  double? initialProgress,
+  TaskException? initialException,
+  TransferHoldReason initialHoldReason = TransferHoldReason.none,
+]) {
   /// The underlying [Task] object associated with this transfer.
   Task _task;
   Task get task => _task;
@@ -76,17 +84,12 @@ class Transfer {
 
   Timer? _stallWatchdogTimer;
   DateTime _lastProgressTime = DateTime.now();
+  bool _suppressNextCanceled = false;
+  bool _isDisposed = false;
+  bool _isRecoveringFromStall = false;
+  Completer<void>? _pauseCompleter;
 
-  /// Creates a new [Transfer] handle.
-  Transfer(
-    Task task, [
-    FileDownloader? downloader,
-    TaskStatus initialStatus = TaskStatus.enqueued,
-    double? initialProgress,
-    TaskException? initialException,
-    TransferHoldReason initialHoldReason = TransferHoldReason.none,
-  ]) : _task = task,
-       downloader = downloader ?? FileDownloader() {
+  this : _task = task, downloader = downloader ?? FileDownloader() {
     statusNotifier.value = initialStatus;
     holdReasonNotifier.value = initialHoldReason;
     if (initialProgress != null &&
@@ -100,9 +103,9 @@ class Transfer {
       _resultCompleter.complete(
         TaskStatusUpdate(task, initialStatus, initialException),
       );
+    } else if (initialStatus == TaskStatus.running) {
+      _startStallWatchdog();
     }
-
-    _setupStallWatchdog();
   }
 
   /// Unique task identifier.
@@ -173,14 +176,25 @@ class Transfer {
   /// `requiresWiFi` was set on the task.
   Future<bool> allowCellular() async {
     holdReasonNotifier.value = TransferHoldReason.none;
+    if (_resultCompleter.isCompleted) {
+      _resultCompleter = Completer<TaskStatusUpdate>();
+    }
     final updatedTask = task.copyWith(requiresWiFi: false);
     _task = updatedTask;
     if (updatedTask case final DownloadTask dTask when dTask.allowPause) {
-      if (await downloader.taskCanResume(dTask)) {
-        return downloader.resume(dTask);
+      if (await downloader.resume(dTask)) {
+        return true;
       }
     }
-    return downloader.enqueue(updatedTask);
+    if (status == TaskStatus.enqueued || status == TaskStatus.running) {
+      _suppressNextCanceled = true;
+      await downloader.cancelTaskWithId(task.taskId);
+    }
+    final enqueued = await downloader.enqueue(updatedTask);
+    if (!enqueued) {
+      _suppressNextCanceled = false;
+    }
+    return enqueued;
   }
 
   /// Pauses this transfer if supported.
@@ -199,8 +213,8 @@ class Transfer {
       _resultCompleter = Completer<TaskStatusUpdate>();
     }
     if (task case final DownloadTask dTask when dTask.allowPause) {
-      if (await downloader.taskCanResume(dTask)) {
-        return downloader.resume(dTask);
+      if (await downloader.resume(dTask)) {
+        return true;
       }
     }
     final resetTask = task.copyWith(retriesRemaining: task.retries);
@@ -210,14 +224,25 @@ class Transfer {
 
   /// Cancels this transfer.
   Future<bool> cancel() {
+    _suppressNextCanceled = false;
     holdReasonNotifier.value = TransferHoldReason.none;
     return downloader.cancelTaskWithId(task.taskId);
   }
 
   /// Internal status update handler invoked by [FileDownloader].
   void updateStatus(TaskStatusUpdate update) {
+    if (_isDisposed) return;
+    if (update.status == TaskStatus.canceled && _suppressNextCanceled) {
+      _suppressNextCanceled = false;
+      return;
+    }
     _task = update.task;
     statusNotifier.value = update.status;
+    if (update.status == TaskStatus.paused &&
+        _pauseCompleter != null &&
+        !_pauseCompleter!.isCompleted) {
+      _pauseCompleter!.complete();
+    }
     if (update.exception != null) {
       exceptionNotifier.value = update.exception;
     }
@@ -236,16 +261,20 @@ class Transfer {
         progressNotifier.value = 0.0;
       }
       holdReasonNotifier.value = TransferHoldReason.none;
-    } else if (update.status == TaskStatus.complete) {
-      progressNotifier.value = 1.0;
-      holdReasonNotifier.value = TransferHoldReason.none;
-    } else if (update.status.isFinalState) {
-      holdReasonNotifier.value = TransferHoldReason.none;
-    } else if (update.status == TaskStatus.waitingToRetry) {
-      if (!downloader.isConnected) {
-        holdReasonNotifier.value = TransferHoldReason.offline;
-      } else if (task.requiresWiFi && !downloader.isWiFi) {
-        holdReasonNotifier.value = TransferHoldReason.waitingForWiFi;
+      _startStallWatchdog();
+    } else {
+      _stopStallWatchdog();
+      if (update.status == TaskStatus.complete) {
+        progressNotifier.value = 1.0;
+        holdReasonNotifier.value = TransferHoldReason.none;
+      } else if (update.status.isFinalState) {
+        holdReasonNotifier.value = TransferHoldReason.none;
+      } else if (update.status == TaskStatus.waitingToRetry) {
+        if (!downloader.isConnected) {
+          holdReasonNotifier.value = TransferHoldReason.offline;
+        } else if (task.requiresWiFi && !downloader.isWiFi) {
+          holdReasonNotifier.value = TransferHoldReason.waitingForWiFi;
+        }
       }
     }
 
@@ -260,6 +289,7 @@ class Transfer {
 
   /// Internal progress update handler invoked by [FileDownloader].
   void updateProgress(TaskProgressUpdate update) {
+    if (_isDisposed) return;
     _task = update.task;
     _lastProgressTime = DateTime.now();
     if (update.progress >= 0.0 && update.progress <= 1.0) {
@@ -278,31 +308,95 @@ class Transfer {
 
   /// Internal notification tap handler invoked by [FileDownloader].
   void onNotificationTap(NotificationType type) {
+    if (_isDisposed) return;
     notificationTapNotifier.value = type;
   }
 
-  void _setupStallWatchdog() {
+  void _startStallWatchdog() {
     final timeout = task.stallTimeout;
-    if (timeout == null) return;
+    if (timeout == null || _isDisposed || _stallWatchdogTimer != null) return;
 
-    _stallWatchdogTimer?.cancel();
-    _stallWatchdogTimer = Timer.periodic(const Duration(seconds: 5), (_) async {
-      if (statusNotifier.value == TaskStatus.running) {
-        final elapsed = DateTime.now().difference(_lastProgressTime);
-        if (elapsed >= timeout) {
-          _lastProgressTime = DateTime.now();
-          if (task case final DownloadTask dTask when dTask.allowPause) {
-            await pause();
-          }
-          await resume();
+    final pollInterval = timeout < const Duration(seconds: 5)
+        ? (timeout < const Duration(milliseconds: 50)
+              ? const Duration(milliseconds: 50)
+              : timeout)
+        : const Duration(seconds: 5);
+
+    _stallWatchdogTimer = Timer.periodic(pollInterval, (_) async {
+      if (_isDisposed ||
+          _isRecoveringFromStall ||
+          statusNotifier.value != TaskStatus.running) {
+        if (_isDisposed || statusNotifier.value != TaskStatus.running) {
+          _stopStallWatchdog();
         }
+        return;
+      }
+      final elapsed = DateTime.now().difference(_lastProgressTime);
+      if (elapsed < timeout) return;
+
+      _isRecoveringFromStall = true;
+      try {
+        _lastProgressTime = DateTime.now();
+        var shouldResume = false;
+        if (task case final DownloadTask dTask when dTask.allowPause) {
+          final pauseWaiter = Completer<void>();
+          _pauseCompleter = pauseWaiter;
+          final pauseRequested = await pause();
+          if (_isDisposed) return;
+          if (pauseRequested) {
+            try {
+              await pauseWaiter.future.timeout(const Duration(seconds: 5));
+            } on TimeoutException {
+              // Timed out waiting for paused update
+            } finally {
+              if (identical(_pauseCompleter, pauseWaiter)) {
+                _pauseCompleter = null;
+              }
+            }
+          } else if (identical(_pauseCompleter, pauseWaiter)) {
+            _pauseCompleter = null;
+          }
+          if (_isDisposed) return;
+          if (statusNotifier.value == TaskStatus.paused) {
+            shouldResume = true;
+          } else if (statusNotifier.value == TaskStatus.running ||
+              statusNotifier.value == TaskStatus.enqueued) {
+            _suppressNextCanceled = true;
+            await downloader.cancelTaskWithId(task.taskId);
+            shouldResume = !_isDisposed;
+          }
+        } else {
+          _suppressNextCanceled = true;
+          await downloader.cancelTaskWithId(task.taskId);
+          shouldResume = !_isDisposed;
+        }
+        if (shouldResume && !_isDisposed) {
+          final resumed = await resume();
+          if (!resumed) {
+            _suppressNextCanceled = false;
+          }
+        } else {
+          _suppressNextCanceled = false;
+        }
+      } finally {
+        _isRecoveringFromStall = false;
       }
     });
   }
 
+  void _stopStallWatchdog() {
+    _stallWatchdogTimer?.cancel();
+    _stallWatchdogTimer = null;
+  }
+
   /// Disposes all internal streams, timers, and notifiers.
   void dispose() {
-    _stallWatchdogTimer?.cancel();
+    _isDisposed = true;
+    _stopStallWatchdog();
+    if (_pauseCompleter != null && !_pauseCompleter!.isCompleted) {
+      _pauseCompleter!.complete();
+    }
+    _pauseCompleter = null;
     _updatesController.close();
     progressNotifier.dispose();
     statusNotifier.dispose();

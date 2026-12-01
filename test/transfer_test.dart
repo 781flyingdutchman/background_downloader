@@ -1,8 +1,6 @@
 import 'dart:convert';
 
-// Keep the Flutter SDK export for compatibility with older SDKs.
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:background_downloader/background_downloader.dart';
@@ -90,6 +88,7 @@ class InMemoryPersistentStorage implements PersistentStorage {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late InMemoryPersistentStorage testStorage;
+  final List<String> methodCalls = [];
 
   setUpAll(() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -108,8 +107,15 @@ void main() {
         .setMockMethodCallHandler(
           const MethodChannel('com.bbflight.background_downloader'),
           (MethodCall call) async {
+            methodCalls.add(call.method);
             switch (call.method) {
               case 'enqueue':
+                if ((call.arguments as List).first.toString().contains(
+                  'h9_bad_enqueue',
+                )) {
+                  return false;
+                }
+                return true;
               case 'pause':
               case 'resume':
               case 'cancelTasksWithIds':
@@ -137,6 +143,7 @@ void main() {
 
   setUp(() {
     testStorage.records.clear();
+    methodCalls.clear();
   });
 
   tearDown(() {
@@ -242,6 +249,61 @@ void main() {
       expect(nTaskB.group, equals('namespace_b.common_group'));
       expect(nTaskA.group, isNot(equals(nTaskB.group)));
     });
+
+    test('C3: scoped rescheduleKilledTasks does not hijack root or other namespace tasks', () async {
+      final scopedA = FileDownloader.scoped('ns_a');
+      final scopedB = FileDownloader.scoped('ns_b');
+      await FileDownloader().trackTasks();
+
+      final rootTask = DownloadTask(
+        taskId: 'c3_root_task',
+        url: 'https://example.com/root.bin',
+      );
+      final taskA = DownloadTask(
+        taskId: 'c3_a_task',
+        url: 'https://example.com/a.bin',
+        group: 'custom',
+      );
+      final taskB = DownloadTask(
+        taskId: 'c3_b_task',
+        url: 'https://example.com/b.bin',
+      );
+
+      await testStorage.storeTaskRecord(
+        TaskRecord(rootTask, TaskStatus.running, 0.2, -1),
+      );
+      await testStorage.storeTaskRecord(
+        TaskRecord(
+          scopedA.withNamespacedGroup(taskA),
+          TaskStatus.running,
+          0.3,
+          -1,
+        ),
+      );
+      await testStorage.storeTaskRecord(
+        TaskRecord(
+          scopedB.withNamespacedGroup(taskB),
+          TaskStatus.waitingToRetry,
+          -4.0,
+          -1,
+        ),
+      );
+
+      final (succeeded, failed) = await scopedA.rescheduleKilledTasks();
+      expect(failed, isEmpty);
+      expect(succeeded.map((t) => t.taskId), equals(['c3_a_task']));
+      expect(succeeded.first.group, equals('custom'));
+
+      // Root and ns_b records must still exist untouched in storage
+      expect(
+        (await testStorage.retrieveTaskRecord('c3_root_task'))?.task.group,
+        equals('default'),
+      );
+      expect(
+        (await testStorage.retrieveTaskRecord('c3_b_task'))?.task.group,
+        equals('ns_b.default'),
+      );
+    });
   });
 
   group('Transfer Object & Lifecycle', () {
@@ -329,6 +391,52 @@ void main() {
         expect(progressValues, containsAllInOrder([0.25, 0.50, 0.75, 1.0]));
       },
     );
+
+    test('C2: does not duplicate status updates or clobber response metadata via database updates', () async {
+      final trackedTask = DownloadTask(
+        taskId: 'c2_metadata_task',
+        url: 'https://example.com/c2.json',
+        filename: 'c2.json',
+        updates: Updates.statusAndProgress,
+      );
+      final t = await downloader.transfers.start(trackedTask);
+      final receivedStatuses = <TaskStatus>[];
+      final sub = t.statusUpdates.listen((u) => receivedStatuses.add(u.status));
+
+      final base = FileDownloader().downloaderForTesting;
+      final nsTask = downloader.withNamespacedGroup(trackedTask);
+      base.processStatusUpdate(TaskStatusUpdate(nsTask, TaskStatus.running));
+      base.processProgressUpdate(
+        TaskProgressUpdate(nsTask, 0.5, 1000, 1.0, const Duration(seconds: 1)),
+      );
+      base.processStatusUpdate(
+        TaskStatusUpdate(
+          nsTask,
+          TaskStatus.complete,
+          null,
+          '{"ok":true}',
+          {'content-type': 'application/json'},
+          200,
+          'application/json',
+          'utf-8',
+        ),
+      );
+      await Future.delayed(const Duration(milliseconds: 100));
+      await pumpEventQueue();
+
+      expect(
+        receivedStatuses,
+        equals([TaskStatus.running, TaskStatus.complete]),
+      );
+      expect(t.status, equals(TaskStatus.complete));
+      expect(t.progress, equals(1.0));
+      final res = await t.result;
+      expect(res.responseBody, equals('{"ok":true}'));
+      expect(res.responseStatusCode, equals(200));
+      expect(res.mimeType, equals('application/json'));
+      expect(res.charSet, equals('utf-8'));
+      await sub.cancel();
+    });
 
     test(
       'Simulated fatal error completes transfer with failure status',
@@ -787,6 +895,69 @@ void main() {
       );
       expect(uploadWithProgress.updates, equals(Updates.status));
     });
+
+    test('C6: TransferHint userInitiated/largeFile do not crash UploadTask, DataTask, or POST DownloadTask', () {
+      final binaryUpload = UploadTask(
+        url: 'https://example.com/upload',
+        filename: 'big.bin',
+        transferHints: {
+          TransferHint.userInitiated,
+          TransferHint.largeFile,
+          TransferHint.binaryUpload,
+        },
+      );
+      expect(binaryUpload.allowPause, isFalse);
+      expect(binaryUpload.priority, equals(0));
+      expect(binaryUpload.post, equals('binary'));
+
+      final multipartUpload = UploadTask(
+        url: 'https://example.com/upload',
+        filename: 'big.bin',
+        transferHints: {TransferHint.userInitiated},
+      );
+      expect(multipartUpload.allowPause, isFalse);
+      expect(multipartUpload.priority, equals(0));
+
+      final postData = DataTask(
+        url: 'https://example.com/api',
+        post: 'payload',
+        transferHints: {TransferHint.userInitiated},
+      );
+      expect(postData.allowPause, isFalse);
+      expect(postData.priority, equals(0));
+
+      final postDownload = DownloadTask(
+        url: 'https://example.com/dl',
+        post: 'query',
+        transferHints: {TransferHint.userInitiated},
+      );
+      expect(postDownload.allowPause, isFalse);
+      expect(postDownload.priority, equals(0));
+    });
+
+    test('C6: copyWith preserves explicit updates, allowPause, and priority overrides', () {
+      final smallTask = DownloadTask(
+        url: 'https://example.com/small.bin',
+        filename: 'small.bin',
+        transferHints: {TransferHint.smallFile},
+      );
+      expect(smallTask.updates, equals(Updates.status));
+      expect(
+        smallTask.copyWith(updates: Updates.statusAndProgress).updates,
+        equals(Updates.statusAndProgress),
+      );
+
+      final userInitTask = DownloadTask(
+        url: 'https://example.com/big.bin',
+        filename: 'big.bin',
+        transferHints: {TransferHint.userInitiated},
+      );
+      expect(userInitTask.allowPause, isTrue);
+      expect(userInitTask.priority, equals(0));
+      final copied = userInitTask.copyWith(allowPause: false, priority: 5);
+      expect(copied.allowPause, isFalse);
+      expect(copied.priority, equals(5));
+    });
   });
 
   group('UI Widgets for Transfer', () {
@@ -1002,6 +1173,58 @@ void main() {
       expect(success, isTrue);
       expect(transfer.task.requiresWiFi, isFalse);
       expect(transfer.holdReason, equals(TransferHoldReason.none));
+    });
+
+    test('allowCellular() does not deadlock when task was enqueued with allowPause: true', () async {
+      FileDownloader().isWiFi = false;
+      final task = DownloadTask(
+        url: 'https://example.com/wifi_enqueued.mp4',
+        allowPause: true,
+        requiresWiFi: true,
+      );
+      final transfer = await FileDownloader().transfers.start(task);
+      expect(transfer.isWaitingForWiFi, isTrue);
+
+      final success = await transfer.allowCellular().timeout(
+        const Duration(seconds: 2),
+      );
+      expect(success, isTrue);
+      expect(transfer.task.requiresWiFi, isFalse);
+      expect(transfer.holdReason, equals(TransferHoldReason.none));
+
+      FileDownloader().isWiFi = true;
+    });
+
+    test('resume() does not deadlock when task with allowPause: true is waitingToRetry and removes retry entry', () async {
+      final task = DownloadTask(
+        taskId: 'c1_retry_task',
+        url: 'https://example.com/retry_deadlock.mp4',
+        allowPause: true,
+        retries: 2,
+      );
+      final transfer = await FileDownloader().transfers.start(task);
+      FileDownloader().downloaderForTesting.processStatusUpdate(
+        TaskStatusUpdate(
+          task,
+          TaskStatus.failed,
+          TaskConnectionException('Connection lost'),
+        ),
+      );
+      await pumpEventQueue();
+      expect(transfer.status, equals(TaskStatus.waitingToRetry));
+      expect(
+        FileDownloader().downloaderForTesting.tasksWaitingToRetry,
+        contains(task),
+      );
+
+      final success = await transfer.resume().timeout(
+        const Duration(seconds: 2),
+      );
+      expect(success, isTrue);
+      expect(
+        FileDownloader().downloaderForTesting.tasksWaitingToRetry,
+        isNot(contains(task)),
+      );
     });
   });
 
@@ -1377,5 +1600,195 @@ void main() {
         FileDownloader().unregisterCallbacks(group: customGroup);
       },
     );
+
+    test('H8: root cancelAll/pauseAll cover all groups and scoped trackTasks/pauseAll/resumeAll honor namespace isolation', () async {
+      final downloader = FileDownloader().downloaderForTesting;
+
+      // 1. Root cancelAll() includes tasksWaitingToRetry in non-default groups
+      final waitingCustomTask = DownloadTask(
+        taskId: 'h8_waiting_custom',
+        url: 'https://example.com/w.bin',
+        group: 'non_default_group',
+      );
+      downloader.tasksWaitingToRetry.add(waitingCustomTask);
+      await FileDownloader().cancelAll();
+      expect(
+        downloader.tasksWaitingToRetry,
+        isNot(contains(waitingCustomTask)),
+      );
+
+      // 2. Scoped trackTasks() tracks all groups under '$namespace.' prefix
+      final scoped = FileDownloader.scoped('ns_h8');
+      await scoped.trackTasks(markDownloadedComplete: false);
+      expect(downloader.isTrackingTasks, isTrue);
+      expect(downloader.isGroupTracked('ns_h8.default'), isTrue);
+      expect(downloader.isGroupTracked('ns_h8.models'), isTrue);
+      expect(downloader.isGroupTracked('other.models'), isFalse);
+
+      // 3. Scoped resumeAll(tasks:) and resumeAll() do not assert and isolate namespace
+      final t1 = DownloadTask(
+        taskId: 'h8_p1',
+        url: 'https://example.com/p1.bin',
+        group: 'models',
+        allowPause: true,
+      );
+      final t2 = DownloadTask(
+        taskId: 'h8_p2',
+        url: 'https://example.com/p2.bin',
+        group: 'ns_other.models',
+        allowPause: true,
+      );
+      final namespacedT1 = scoped.withNamespacedGroup(t1) as DownloadTask;
+      await testStorage.storePausedTask(namespacedT1);
+      await testStorage.storePausedTask(t2);
+      await testStorage.storeResumeData(
+        ResumeData(namespacedT1, 'resume-1', 10),
+      );
+      await testStorage.storeResumeData(ResumeData(t2, 'resume-2', 10));
+
+      final resumedAll = await scoped.resumeAll();
+      expect(resumedAll.map((t) => t.taskId), equals(['h8_p1']));
+      expect(resumedAll.first.group, equals('models'));
+
+      // Re-store t1 and test explicit resumeAll(tasks: [t1])
+      await testStorage.storePausedTask(namespacedT1);
+      await testStorage.storeResumeData(
+        ResumeData(namespacedT1, 'resume-1', 10),
+      );
+      final resumedExplicit = await scoped.resumeAll(tasks: [t1]);
+      expect(resumedExplicit.map((t) => t.taskId), equals(['h8_p1']));
+
+      // Scoped pauseAll(tasks: [t1]) and pauseAll() do not throw AssertionError
+      expect(await scoped.pauseAll(tasks: [t1]), isEmpty);
+      expect(await scoped.pauseAll(), isEmpty);
+
+      // Cleanup
+      await testStorage.removePausedTask(null);
+      await testStorage.removeResumeData(null);
+    });
+
+    test('H9: Transfers skips progress rebuilds, fails on enqueue false, and isolates notification/DB lookups by namespace', () async {
+      final scopedA = FileDownloader.scoped('ns_h9_a');
+      final scopedB = FileDownloader.scoped('ns_h9_b');
+
+      // 1. Progress updates do not trigger transfersNotifier rebuilds
+      final t1 = DownloadTask(
+        taskId: 'h9_progress_1',
+        url: 'https://example.com/h9_1.bin',
+        updates: Updates.statusAndProgress,
+      );
+      final transfer1 = await scopedA.transfers.start(t1);
+      var listNotifications = 0;
+      void onListChanged() => listNotifications++;
+      scopedA.transfers.notifier.addListener(onListChanged);
+      final namespacedT1 = scopedA.withNamespacedGroup(t1);
+      FileDownloader().downloaderForTesting.processProgressUpdate(
+        TaskProgressUpdate(namespacedT1, 0.5),
+      );
+      expect(transfer1.progress, equals(0.5));
+      expect(listNotifications, equals(0));
+      scopedA.transfers.notifier.removeListener(onListChanged);
+
+      // 2. start() marks transfer failed when enqueue returns false (e.g. non-HTTP URL)
+      final badTask = DownloadTask(
+        taskId: 'h9_bad_enqueue',
+        url: 'ftp://invalid.example.com/file.bin',
+      );
+      final badTransfer = await scopedA.transfers.start(badTask);
+      expect(badTransfer.status, equals(TaskStatus.failed));
+
+      // 3. notificationConfigForTask respects namespace
+      scopedA.configureNotificationForGroup(
+        'audio',
+        running: const TaskNotification('Downloading audio', ''),
+      );
+      final audioTask = DownloadTask(
+        taskId: 'h9_audio',
+        url: 'https://example.com/a.mp3',
+        group: 'audio',
+      );
+      final notifConfig = scopedA.notificationConfigForTask(audioTask);
+      expect(notifConfig?.running?.title, equals('Downloading audio'));
+
+      // 4. _findExistingInDatabase does not leak across namespaces
+      await FileDownloader().trackTasks(markDownloadedComplete: false);
+      final foreignTask = DownloadTask(
+        taskId: 'h9_shared_id',
+        url: 'https://example.com/foreign.bin',
+        group: 'models',
+      );
+      await testStorage.storeTaskRecord(
+        TaskRecord(
+          scopedB.withNamespacedGroup(foreignTask),
+          TaskStatus.complete,
+          1.0,
+          100,
+        ),
+      );
+      // Root (un-namespaced) record in 'models' should also not match scopedA's 'models'
+      await testStorage.storeTaskRecord(
+        TaskRecord(
+          foreignTask.copyWith(taskId: 'h9_root_id'),
+          TaskStatus.complete,
+          1.0,
+          100,
+        ),
+      );
+
+      final missed = await scopedA.transfers.getOrStart(
+        DownloadTask(
+          taskId: 'h9_shared_id',
+          url: 'https://example.com/foreign.bin',
+          group: 'models',
+        ),
+      );
+      expect(missed.status, equals(TaskStatus.enqueued));
+
+      await scopedA.transfers.clear();
+      await scopedB.transfers.clear();
+    });
+
+    test('H10: stall watchdog only runs while running, waits for pause before resume, and cancels on dispose', () async {
+      final task = DownloadTask(
+        taskId: 'h10_stall_task',
+        url: 'https://example.com/stall.bin',
+        allowPause: true,
+        stallTimeout: const Duration(milliseconds: 100),
+      );
+      final transfer = await FileDownloader().transfers.start(task);
+      methodCalls.clear();
+
+      // 1. While enqueued (not running), watchdog must NOT fire
+      await Future.delayed(const Duration(milliseconds: 220));
+      expect(methodCalls, isEmpty);
+
+      // 2. Store resumeData & transition to running -> watchdog should call pause,
+      // wait until paused arrives, then resume
+      await testStorage.storeResumeData(ResumeData(task, 'resume-h10', 42));
+      FileDownloader().downloaderForTesting.processStatusUpdate(
+        TaskStatusUpdate(task, TaskStatus.running),
+      );
+
+      await Future.delayed(const Duration(milliseconds: 220));
+      expect(methodCalls, equals(['pause']));
+
+      // Emit paused -> unblocks stall recovery to call resume (NativeDownloader invokes 'enqueue' with resumeData)
+      FileDownloader().downloaderForTesting.processStatusUpdate(
+        TaskStatusUpdate(task, TaskStatus.paused),
+      );
+      await Future.delayed(const Duration(milliseconds: 50));
+      expect(methodCalls, equals(['pause', 'enqueue']));
+
+      // 3. Disposing stops timer and guards late updates without error
+      transfer.dispose();
+      methodCalls.clear();
+      transfer.updateStatus(TaskStatusUpdate(task, TaskStatus.running));
+      transfer.updateProgress(TaskProgressUpdate(task, 0.9));
+      await Future.delayed(const Duration(milliseconds: 180));
+      expect(methodCalls, isEmpty);
+
+      FileDownloader().transfers.remove(task.taskId, dispose: false);
+      await testStorage.removeResumeData(null);
+    });
   });
 }

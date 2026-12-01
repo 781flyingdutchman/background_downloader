@@ -31,10 +31,8 @@ abstract interface class Permissions {
 }
 
 /// Basic implementation of the PermissionsService
-base class PermissionsService implements Permissions {
+base class PermissionsService() implements Permissions {
   final log = Logger("PermissionService");
-
-  PermissionsService();
 
   /// Creates a [PermissionsService] appropriate for this platform
   factory PermissionsService.instance() => switch (defaultTargetPlatform) {
@@ -63,9 +61,7 @@ base class PermissionsService implements Permissions {
   void onPermissionRequestResult(PermissionStatus permissionStatus) {}
 }
 
-final class IOSPermissionsService extends PermissionsService {
-  IOSPermissionsService();
-
+final class IOSPermissionsService() extends PermissionsService {
   @override
   Future<PermissionStatus> request(PermissionType permissionType) async {
     final result = await NativeDownloader.methodChannel.invokeMethod<int>(

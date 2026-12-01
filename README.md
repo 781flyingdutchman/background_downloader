@@ -2,7 +2,7 @@
 
 A robust, multi-platform background file transfer plugin for Flutter supporting background downloads, uploads, and data tasks across iOS, Android, MacOS, Windows, and Linux.
 
-Uses native `URLSession` on iOS and MacOS, and `DownloadWorker` (WorkManager) / `JobService` (UIDT) on Android, ensuring transfers continue even when your app is in the background or terminated by the OS.
+Uses native `URLSession` on iOS, `WorkManager` (`TaskWorker`) / `JobScheduler` (`UIDTJobService`) on Android, and Dart isolates on desktop (macOS, Windows, Linux). On iOS and Android, transfers continue even when your app is in the background or terminated by the OS.
 
 ---
 
@@ -134,10 +134,10 @@ Check the **[Topic Index](doc/topic_index.md)** or specific guides:
 No setup is required for Windows or Linux.
 
 ### Android
-Requires Kotlin 2.1.0 or above. For modern Flutter projects, ensure your `android/settings.gradle` has:
+Requires Kotlin 2.3.20 or above. For modern Flutter projects, ensure your `android/settings.gradle` has:
 ```gradle
 plugins {
-    id "org.jetbrains.kotlin.android" version "2.1.0" apply false
+    id "org.jetbrains.kotlin.android" version "2.3.20" apply false
 }
 ```
 
@@ -156,6 +156,6 @@ Add the client network entitlement to `macos/Runner/DebugProfile.entitlements` a
 ## Platform Notes & Limitations
 
 * **iOS**: Minimum iOS 14.0. Background transfers must complete within the system resource timeout (defaults to 4 hours, configurable via [CONFIG.md](doc/CONFIG.md)).
-* **Android**: Minimum API 21. Standard background tasks are limited to 9 minutes by WorkManager. To allow longer downloads, set `allowPause: true` (or `TransferHint.largeFile` / `userInitiated`), which automatically resumes across 9-minute cycles, or set `priority: 0` on Android 14+ to use UIDT (see [parameters.md](doc/parameters.md#priority)).
+* **Android**: Minimum API 23. Standard background tasks are limited to 9 minutes by WorkManager. To allow longer downloads, set `allowPause: true` (or `TransferHint.largeFile` / `userInitiated`), which automatically resumes across 9-minute cycles, or set `priority: 0` on Android 14+ to use UIDT (see [parameters.md](doc/parameters.md#priority)).
 * **Redirects**: HTTP redirects are followed automatically. Desktop platforms (macOS, Windows, Linux) and foreground server requests follow up to 10 redirects. Mobile platforms follow native platform defaults (iOS allows up to 16, Android allows up to 20).
 * **OS Termination**: If the user forcefully swipes the app away from the iOS App Switcher or Android Recents, the OS may terminate background transfers without notification.

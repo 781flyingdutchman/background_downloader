@@ -23,7 +23,7 @@ public class Uploader : NSObject, URLSessionTaskDelegate, StreamDelegate {
     var contentTypeString = ""
     var fieldsString = ""
     var totalBytesWritten: Int64 = 0
-    static let boundary = "-----background_downloader-akjhfw281onqciyhnIk"
+    let boundary: String
     let lineFeed = "\r\n"
     let asciiOnly = try! NSRegularExpression(pattern: "^[\\x00-\\x7F]+$")
     let jsonString = try! NSRegularExpression(pattern: "^\\s*(\\{.*\\}|\\[.*\\])\\s*$")
@@ -35,6 +35,10 @@ public class Uploader : NSObject, URLSessionTaskDelegate, StreamDelegate {
     init(task: Task) {
         self.task = task
         outputFilename = "\(backgroundDownloaderTempFilePrefix).\(NSUUID().uuidString)"
+        let randomHex = (UUID().uuidString + UUID().uuidString)
+            .replacingOccurrences(of: "-", with: "")
+            .lowercased()
+        boundary = "-----background_downloader-\(randomHex)"
     }
     
     
@@ -56,6 +60,9 @@ public class Uploader : NSObject, URLSessionTaskDelegate, StreamDelegate {
         guard let fileHandle = try? FileHandle(forWritingTo: outputFileUrl()) else {
             os_log("Could not open temporary file %@", log: log, type: .error, outputFileUrl().path)
             return false
+        }
+        defer {
+            try? fileHandle.close()
         }
         // field portion of the multipart, all in one string
         // multiple values should be encoded as '"value1", "value2", ...'
@@ -87,42 +94,67 @@ public class Uploader : NSObject, URLSessionTaskDelegate, StreamDelegate {
         // Assumes list of files. If only one file, that becomes a list of length one.
         // For each file, determine contentDispositionString, contentTypeString
         // and file length, so that we can calculate total size of upload
-        let separator = "\(lineFeed)--\(Uploader.boundary)\(lineFeed)" // between files
-        let terminator = "\(lineFeed)--\(Uploader.boundary)--\(lineFeed)" // after last file
-        let maybeFileUri = uriFromStringValue(maybePacked: task.filename)
+        let separator = "\(lineFeed)--\(boundary)\(lineFeed)" // between files
+        let terminator = "\(lineFeed)--\(boundary)--\(lineFeed)" // after last file
+        let maybeFileUri = isUriTask(task: task) ? uriFromStringValue(maybePacked: task.filename) : nil
         let maybeDecodedFileUri = maybeFileUri != nil ? decodeToFileUrl(uri: maybeFileUri!) : nil
-        guard let filePath = getFilePath(for: task) else {return false}
-        let filesData = filePath.isEmpty
-        ? extractFilesData(task: task) // MultiUpload case
-        : [(task.fileField!,maybeDecodedFileUri?.path ?? filePath, task.mimeType!)] // one file Upload case
-        for (fileField, path, mimeType) in filesData {
-            if !FileManager.default.fileExists(atPath: path) {
-                os_log("File to upload does not exist at %@", log: log, type: .error, path)
+        let filesData: [(String, String, String)]
+        if isMultiUploadTask(task: task) {
+            filesData = extractFilesData(task: task)
+        } else if let decodedPath = maybeDecodedFileUri?.path {
+            guard let field = task.fileField, let mime = task.mimeType else { return false }
+            filesData = [(field, decodedPath, mime)]
+        } else {
+            guard let filePath = getFilePath(for: task),
+                  let field = task.fileField,
+                  let mime = task.mimeType else { return false }
+            filesData = [(field, filePath, mime)]
+        }
+        guard !filesData.isEmpty else {
+            os_log("No files to upload for taskId %@", log: log, type: .error, task.taskId)
+            return false
+        }
+        for (index, (fileField, path, mimeType)) in filesData.enumerated() {
+            let scopedUrl = maybeDecodedFileUri?.path == path
+                ? maybeDecodedFileUri!
+                : URL(fileURLWithPath: path)
+            let wrotePart = withSecurityScopedAccess(to: scopedUrl) {
+                if !FileManager.default.fileExists(atPath: path) {
+                    os_log("File to upload does not exist at %@", log: log, type: .error, path)
+                    return false
+                }
+                let rawLeafName = path.components(separatedBy: "/").last ?? "unknown"
+                let sanitizedLeafName = sanitizeFilename(rawLeafName)
+                let derivedFilename = sanitizedLeafName.isEmpty ? "unknown" : sanitizedLeafName
+                if filesData.count == 1 && task.taskType != "MultiUploadTask" {
+                    // only for single file uploads do we set the task's filename property
+                    let newTask = task.copyWith(filename: maybeFileUri != nil
+                                                ? pack(filename: derivedFilename, uri: maybeFileUri!)
+                                                : derivedFilename)
+                    storeModifiedTask(task: newTask)
+                }
+                let contentDispositionString =
+                "Content-Disposition: form-data; name=\"\(browserEncode(fileField))\"; "
+                + "filename=\"\(browserEncode(derivedFilename))\"\(lineFeed)"
+                let rawMimeType = mimeType.isEmpty ? getMimeType(fromFilename: path) : mimeType
+                let sanitizedMimeType = sanitizeHeaderValue(rawMimeType)
+                let resolvedMimeType = sanitizedMimeType.isEmpty ? "application/octet-stream" : sanitizedMimeType
+                let contentTypeString = "Content-Type: \(resolvedMimeType)\(lineFeed)\(lineFeed)"
+                let fileUrl = URL(fileURLWithPath: path)
+                guard let inputStream = InputStream(url: fileUrl) else {
+                    os_log("Could not open file to upload at %@", log: log, type: .error, path)
+                    return false
+                }
+                if (!writeFileBytes(fileHandle: fileHandle, inputStream: inputStream, contentDisposition: contentDispositionString, contentType: contentTypeString)) {
+                    os_log("Could not upload file at %@", log: log, type: .error, path)
+                    return false
+                }
+                return true
+            }
+            if !wrotePart {
                 return false
             }
-            let derivedFilename = path.components(separatedBy: "/").last!
-            if filesData.count == 1 && task.taskType != "MultiUploadTask" {
-                // only for single file uploads do we set the task's filename property
-                let newTask = task.copyWith(filename: maybeFileUri != nil
-                                            ? pack(filename: derivedFilename, uri: maybeFileUri!)
-                                            : derivedFilename)
-                storeModifiedTask(task: newTask)
-            }
-            let contentDispositionString =
-            "Content-Disposition: form-data; name=\"\(browserEncode(fileField))\"; "
-            + "filename=\"\(browserEncode(derivedFilename))\"\(lineFeed)"
-            let resolvedMimeType = mimeType.isEmpty ? getMimeType(fromFilename: path) : mimeType
-            let contentTypeString = "Content-Type: \(resolvedMimeType)\(lineFeed)\(lineFeed)"
-            let fileUrl = URL(fileURLWithPath: path)
-            guard let inputStream = InputStream(url: fileUrl) else {
-                os_log("Could not open file to upload at %@", log: log, type: .error, path)
-                return false
-            }
-            if (!writeFileBytes(fileHandle: fileHandle, inputStream: inputStream, contentDisposition: contentDispositionString, contentType: contentTypeString)) {
-                os_log("Could not upload file at %@", log: log, type: .error, path)
-                return false
-            }
-            if (!writeText(fileHandle: fileHandle, text: path == filesData.last!.1 ?
+            if (!writeText(fileHandle: fileHandle, text: index == filesData.count - 1 ?
                            terminator : separator)) {
                 os_log("Could not write separator for file at %@", log: log, type: .error, path)
                 return false
@@ -144,7 +176,7 @@ public class Uploader : NSObject, URLSessionTaskDelegate, StreamDelegate {
     /// Returns true if successful, false otherwise
     private func writeFields(fileHandle: FileHandle) -> Bool {
         // construct the preamble
-        return writeText(fileHandle: fileHandle, text: "\(fieldsString)--\(Uploader.boundary)\(lineFeed)")
+        return writeText(fileHandle: fileHandle, text: "\(fieldsString)--\(boundary)\(lineFeed)")
     }
     
     /// Write the data bytes from the provided inputStream to the fileHandle
@@ -204,7 +236,7 @@ public class Uploader : NSObject, URLSessionTaskDelegate, StreamDelegate {
     
     /// Returns the multipart entry for one field name/value pair
     private func fieldEntry(name: String, value: String) -> String {
-        return "--\(Uploader.boundary)\(lineFeed)\(headerForField(name: name, value: value))\(value)\(lineFeed)"
+        return "--\(boundary)\(lineFeed)\(headerForField(name: name, value: value))\(value)\(lineFeed)"
     }
     
     /// Returns the header string for a field

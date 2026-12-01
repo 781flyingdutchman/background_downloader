@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
-import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
@@ -18,6 +17,22 @@ import 'isolate.dart';
 var taskRangeStartByte = 0; // Start of the Task's download range
 String? eTagHeader;
 late DownloadTask downloadTask; // global because filename may change
+
+Future<String> _defaultPrivateTempDirPath() async {
+  if (Platform.isLinux) {
+    try {
+      final supportDir = await getApplicationSupportDirectory();
+      final privateTmp = Directory(p.join(supportDir.path, 'tmp'));
+      if (!privateTmp.existsSync()) {
+        privateTmp.createSync(recursive: true);
+      }
+      return privateTmp.path;
+    } catch (_) {
+      // Fall back to standard temporary directory if unavailable
+    }
+  }
+  return (await getTemporaryDirectory()).path;
+}
 
 /// Execute the download task
 ///
@@ -36,12 +51,12 @@ Future<void> doDownloadTask(
   downloadTask = task;
   var filePath = await downloadTask.filePath();
   // tempFilePath is taken from [resumeDataString] if this is a resuming task.
-  // Otherwise, it is a generated full path to the temp directory
+  // Otherwise, it is an unpredictable CSPRNG path in a private temp directory
   final tempFilePath = isResume && resumeData != null
       ? resumeData.tempFilepath
       : p.join(
-          tempFilePathConfig ?? (await getTemporaryDirectory()).path,
-          'com.bbflight.background_downloader${Random().nextInt(1 << 32).toString()}',
+          tempFilePathConfig ?? await _defaultPrivateTempDirPath(),
+          generateSecureTempFilename(),
         );
   final requiredStartByte =
       resumeData?.requiredStartByte ?? 0; // start for resume
@@ -49,30 +64,41 @@ Future<void> doDownloadTask(
   isResume =
       isResume &&
       await determineIfResumeIsPossible(tempFilePath, requiredStartByte);
-  final client = DesktopDownloader.httpClientForUrl(downloadTask.url);
-  final request = http.Request(
-    downloadTask.httpRequestMethod,
-    Uri.parse(downloadTask.url),
-  );
-  request.headers.addAll(downloadTask.headers);
-  request.maxRedirects = defaultMaxRedirects;
-  request.persistentConnection = false;
-  if (isResume) {
-    final taskRangeHeader = downloadTask.headers['Range'] ?? '';
-    final taskRange = parseRange(taskRangeHeader);
-    taskRangeStartByte = taskRange.$1;
-    final resumeRange = (taskRangeStartByte + requiredStartByte, taskRange.$2);
-    final newRangeString = 'bytes=${resumeRange.$1}-${resumeRange.$2 ?? ""}';
-    request.headers['Range'] = newRangeString;
-  }
-  switch (downloadTask.postBody) {
-    case final Uint8List bytes:
-      request.bodyBytes = bytes;
-    case final String post:
-      request.body = post;
-  }
   var resultStatus = TaskStatus.failed;
+  if (isCanceled) {
+    await processStatusUpdateInIsolate(
+      downloadTask,
+      TaskStatus.canceled,
+      sendPort,
+    );
+    return;
+  }
   try {
+    final client = DesktopDownloader.httpClientForUrl(downloadTask.url);
+    final request = http.Request(
+      downloadTask.httpRequestMethod,
+      Uri.parse(downloadTask.url),
+    );
+    request.headers.addAll(downloadTask.headers);
+    request.maxRedirects = defaultMaxRedirects;
+    request.persistentConnection = false;
+    if (isResume) {
+      final taskRangeHeader = downloadTask.headers['Range'] ?? '';
+      final taskRange = parseRange(taskRangeHeader);
+      taskRangeStartByte = taskRange.$1;
+      final resumeRange = (
+        taskRangeStartByte + requiredStartByte,
+        taskRange.$2,
+      );
+      final newRangeString = 'bytes=${resumeRange.$1}-${resumeRange.$2 ?? ""}';
+      request.headers['Range'] = newRangeString;
+    }
+    switch (downloadTask.postBody) {
+      case final Uint8List bytes:
+        request.bodyBytes = bytes;
+      case final String post:
+        request.body = post;
+    }
     final response = await client.send(request).timeout(requestTimeout);
     if (!isCanceled) {
       eTagHeader = response.headers['etag'] ?? response.headers['ETag'];
@@ -118,7 +144,11 @@ Future<void> doDownloadTask(
         );
       } else {
         // not an OK response
-        responseBody = await responseContent(response);
+        responseBody = await responseContent(
+          response,
+          timeout: requestTimeout,
+          maxBytes: DesktopDownloader.maxErrorBodyBytes,
+        );
         if (response.statusCode == 404) {
           resultStatus = TaskStatus.notFound;
         } else {
@@ -139,7 +169,7 @@ Future<void> doDownloadTask(
     // cancellation overrides other results
     resultStatus = TaskStatus.canceled;
   }
-  processStatusUpdateInIsolate(downloadTask, resultStatus, sendPort);
+  await processStatusUpdateInIsolate(downloadTask, resultStatus, sendPort);
 }
 
 /// Return true if resume is possible
@@ -195,6 +225,9 @@ Future<TaskStatus> processOkDownloadResponse(
     // do the actual download
     try {
       Directory(p.dirname(actualTempFilePath)).createSync(recursive: true);
+      if (!isResume) {
+        await File(actualTempFilePath).create(exclusive: true);
+      }
       outStream = File(actualTempFilePath)
           .openWrite(mode: isResume ? FileMode.append : FileMode.write);
     } catch (e) {
@@ -207,6 +240,7 @@ Future<TaskStatus> processOkDownloadResponse(
           'Standard temporary directory not writeable ($e). '
           'Falling back to target directory temp file: $actualTempFilePath',
         );
+        await File(actualTempFilePath).create(exclusive: true);
         outStream = File(actualTempFilePath).openWrite(mode: FileMode.write);
       } else {
         rethrow;
@@ -222,6 +256,8 @@ Future<TaskStatus> processOkDownloadResponse(
     );
     switch (transferBytesResult) {
       case .complete:
+        // verify destination path stays inside configured base/target directory
+        await verifyTaskDestinationPath(downloadTask, filePath);
         // copy file to destination, creating dirs if needed
         await outStream.flush();
         final dirPath = p.dirname(filePath);

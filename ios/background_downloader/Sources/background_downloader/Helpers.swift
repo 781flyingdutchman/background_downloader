@@ -31,20 +31,87 @@ extension URL {
     }
 }
 
-/// Returns the task's URL if it can be parsed, otherwise null
-func validateUrl(_ task: Task) -> URL? {
+private let redirectSafeHeaders: Set<String> = [
+    "accept",
+    "accept-charset",
+    "accept-encoding",
+    "accept-language",
+    "cache-control",
+    "content-encoding",
+    "content-language",
+    "content-length",
+    "content-type",
+    "if-match",
+    "if-modified-since",
+    "if-none-match",
+    "if-range",
+    "if-unmodified-since",
+    "pragma",
+    "range",
+    "user-agent",
+]
+
+/// Parses and validates an `http` or `https` URL string with a non-empty host.
+func parseValidHttpUrl(_ urlString: String) -> URL? {
     let url: URL?
     // encodingInvalidCharacters is only available when compiling with Xcode 15, which uses Swift version 5.9
 #if swift(>=5.9)
     if #available(iOS 17.0, *) {
-        url = URL(string: task.url, encodingInvalidCharacters: false)
+        url = URL(string: urlString, encodingInvalidCharacters: false)
     } else {
-        url = URL(string: task.url)
+        url = URL(string: urlString)
     }
 #else
-    url = URL(string: task.url)
+    url = URL(string: urlString)
 #endif
-    return url
+    guard let validUrl = url,
+          let scheme = validUrl.scheme?.lowercased(),
+          (scheme == "http" || scheme == "https"),
+          let host = validUrl.host,
+          !host.isEmpty
+    else {
+        return nil
+    }
+    return validUrl
+}
+
+/// Returns the task's URL if it (and any ParallelDownloadTask `urls`) uses `http`/`https` and has a host
+func validateUrl(_ task: Task) -> URL? {
+    guard let validUrl = parseValidHttpUrl(task.url) else {
+        return nil
+    }
+    if let chunkUrls = task.urls, !chunkUrls.isEmpty {
+        for chunkUrl in chunkUrls where parseValidHttpUrl(chunkUrl) == nil {
+            return nil
+        }
+    }
+    return validUrl
+}
+
+private func effectivePort(for url: URL) -> Int {
+    if let port = url.port {
+        return port
+    }
+    switch url.scheme?.lowercased() {
+    case "https":
+        return 443
+    case "http":
+        return 80
+    default:
+        return -1
+    }
+}
+
+/// Returns `true` if `a` and `b` share the same scheme, host, and effective port (RFC 6454).
+func isSameOrigin(_ a: URL, _ b: URL) -> Bool {
+    return a.scheme?.lowercased() == b.scheme?.lowercased() &&
+        a.host?.lowercased() == b.host?.lowercased() &&
+        effectivePort(for: a) == effectivePort(for: b)
+}
+
+/// Returns `true` if `headerName` is safe to forward across cross-origin HTTP redirects.
+func isRedirectSafeHeader(_ headerName: String) -> Bool {
+    return redirectSafeHeaders.contains(headerName.lowercased())
 }
 
 /// Converts the [map] to a [String:String] map with lowercased keys
@@ -72,6 +139,7 @@ func createTempFileWithRange(from fileURL: URL, start: UInt64, contentLength: UI
     guard let inputHandle = try? FileHandle(forReadingFrom: fileURL),
           let outputHandle = try? FileHandle(forWritingTo: tempFileURL) else {
         os_log("Cannot open file handles for partial upload temporary file creation", log: log, type: .error)
+        try? fileManager.removeItem(at: tempFileURL)
         return nil
     }
     defer {
@@ -94,6 +162,7 @@ func createTempFileWithRange(from fileURL: URL, start: UInt64, contentLength: UI
     } catch {
         os_log("Cannot create temporary file for partial upload: %@", log: log, type: .error,
                error.localizedDescription)
+        try? fileManager.removeItem(at: tempFileURL)
         return nil
     }
     return tempFileURL

@@ -6,6 +6,6 @@ abstract class UtilsImpl {
     List<List>? conditions,
   ]);
   Future<dynamic>? set(Map<String, dynamic> data, String path);
-  Future delete(String path);
+  Future delete(String path, {bool isCollection = false});
   Stream<Map<String, dynamic>> stream(String path, [List<List>? conditions]);
 }

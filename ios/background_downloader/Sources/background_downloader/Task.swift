@@ -9,6 +9,13 @@ import Foundation
 
 
 /// Partial version of the Dart side DownloadTask, only used for background loading
+///
+/// Consistent with Android and Dart, equality (`==`) and hashing (`hash(into:)`)
+/// are based on `taskId` only, ignoring all other fields. Native iOS callers
+/// (e.g. ActivityKit / SwiftUI consumers using `BDPlugin.onNativeTaskStatusChange`
+/// or `BDPlugin.onNativeTaskProgressChange`) must account for the fact that two
+/// `Task` instances with the same `taskId` compare equal even if other properties
+/// (such as `filename`, `url`, or `retriesRemaining`) have changed.
 public struct Task : Codable, Hashable {
     public var taskId: String = "\(Int.random(in: 1..<(1 << 32)))"
     public var url: String
@@ -38,6 +45,15 @@ public struct Task : Codable, Hashable {
     var transferHints: [Int]?
     var stallTimeout: Int64?
     public var taskType: String
+
+    /// An equality test on a [Task] is a test on the [taskId] only
+    public static func == (lhs: Task, rhs: Task) -> Bool {
+        return lhs.taskId == rhs.taskId
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(taskId)
+    }
 }
 
 extension Task {
@@ -317,6 +333,19 @@ public struct TaskException : Codable {
     public var type: ExceptionType
     public var httpResponseCode: Int = -1
     public var description: String
+
+    public init(type: ExceptionType, httpResponseCode: Int = -1, description: String) {
+        self.type = type
+        self.httpResponseCode = httpResponseCode
+        self.description = description
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        type = try container.decodeIfPresent(ExceptionType.self, forKey: .type) ?? .general
+        httpResponseCode = try container.decodeIfPresent(Int.self, forKey: .httpResponseCode) ?? -1
+        description = try container.decodeIfPresent(String.self, forKey: .description) ?? ""
+    }
 }
 
 func taskException(jsonString: String) -> TaskException {

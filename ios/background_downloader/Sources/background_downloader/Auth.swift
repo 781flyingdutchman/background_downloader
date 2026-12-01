@@ -38,14 +38,15 @@ struct Auth: Codable, Hashable {
     func addOrUpdateQueryParams(
         url: String,
         queryParams: [String: String] = [:]
-    ) -> URL {
+    ) -> URL? {
         guard let startUri = URL(string: url) else {
-            // Handle invalid URL gracefully, e.g., return the original URL or throw an error
-            return URL(string: url)!
+            return nil
         }
         guard !queryParams.isEmpty else { return startUri }
 
-        var components = URLComponents(url: startUri, resolvingAgainstBaseURL: false)!
+        guard var components = URLComponents(url: startUri, resolvingAgainstBaseURL: false) else {
+            return startUri
+        }
         var updatedQueryParams = components.queryItems?.reduce(into: [String: String]()) { (result, item) in
             result[item.name] = item.value
         } ?? [:]
@@ -55,7 +56,7 @@ struct Auth: Codable, Hashable {
         }
 
         components.queryItems = updatedQueryParams.map { URLQueryItem(name: $0.key, value: $0.value) }
-        return components.url!
+        return components.url ?? startUri
     }
     
     /// Returns true if the `accessTokenExpiryTime` is after now plus

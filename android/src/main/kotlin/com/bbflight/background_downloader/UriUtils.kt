@@ -7,6 +7,8 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.ext.SdkExtensions
 import android.provider.DocumentsContract
 import android.provider.MediaStore
@@ -16,6 +18,10 @@ import androidx.documentfile.provider.DocumentFile
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.MethodChannel.MethodCallHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.io.File
 import java.io.IOException
 
@@ -27,7 +33,10 @@ object UriUtils {
      *
      * Use [unpack] to retrieve the filename and uri from the packed String.
      */
-    fun pack(filename: String, uri: Uri): String = ":::$filename::::::$uri:::"
+    fun pack(filename: String, uri: Uri): String {
+        require(!filename.contains(":")) { "Packed filename cannot contain ':'" }
+        return ":::$filename::::::$uri:::"
+    }
 
     /**
      * Unpacks [packedString] into a filename and uri. If this is not a packed
@@ -44,6 +53,9 @@ object UriUtils {
             val scheme = uri?.scheme
             Pair(filename, if (scheme?.isNotEmpty() == true) uri else null)
         } else {
+            if (!packedString.contains(":")) {
+                return Pair(packedString, null)
+            }
             val uri = Uri.parse(packedString)
             val scheme = uri?.scheme
             if (scheme?.isNotEmpty() == true) Pair(null, uri)
@@ -77,7 +89,39 @@ object UriUtils {
  */
 class UriUtilsMethodCallHelper(private val plugin: BDPlugin) : MethodCallHandler {
 
-    override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private class MainThreadResult(private val delegate: MethodChannel.Result) :
+        MethodChannel.Result {
+        private val mainHandler = Handler(Looper.getMainLooper())
+
+        override fun success(result: Any?) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                delegate.success(result)
+            } else {
+                mainHandler.post { delegate.success(result) }
+            }
+        }
+
+        override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                delegate.error(errorCode, errorMessage, errorDetails)
+            } else {
+                mainHandler.post { delegate.error(errorCode, errorMessage, errorDetails) }
+            }
+        }
+
+        override fun notImplemented() {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                delegate.notImplemented()
+            } else {
+                mainHandler.post { delegate.notImplemented() }
+            }
+        }
+    }
+
+    override fun onMethodCall(call: MethodCall, rawResult: MethodChannel.Result) {
+        val result = MainThreadResult(rawResult)
         val activity = plugin.activity
         if (activity == null) {
             result.error("NO_ACTIVITY", "No activity found", null)
@@ -187,13 +231,16 @@ class UriUtilsMethodCallHelper(private val plugin: BDPlugin) : MethodCallHandler
                     return
                 }
                 val parentDirectoryUri = Uri.parse(parentDirectoryUriString)
-                DirectoryCreator.createDirectory(
-                    activity,
-                    parentDirectoryUri,
-                    newDirectoryName,
-                    persistedUriPermission,
-                    result
-                )
+                val appContext = activity.applicationContext
+                ioScope.launch {
+                    DirectoryCreator.createDirectory(
+                        appContext,
+                        parentDirectoryUri,
+                        newDirectoryName,
+                        persistedUriPermission,
+                        result
+                    )
+                }
             }
 
             "getFileBytes" -> {
@@ -202,11 +249,15 @@ class UriUtilsMethodCallHelper(private val plugin: BDPlugin) : MethodCallHandler
                     result.error("INVALID_ARGUMENTS", "URI string is required", null)
                     return
                 }
-                val fileBytes = getFile(activity, Uri.parse(uriString))
-                if (fileBytes != null) {
-                    result.success(fileBytes)
-                } else {
-                    result.error("GET_FILE_FAILED", "Failed to get file", null)
+                val appContext = activity.applicationContext
+                val uri = Uri.parse(uriString)
+                ioScope.launch {
+                    val fileBytes = getFile(appContext, uri)
+                    if (fileBytes != null) {
+                        result.success(fileBytes)
+                    } else {
+                        result.error("GET_FILE_FAILED", "Failed to get file", null)
+                    }
                 }
             }
 
@@ -214,14 +265,20 @@ class UriUtilsMethodCallHelper(private val plugin: BDPlugin) : MethodCallHandler
                 val args = call.arguments as? List<*>
                 val sourceUriString = args?.get(0) as? String
                 val destinationUriString = args?.get(1) as? String
-                copyFile(activity, sourceUriString, destinationUriString, result)
+                val appContext = activity.applicationContext
+                ioScope.launch {
+                    copyFile(appContext, sourceUriString, destinationUriString, result)
+                }
             }
 
             "moveFile" -> {
                 val args = call.arguments as? List<*>
                 val sourceUriString = args?.get(0) as? String
                 val destinationUriString = args?.get(1) as? String
-                moveFile(activity, sourceUriString, destinationUriString, result)
+                val appContext = activity.applicationContext
+                ioScope.launch {
+                    moveFile(appContext, sourceUriString, destinationUriString, result)
+                }
             }
 
             "deleteFile" -> {
@@ -231,29 +288,36 @@ class UriUtilsMethodCallHelper(private val plugin: BDPlugin) : MethodCallHandler
                     return
                 }
                 val uri = Uri.parse(uriString)
-                if (uri.scheme == "content") {
-                    val docFile = DocumentFile.fromSingleUri(activity, uri)
-                    if (docFile != null && docFile.delete()) {
-                        result.success(null)
-                    } else {
-                        if (docFile == null) {
-                            result.error("DELETE_FILE_FAILED", "File at $uri does not exist", null)
+                val appContext = activity.applicationContext
+                ioScope.launch {
+                    if (uri.scheme == "content") {
+                        val docFile = DocumentFile.fromSingleUri(appContext, uri)
+                        if (docFile != null && docFile.delete()) {
+                            result.success(null)
+                        } else {
+                            if (docFile == null) {
+                                result.error(
+                                    "DELETE_FILE_FAILED",
+                                    "File at $uri does not exist",
+                                    null
+                                )
+                            } else {
+                                result.error("DELETE_FILE_FAILED", "Failed to delete file", null)
+                            }
+                        }
+                        return@launch
+                    }
+                    if (uri.scheme == "file") {
+                        val uriPath = uri.path
+                        if (uriPath != null && File(uriPath).delete()) {
+                            result.success(null)
                         } else {
                             result.error("DELETE_FILE_FAILED", "Failed to delete file", null)
                         }
+                        return@launch
                     }
-                    return
+                    result.error("DELETE_FILE_FAILED", "Invalid URI: $uri", null)
                 }
-                if (uri.scheme == "file") {
-                    val file = File(uri.path!!)
-                    if (file.delete()) {
-                        result.success(null)
-                    } else {
-                        result.error("DELETE_FILE_FAILED", "Failed to delete file", null)
-                    }
-                    return
-                }
-                result.error("DELETE_FILE_FAILED", "Invalid URI: $uri", null)
             }
 
             "openFile" -> {
@@ -273,6 +337,7 @@ class UriUtilsMethodCallHelper(private val plugin: BDPlugin) : MethodCallHandler
 
                 if (!doOpenFile(activity, uriString, mimeType ?: getMimeType(uriString))) {
                     result.error("OPEN_FILE_FAILED", "Failed to open file", null)
+                    return
                 }
                 result.success(true)
             }
@@ -302,7 +367,7 @@ class UriUtilsMethodCallHelper(private val plugin: BDPlugin) : MethodCallHandler
      * for both source and destination.
      */
     private fun copyFile(
-        activity: Activity,
+        context: Context,
         sourceUriString: String?,
         destinationUriString: String?,
         result: MethodChannel.Result
@@ -319,15 +384,21 @@ class UriUtilsMethodCallHelper(private val plugin: BDPlugin) : MethodCallHandler
         val sourceUri = Uri.parse(sourceUriString)
         val destinationUri = Uri.parse(destinationUriString)
         try {
-            activity.contentResolver?.openInputStream(sourceUri)?.use { input ->
-                activity.contentResolver?.openOutputStream(destinationUri)?.use { output ->
+            context.contentResolver?.openInputStream(sourceUri)?.use { input ->
+                context.contentResolver?.openOutputStream(destinationUri)?.use { output ->
                     input.copyTo(output)
-                } ?: result.error(
-                    "COPY_FAILED",
-                    "Failed to open output stream for destination URI",
-                    null
-                )
-            } ?: result.error("COPY_FAILED", "Failed to open input stream for source URI", null)
+                } ?: run {
+                    result.error(
+                        "COPY_FAILED",
+                        "Failed to open output stream for destination URI",
+                        null
+                    )
+                    return
+                }
+            } ?: run {
+                result.error("COPY_FAILED", "Failed to open input stream for source URI", null)
+                return
+            }
 
             result.success(destinationUriString) // Return the destination URI as a String
         } catch (e: Exception) {
@@ -341,7 +412,7 @@ class UriUtilsMethodCallHelper(private val plugin: BDPlugin) : MethodCallHandler
      * for both source and destination.
      */
     private fun moveFile(
-        activity: Activity,
+        context: Context,
         sourceUriString: String?,
         destinationUriString: String?,
         result: MethodChannel.Result
@@ -359,52 +430,48 @@ class UriUtilsMethodCallHelper(private val plugin: BDPlugin) : MethodCallHandler
         // Try using DocumentsContract.moveDocument first (if applicable).
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && sourceUri.scheme == "content" && destinationUri.scheme == "content") {
             try {
-                val sourceDocument = DocumentFile.fromSingleUri(activity, sourceUri)
+                val sourceDocument = DocumentFile.fromSingleUri(context, sourceUri)
                 if (sourceDocument == null || !sourceDocument.exists()) {
                     result.error("MOVE_FAILED", "Source file does not exist", null)
                     return
                 }
 
+                val sourceParentUri = sourceDocument.parentFile?.uri
                 val destinationParent = DocumentFile.fromTreeUri(
-                    activity, destinationUri.buildUpon().path(
+                    context, destinationUri.buildUpon().path(
                         destinationUri.pathSegments.dropLast(1).joinToString("/")
                     ).build()
                 ) ?: DocumentFile.fromSingleUri(
-                    activity, destinationUri.buildUpon().path(
+                    context, destinationUri.buildUpon().path(
                         destinationUri.pathSegments.dropLast(1).joinToString("/")
                     ).build()
                 )
-                if (destinationParent == null || !destinationParent.isDirectory) {
-                    result.error(
-                        "MOVE_FAILED",
-                        "Destination directory does not exist or is invalid",
-                        null
+                if (sourceParentUri != null && destinationParent != null && destinationParent.isDirectory) {
+                    val movedDocument = DocumentsContract.moveDocument(
+                        context.contentResolver,
+                        sourceUri,
+                        sourceParentUri,
+                        destinationParent.uri
                     )
-                    return
+                    if (movedDocument != null) {
+                        val targetName = destinationUri.lastPathSegment
+                        val finalUri = if (!targetName.isNullOrEmpty()) {
+                            DocumentsContract.renameDocument(
+                                context.contentResolver,
+                                movedDocument,
+                                targetName
+                            ) ?: movedDocument
+                        } else {
+                            movedDocument
+                        }
+                        result.success(finalUri.toString())
+                        return
+                    }
                 }
-                val movedDocument = DocumentsContract.moveDocument(
-                    activity.contentResolver,
-                    sourceUri,
-                    sourceDocument.parentFile!!.uri,
-                    destinationParent.uri
-                )
-                if (movedDocument != null) {
-                    val renamedFile = DocumentsContract.renameDocument(
-                        activity.contentResolver,
-                        movedDocument,
-                        destinationUri.lastPathSegment.toString()
-                    )
-                    result.success(renamedFile.toString())
-                    return
-                } else {
-                    result.error("MOVE_FAILED", "Failed to move file using DocumentsContract", null)
-                    return
-                }
-
             } catch (e: Exception) {
                 Log.i(
                     BDPlugin.TAG,
-                    "Error moving file (DocumentsContract) from $sourceUri to $destinationUri",
+                    "Error moving file (DocumentsContract) from $sourceUri to $destinationUri, falling back to copy/delete",
                     e
                 )
             }
@@ -412,7 +479,7 @@ class UriUtilsMethodCallHelper(private val plugin: BDPlugin) : MethodCallHandler
         // Fallback: Copy and Delete (works for mixed schemes and older Android versions).
         try {
             val success = copyForMove(
-                activity,
+                context,
                 sourceUri,
                 destinationUri,
                 result
@@ -420,12 +487,12 @@ class UriUtilsMethodCallHelper(private val plugin: BDPlugin) : MethodCallHandler
             if (success) {
                 var deleteSuccess = false
                 if (sourceUri.scheme == "content") {
-                    val sourceDocument = DocumentFile.fromSingleUri(activity, sourceUri)
+                    val sourceDocument = DocumentFile.fromSingleUri(context, sourceUri)
                     // Use DocumentsContract.deleteDocument if available.
                     if (sourceDocument != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                         deleteSuccess = try {
                             DocumentsContract.deleteDocument(
-                                activity.contentResolver,
+                                context.contentResolver,
                                 sourceUri
                             )
                         } catch (_: Exception) {
@@ -436,8 +503,10 @@ class UriUtilsMethodCallHelper(private val plugin: BDPlugin) : MethodCallHandler
                         deleteSuccess = sourceDocument.delete()
                     }
                 } else if (sourceUri.scheme == "file") {
-                    val sourceFile = File(sourceUri.path!!)
-                    deleteSuccess = sourceFile.delete()
+                    val sourcePath = sourceUri.path
+                    if (sourcePath != null) {
+                        deleteSuccess = File(sourcePath).delete()
+                    }
                 }
                 if (deleteSuccess) {
                     result.success(destinationUriString)
@@ -455,27 +524,32 @@ class UriUtilsMethodCallHelper(private val plugin: BDPlugin) : MethodCallHandler
      * returns true if successful
      */
     private fun copyForMove(
-        activity: Activity,
+        context: Context,
         sourceUri: Uri,
         destinationUri: Uri,
         result: MethodChannel.Result
     ): Boolean {
         try {
             if (destinationUri.scheme == "file") {
-                val destFile = File(destinationUri.path!!)
-                if (!destFile.parentFile!!.exists()) {
-                    if (!destFile.parentFile!!.mkdirs()) {
+                val destPath = destinationUri.path ?: run {
+                    result.error("MOVE_FAILED", "Invalid destination file URI: $destinationUri", null)
+                    return false
+                }
+                val destFile = File(destPath)
+                val destParent = destFile.parentFile
+                if (destParent != null && !destParent.exists()) {
+                    if (!destParent.mkdirs()) {
                         result.error(
                             "MOVE_FAILED",
-                            "Could not create destination directory at ${destFile.parentFile!!.absolutePath}",
+                            "Could not create destination directory at ${destParent.absolutePath}",
                             null
                         )
                         return false
                     }
                 }
             }
-            activity.contentResolver?.openInputStream(sourceUri)?.use { input ->
-                activity.contentResolver?.openOutputStream(destinationUri)?.use { output ->
+            context.contentResolver?.openInputStream(sourceUri)?.use { input ->
+                context.contentResolver?.openOutputStream(destinationUri)?.use { output ->
                     input.copyTo(output)
                 } ?: run {
                     result.error(
@@ -549,8 +623,14 @@ object DirectoryPicker {
             }
         }
         this.persistedUriPermission = persistedUriPermission // for later reference
-        activity.startActivityForResult(intent, REQUEST_CODE_PICK_DIRECTORY)
-        return true
+        return try {
+            activity.startActivityForResult(intent, REQUEST_CODE_PICK_DIRECTORY)
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "Error launching directory picker: ${e.message}")
+            pendingResult = null
+            false
+        }
     }
 
     /**
@@ -570,19 +650,28 @@ object DirectoryPicker {
         data: Intent?
     ): Boolean {
         if (requestCode == REQUEST_CODE_PICK_DIRECTORY) {
-            if (resultCode == Activity.RESULT_OK) {
-                val directoryUri = data?.data
-                if (persistedUriPermission && directoryUri != null) {
-                    context.contentResolver.takePersistableUriPermission(
-                        directoryUri,
-                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION
-                    )
+            val res = pendingResult
+            pendingResult = null
+            try {
+                if (resultCode == Activity.RESULT_OK) {
+                    val directoryUri = data?.data
+                    if (persistedUriPermission && directoryUri != null) {
+                        try {
+                            context.contentResolver.takePersistableUriPermission(
+                                directoryUri,
+                                Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            )
+                        } catch (e: SecurityException) {
+                            Log.w(TAG, "Could not persist directory URI permission: ${e.message}")
+                        }
+                    }
+                    res?.success(directoryUri?.toString())
+                } else {
+                    res?.success(null)
                 }
-                pendingResult?.success(directoryUri?.toString())
-            } else {
-                pendingResult?.success(null)
+            } catch (e: Exception) {
+                res?.error("PICK_DIRECTORY_FAILED", "Error handling directory picker result: ${e.message}", null)
             }
-            pendingResult = null // cancelled
             return true
         }
         return false
@@ -663,8 +752,14 @@ object FilePicker {
         this.persistedUriPermission = persistedUriPermission // for later reference
         this.multipleAllowed = multipleAllowed // for later reference
         pendingResult = result
-        activity.startActivityForResult(intent, REQUEST_CODE_PICK_FILES)
-        return true
+        return try {
+            activity.startActivityForResult(intent, REQUEST_CODE_PICK_FILES)
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "Error launching file picker: ${e.message}")
+            pendingResult = null
+            false
+        }
     }
 
     /**
@@ -713,8 +808,14 @@ object FilePicker {
             this.persistedUriPermission = persistedUriPermission // for later reference
             this.multipleAllowed = multipleAllowed // for later reference
             pendingResult = result
-            activity.startActivityForResult(photoPickerIntent, REQUEST_CODE_PICK_MEDIA)
-            return true
+            return try {
+                activity.startActivityForResult(photoPickerIntent, REQUEST_CODE_PICK_MEDIA)
+                true
+            } catch (e: Exception) {
+                Log.w(TAG, "Error launching media picker: ${e.message}")
+                pendingResult = null
+                false
+            }
         } else {
             // for older Android versions we use the filePicker with image or video extensions
             return pickFiles(
@@ -756,37 +857,50 @@ object FilePicker {
         data: Intent?
     ): Boolean {
         if (requestCode == REQUEST_CODE_PICK_FILES || requestCode == REQUEST_CODE_PICK_MEDIA) {
-            if (resultCode == Activity.RESULT_OK) {
-                val uris = mutableListOf<String>()
-                if (multipleAllowed && data?.clipData != null) {
-                    // Multiple files selected
-                    val clipData = data.clipData!!
-                    for (i in 0 until clipData.itemCount) {
-                        val uri = clipData.getItemAt(i).uri
+            val res = pendingResult
+            pendingResult = null
+            try {
+                if (resultCode == Activity.RESULT_OK) {
+                    val uris = mutableListOf<String>()
+                    if (multipleAllowed && data?.clipData != null) {
+                        // Multiple files selected
+                        val clipData = data.clipData!!
+                        for (i in 0 until clipData.itemCount) {
+                            val uri = clipData.getItemAt(i).uri
+                            if (persistedUriPermission) {
+                                try {
+                                    context.contentResolver.takePersistableUriPermission(
+                                        uri,
+                                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                    )
+                                } catch (e: SecurityException) {
+                                    Log.w(TAG, "Could not persist URI permission for $uri: ${e.message}")
+                                }
+                            }
+                            uris.add(uri.toString())
+                        }
+                    } else if (data?.data != null) {
+                        // Single file selected
+                        val uri = data.data!!
                         if (persistedUriPermission) {
-                            context.contentResolver.takePersistableUriPermission(
-                                uri,
-                                Intent.FLAG_GRANT_READ_URI_PERMISSION
-                            )
+                            try {
+                                context.contentResolver.takePersistableUriPermission(
+                                    uri,
+                                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                )
+                            } catch (e: SecurityException) {
+                                Log.w(TAG, "Could not persist URI permission for $uri: ${e.message}")
+                            }
                         }
                         uris.add(uri.toString())
                     }
-                } else if (data?.data != null) {
-                    // Single file selected
-                    val uri = data.data!!
-                    if (persistedUriPermission) {
-                        context.contentResolver.takePersistableUriPermission(
-                            uri,
-                            Intent.FLAG_GRANT_READ_URI_PERMISSION
-                        )
-                    }
-                    uris.add(uri.toString())
+                    res?.success(uris)
+                } else {
+                    res?.success(null) // cancelled
                 }
-                pendingResult?.success(uris)
-            } else {
-                pendingResult?.success(null) // cancelled
+            } catch (e: Exception) {
+                res?.error("PICK_FILES_FAILED", "Error handling file picker result: ${e.message}", null)
             }
-            pendingResult = null // Reset the pending result
             return true
         }
         return false
@@ -837,7 +951,15 @@ object DirectoryCreator {
     ) {
         if (parentDirectoryUri.scheme == "file") {
             // Handle file scheme URIs using standard file operations
-            val parentDir = File(parentDirectoryUri.path!!)
+            val parentPath = parentDirectoryUri.path ?: run {
+                result.error(
+                    "INVALID_PARENT_URI",
+                    "Invalid or inaccessible parent directory URI",
+                    null
+                )
+                return
+            }
+            val parentDir = File(parentPath)
             if (!parentDir.exists() || !parentDir.isDirectory) {
                 result.error(
                     "INVALID_PARENT_URI",
@@ -846,8 +968,27 @@ object DirectoryCreator {
                 )
                 return
             }
-            val sanitizedDirectoryName = newDirectoryName.trim(File.separatorChar)
+            val sanitizedDirectoryName = newDirectoryName.replace(Regex("""^[/\\]+"""), "")
+                .replace(Regex("""[/\\]+$"""), "")
+            if (sanitizedDirectoryName.isEmpty() ||
+                sanitizedDirectoryName.split(Regex("""[/\\]+""")).any { it == "." || it == ".." }
+            ) {
+                result.error(
+                    "INVALID_DIRECTORY_NAME",
+                    "Directory name cannot be empty or contain '.' or '..'",
+                    null
+                )
+                return
+            }
             val newDir = File(parentDir, sanitizedDirectoryName)
+            if (!isFileWithinDirectory(newDir, parentDir)) {
+                result.error(
+                    "INVALID_DIRECTORY_NAME",
+                    "Directory name escapes parent directory",
+                    null
+                )
+                return
+            }
             try {
                 if (!newDir.exists()) {
                     if (!newDir.mkdirs()) {
@@ -879,12 +1020,23 @@ object DirectoryCreator {
                 return
             }
 
-            // Sanitize the new directory name by removing leading/trailing path separators
-            val sanitizedDirectoryName = newDirectoryName.trim(File.separatorChar)
+            // Sanitize the new directory name and reject traversal/empty segments
+            val sanitizedDirectoryName = newDirectoryName.replace(Regex("""^[/\\]+"""), "")
+                .replace(Regex("""[/\\]+$"""), "")
+            val directoryPathParts = sanitizedDirectoryName.split(Regex("""[/\\]+"""))
+            if (sanitizedDirectoryName.isEmpty() ||
+                directoryPathParts.any { it.isEmpty() || it == "." || it == ".." }
+            ) {
+                result.error(
+                    "INVALID_DIRECTORY_NAME",
+                    "Directory name cannot be empty or contain '.' or '..'",
+                    null
+                )
+                return
+            }
 
             try {
                 var currentDir: DocumentFile = parentDir
-                val directoryPathParts = sanitizedDirectoryName.split(File.separatorChar)
                 for (directoryName in directoryPathParts) {
                     var newDir = currentDir.findFile(directoryName)
                     if (newDir == null || !newDir.exists()) {
@@ -906,15 +1058,8 @@ object DirectoryCreator {
                         return
                     }
                     currentDir = newDir
-                    // Grant permissions to intermediate directories as well
-                    if (persistedUriPermission) {
-                        context.contentResolver.takePersistableUriPermission(
-                            newDir.uri,
-                            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                        )
-                    }
                 }
-                // Return the URI of the final directory
+                // Return the URI of the final directory (child URIs inherit tree permission)
                 result.success(currentDir.uri.toString())
             } catch (e: Exception) {
                 result.error(

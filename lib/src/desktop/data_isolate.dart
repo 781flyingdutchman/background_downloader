@@ -17,21 +17,31 @@ Future<void> doDataTask(
   Duration requestTimeout,
   SendPort sendPort,
 ) async {
-  final client = DesktopDownloader.httpClientForUrl(task.url);
-  final request = http.Request(task.httpRequestMethod, Uri.parse(task.url));
-  request.headers.addAll(task.headers);
-  request.maxRedirects = defaultMaxRedirects;
-  if (task.post is String) {
-    request.body = task.post!;
-  }
   var resultStatus = TaskStatus.failed;
+  if (isCanceled) {
+    await processStatusUpdateInIsolate(task, TaskStatus.canceled, sendPort);
+    return;
+  }
   try {
+    final client = DesktopDownloader.httpClientForUrl(task.url);
+    final request = http.Request(task.httpRequestMethod, Uri.parse(task.url));
+    request.headers.addAll(task.headers);
+    request.maxRedirects = defaultMaxRedirects;
+    if (task.post is String) {
+      request.body = task.post!;
+    }
     final response = await client.send(request).timeout(requestTimeout);
     if (!isCanceled) {
       responseHeaders = response.headers;
       responseStatusCode = response.statusCode;
       extractContentType(response.headers);
-      responseBody = await responseContent(response);
+      responseBody = await responseContent(
+        response,
+        timeout: requestTimeout,
+        maxBytes: okResponses.contains(response.statusCode)
+            ? DesktopDownloader.maxResponseBodyBytes
+            : DesktopDownloader.maxErrorBodyBytes,
+      );
       if (okResponses.contains(response.statusCode)) {
         resultStatus = TaskStatus.complete;
       } else {
@@ -55,5 +65,5 @@ Future<void> doDataTask(
     // cancellation overrides other results
     resultStatus = TaskStatus.canceled;
   }
-  processStatusUpdateInIsolate(task, resultStatus, sendPort);
+  await processStatusUpdateInIsolate(task, resultStatus, sendPort);
 }

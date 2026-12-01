@@ -9,7 +9,9 @@ import androidx.core.net.toFile
 import androidx.documentfile.provider.DocumentFile
 import androidx.preference.PreferenceManager
 import com.bbflight.background_downloader.UriUtils.unpack
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.BufferedInputStream
 import java.io.File
@@ -35,12 +37,31 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
     private var taskRangeStartByte = 0L // Start of the Task's download range
     private var eTag: String? = null
 
+    private fun shouldSkipExistingFile(): Boolean {
+        val skipThreshold = prefs.getInt(BDPlugin.keyConfigSkipExistingFiles, -1)
+        if (skipThreshold != -1 && task.filename != "?") {
+            val filePath = task.filePath(context.appContext)
+            val file = File(filePath)
+            if (file.exists()) {
+                val fileSize = file.length()
+                if (skipThreshold == 0 || fileSize > skipThreshold * 1024L * 1024L) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     /**
      * Make the request to the [connection] and process the [Task]
      *
      * Returns the [TaskStatus]
      * */
     override suspend fun connectAndProcess(connection: HttpURLConnection): TaskStatus {
+        if (!isResume && shouldSkipExistingFile()) {
+            responseStatusCode = 304
+            return TaskStatus.complete
+        }
         if (isResume) {
             val taskRangeHeader = task.headers["Range"] ?: ""
             val taskRange = parseRange(taskRangeHeader)
@@ -66,20 +87,9 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
     override suspend fun process(
         connection: HttpURLConnection,
     ): TaskStatus {
-        // Check if the file should be skipped
-        // (not possible if the filename will be suggested by the server)
-        val skipThreshold = prefs.getInt(BDPlugin.keyConfigSkipExistingFiles, -1)
-        if (skipThreshold != -1 && task.filename != "?") {
-            val filePath = task.filePath(context.appContext)
-            val file = File(filePath)
-            if (file.exists()) {
-                val fileSize = file.length()
-                // threshold 0 skips any existing file, including an empty one
-                if (skipThreshold == 0 || fileSize > skipThreshold * 1024L * 1024L) {
-                    responseStatusCode = 304
-                    return TaskStatus.complete
-                }
-            }
+        if (!isResume && shouldSkipExistingFile()) {
+            responseStatusCode = 304
+            return TaskStatus.complete
         }
 
         responseStatusCode = connection.responseCode
@@ -114,8 +124,8 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
             }
             // Determine destination - either [destFilePath] or [destUri]
             // If no filename is set, get from headers or url, and update the task
-            var destFilePath = task.filePath(context.appContext)
-            var (uriFilename, destUri) = unpack(task.filename)
+            var destFilePath = if (usesUri) "" else task.filePath(context.appContext)
+            var (uriFilename, destUri) = if (task.isUriTask()) unpack(task.filename) else Pair(task.filename, null)
             if (!task.hasFilename()) {
                 // If no filename is set, get from headers or url, and update the task
                 if (usesUri) {
@@ -197,21 +207,31 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                 FileOutputStream(tempFile, isResume)
             } else {
                 // no tempFile, because we have a Uri
-                uriFilename = uriFilename ?: "unknown"
+                uriFilename = sanitizeFilename(uriFilename ?: "").ifEmpty {
+                    "${java.security.SecureRandom().nextInt(Int.MAX_VALUE)}"
+                }
                 if (directoryUri!!.scheme == "file") {
                     // fileUri is converted to a File, then to a FileOutputStream
-                    if (destUri == null) {
-                        // need to create file at directory
-                        val dirObject = directoryUri.toFile()
-                        val destFile = File(dirObject, uriFilename)
-                        destUri = Uri.fromFile(destFile)
+                    val dirObject = directoryUri.toFile()
+                    val destFile = if (destUri == null) {
+                        val candidate = File(dirObject, uriFilename)
+                        destUri = Uri.fromFile(candidate)
                         // Store destination Uri in task
                         task = task.copyWith(filename = UriUtils.pack(uriFilename, destUri))
-                        FileOutputStream(destFile) // return outputStream
+                        candidate
                     } else {
-                        // use destination Uri that was set in previous attempt
-                        FileOutputStream(destUri.toFile())
+                        destUri.toFile()
                     }
+                    if (!isFileWithinDirectory(destFile, dirObject)) {
+                        val message = "Destination file escapes target directory URI: $destFile"
+                        Log.e(TAG, message)
+                        taskException = TaskException(
+                            ExceptionType.fileSystem,
+                            description = message
+                        )
+                        return TaskStatus.failed
+                    }
+                    FileOutputStream(destFile)
                 } else {
                     // other URL scheme will be attempted to resolve using content resolver
                     val resolver = context.appContext.contentResolver
@@ -245,7 +265,11 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                     } else os
                 }
             }
-            BDPlugin.remainingBytesToDownload[task.taskId] = contentLength
+            if (contentLength > 0) {
+                BDPlugin.remainingBytesToDownload[task.taskId] = contentLength
+            } else {
+                BDPlugin.remainingBytesToDownload.remove(task.taskId)
+            }
             determineRunInForeground(task, contentLength) // sets 'runInForeground'
             context.updateEstimatedNetworkBytes(contentLength, 0L)
             // transfer the bytes from the server to the output stream
@@ -268,6 +292,20 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                     } else {
                         // move file from its temp location to the destination
                         val destFile = File(destFilePath)
+                        if (task.baseDirectory != BaseDirectory.root) {
+                            val baseDir = baseDirPath(context.appContext, task.baseDirectory)
+                                ?: throw IllegalStateException("External storage is requested but not available")
+                            if (!isFileWithinDirectory(destFile, File(baseDir))) {
+                                deleteTempFile()
+                                val message = "Destination path escapes base directory: $destFilePath"
+                                Log.e(TAG, message)
+                                taskException = TaskException(
+                                    ExceptionType.fileSystem,
+                                    description = message
+                                )
+                                return TaskStatus.failed
+                            }
+                        }
                         val dir = destFile.parentFile!!
                         if (!dir.exists()) {
                             dir.mkdirs()
@@ -401,21 +439,15 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                 TAG,
                 "Task ${task.taskId} paused due to timeout, will resume in 1 second"
             )
-            val success = BDPlugin.doEnqueue(
-                context.appContext,
-                task,
-                notificationConfigJsonString,
-                ResumeData(task, tempFilePath, resumeStart, eTagHeader),
-                1000
+            val resumeData = ResumeData(task, tempFilePath, resumeStart, eTagHeader)
+            val enqueueItem = EnqueueItem(
+                context = context.appContext,
+                task = task,
+                notificationConfigJsonString = notificationConfigJsonString,
+                resumeData = resumeData
             )
-            if (!success) {
-                Log.w(TAG, "Task ${task.taskId} timed out and could not re-enqueue to resume")
-                taskException = TaskException(
-                    ExceptionType.general,
-                    description = "Task timed out and could not re-enqueue to resume"
-                )
-                cleanup(usesUri, destUri)
-                return TaskStatus.failed
+            CoroutineScope(Dispatchers.Default).launch {
+                enqueueItem.reEnqueue(afterDelayMillis = 1000)
             }
             return TaskStatus.paused
         }

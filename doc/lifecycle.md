@@ -25,8 +25,8 @@ At the `FileDownloader` level, call:
 
 To manage or query the queue of waiting or running tasks, call:
 * `reset` to reset the downloader, which cancels all ongoing download tasks (may not yield proper status updates)
-* `allTaskIds` to get a list of `taskId` values of all tasks currently active (i.e. not in a final state). You can exclude tasks waiting for retries by setting `includeTasksWaitingToRetry` to `false`. Note that paused tasks are not included in this list
-* `allTasks` to get a list of all tasks currently active (i.e. not in a final state). You can exclude tasks waiting for retries by setting `includeTasksWaitingToRetry` to `false`. Note that paused tasks are not included in this list
+* `allTaskIds` to get a list of `taskId` values of all tasks currently active (i.e. not in a final state). You can exclude tasks waiting for retries by setting `includeTasksWaitingToRetry` to `false`. Paused tasks are included in this list
+* `allTasks` to get a list of all tasks currently active (i.e. not in a final state). You can exclude tasks waiting for retries by setting `includeTasksWaitingToRetry` to `false`. Paused tasks are included in this list
 * `taskForId` to get the `Task` for the given `taskId`, or `null` if not found.
 * `tasksFinished` to check if all tasks have finished (successfully or otherwise)
 
@@ -114,10 +114,10 @@ tq.maxConcurrentByHost = 2; // no more than two tasks talking to the same host a
 tq.maxConcurrentByGroup = 3; // no more than three tasks from the same group active at the same time
 FileDownloader().addTaskQueue(tq); // 'connects' the TaskQueue to the FileDownloader
 FileDownloader().updates.listen((update) { // listen to updates as per usual
-  print('Received update for ${update.task.taskId}: $update')
+  print('Received update for ${update.task.taskId}: $update');
 });
 for (var n = 0; n < 100; n++) {
-  task = DownloadTask(url: workingUrl, metData: 'task #$n'); // define task
+  final task = DownloadTask(url: workingUrl, metaData: 'task #$n'); // define task
   tq.add(task); // add to queue. The queue makes the FileDownloader().enqueue call
 }
 ```
@@ -130,7 +130,7 @@ The default `TaskQueue` is the `MemoryTaskQueue` which, as the  name suggests, k
 In addition, if your app is suspended by the OS due to resource constraints, tasks waiting in the queue will not be enqueued to the native platform and will not run in the background. TaskQueues are therefore best for situations where you expect the queue to be emptied while the app is still in the foreground.
 
 ### Holding queue
-Use a holding queue to limit the number of tasks running concurrently. Calling `await FileDownloader().configure(globalConfig: (Config.holdingQueue, (3, 2, 1)))` activates the holding queue and sets the constraints `maxConcurrent` to 3, `maxConcurrentByHost` to 2, and `maxConcurrentByGroup` to 1. Pass `null` for no constraint for that parameter.
+Use a holding queue to limit the number of tasks running concurrently. Calling `await FileDownloader().configure(globalConfig: (Config.holdingQueue, (3, 2, 1)))` activates the holding queue and sets the constraints `maxConcurrent` to 3, `maxConcurrentByHost` to 2, and `maxConcurrentByGroup` to 1. Pass `null` for no constraint for that parameter (on Desktop, `maxConcurrent: null` defaults to `10`).
 
 Using the holding queue adds a queue on the native side where tasks may have to wait before being enqueued with the Android WorkManager or iOS URLSessions. Because the holding queue lives on the native side (not Dart) tasks will continue to get pulled from the holding queue even when the app is suspended by the OS. This is different from the `TaskQueue`, which lives on the Dart side and suspends when the app is suspended by the OS 
 
@@ -192,7 +192,7 @@ Callback with signature `Future<void> Function(TaskStatusUpdate taskStatusUpdate
 
 The `Auth` object (which can be set as the `auth` property in `TaskOptions`) contains several properties that can optionally be set:
 * `accessToken`: the token created by your auth mechanism to provide access.  It is typically passed as part of a request in the `Authorization` header, but different mechanisms exist
-* `accessHeaders`: the headers specific to authorization. In these headers, the template `{accessToken}` will be replaced by the actual `accessToken` property, so a common value would be `{'Authorization': 'Bearer {accessToken}'`
+* `accessHeaders`: the headers specific to authorization. In these headers, the template `{accessToken}` will be replaced by the actual `accessToken` property, so a common value would be `{'Authorization': 'Bearer {accessToken}'}`
 * `accessQueryParams`: the query parameters specific to authorization. In these headers, the template `{accessToken}` will be replaced by the actual `accessToken` property
 * `accessTokenExpiryTime`: the time at which the `accessToken` will expire.
 * `refreshToken`, `refreshHeaders` and `refreshQueryParams` are similar to those for access (the template `{refreshToken}` will be replaced with the actual `refreshToken`)

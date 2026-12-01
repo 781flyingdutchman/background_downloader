@@ -169,14 +169,10 @@ class Batch(
 /// When receiving an update, test if the update is a
 /// [TaskStatusUpdate] or a [TaskProgressUpdate]
 /// and treat the update accordingly
-sealed class TaskUpdate {
-  final Task task;
-
-  const TaskUpdate(this.task);
-
+sealed class const TaskUpdate(final Task task) {
   /// Create object from [json]
   TaskUpdate.fromJson(Map<String, dynamic> json)
-    : task = Task.createFromJson(json['task'] ?? json);
+    : this(Task.createFromJson(json['task'] ?? json));
 
   /// Return JSON Map representing object
   Map<String, dynamic> toJson() => {'task': task.toJson()};
@@ -188,40 +184,32 @@ sealed class TaskUpdate {
 /// [TaskException] and if this is a final state possibly [responseBody],
 /// [responseHeaders], [responseStatusCode], [mimeType] and [charSet].
 /// Note: header names in [responseHeaders] are converted to lowercase
-class TaskStatusUpdate extends TaskUpdate {
-  final TaskStatus status; // note: serialized as 'taskStatus'
-  final TaskException? exception;
-  final String? responseBody;
-  final int? responseStatusCode;
-  final Map<String, String>? responseHeaders;
-  final String? mimeType; // derived from Content-Type header
-  final String? charSet; // derived from Content-Type header
-
-  const TaskStatusUpdate(
-    super.task,
-    this.status, [
-    this.exception,
-    this.responseBody,
-    this.responseHeaders,
-    this.responseStatusCode,
-    this.mimeType,
-    this.charSet,
-  ]);
-
+class const TaskStatusUpdate(
+  super.task,
+  final TaskStatus status, [ // note: serialized as 'taskStatus'
+  final TaskException? exception,
+  final String? responseBody,
+  final Map<String, String>? responseHeaders,
+  final int? responseStatusCode,
+  final String? mimeType, // derived from Content-Type header
+  final String? charSet, // derived from Content-Type header
+]) extends TaskUpdate {
   /// Create object from [json]
-  TaskStatusUpdate.fromJson(super.json)
-    : status = TaskStatus.values[(json['taskStatus'] as num?)?.toInt() ?? 0],
-      exception = json['exception'] != null
-          ? TaskException.fromJson(json['exception'])
-          : null,
-      responseBody = json['responseBody'],
-      responseHeaders = json['responseHeaders'] != null
-          ? Map.from(json['responseHeaders'])
-          : null,
-      responseStatusCode = (json['responseStatusCode'] as num?)?.toInt(),
-      mimeType = json['mimeType'],
-      charSet = json['charSet'],
-      super.fromJson();
+  TaskStatusUpdate.fromJson(Map<String, dynamic> json)
+    : this(
+        Task.createFromJson(json['task'] ?? json),
+        TaskStatus.values[(json['taskStatus'] as num?)?.toInt() ?? 0],
+        json['exception'] != null
+            ? TaskException.fromJson(json['exception'])
+            : null,
+        json['responseBody'],
+        json['responseHeaders'] != null
+            ? Map.from(json['responseHeaders'])
+            : null,
+        (json['responseStatusCode'] as num?)?.toInt(),
+        json['mimeType'],
+        json['charSet'],
+      );
 
   /// Create object from [jsonString]
   factory TaskStatusUpdate.fromJsonString(String jsonString) =>
@@ -279,29 +267,22 @@ class TaskStatusUpdate extends TaskUpdate {
 ///
 /// Use the [hasExpectedFileSize], [hasNetworkSpeed] and [hasTimeRemaining]
 /// getters to determine whether a field is valid
-class TaskProgressUpdate extends TaskUpdate {
-  final double progress;
-  final int expectedFileSize;
-  final double networkSpeed; // in MB/s
-  final Duration timeRemaining;
-
-  const TaskProgressUpdate(
-    super.task,
-    this.progress, [
-    this.expectedFileSize = -1,
-    this.networkSpeed = -1,
-    this.timeRemaining = const Duration(seconds: -1),
-  ]);
-
+class const TaskProgressUpdate(
+  super.task,
+  final double progress, [
+  final int expectedFileSize = -1,
+  final double networkSpeed = -1, // in MB/s
+  final Duration timeRemaining = const Duration(seconds: -1),
+]) extends TaskUpdate {
   /// Create object from [json]
-  TaskProgressUpdate.fromJson(super.json)
-    : progress = (json['progress'] as num?)?.toDouble() ?? progressFailed,
-      expectedFileSize = (json['expectedFileSize'] as num?)?.toInt() ?? -1,
-      networkSpeed = (json['networkSpeed'] as num?)?.toDouble() ?? -1,
-      timeRemaining = Duration(
-        seconds: (json['timeRemaining'] as num?)?.toInt() ?? -1,
-      ),
-      super.fromJson();
+  TaskProgressUpdate.fromJson(Map<String, dynamic> json)
+    : this(
+        Task.createFromJson(json['task'] ?? json),
+        (json['progress'] as num?)?.toDouble() ?? progressFailed,
+        (json['expectedFileSize'] as num?)?.toInt() ?? -1,
+        (json['networkSpeed'] as num?)?.toDouble() ?? -1,
+        Duration(seconds: (json['timeRemaining'] as num?)?.toInt() ?? -1),
+      );
 
   /// Create object from [jsonString]
   factory TaskProgressUpdate.fromJsonString(String jsonString) =>
@@ -363,25 +344,20 @@ const progressWaitingToRetry = -4.0;
 const progressPaused = -5.0;
 
 /// Holds data associated with a resume
-class ResumeData {
-  final Task task;
-  final String data;
-  final int requiredStartByte;
-  final String? eTag;
-
-  const ResumeData(
-    this.task,
-    this.data, [
-    this.requiredStartByte = 0,
-    this.eTag,
-  ]);
-
+class const ResumeData(
+  final Task task,
+  final String data, [
+  final int requiredStartByte = 0,
+  final String? eTag,
+]) {
   /// Create object from [json]
   ResumeData.fromJson(Map<String, dynamic> json)
-    : task = Task.createFromJson(json['task']),
-      data = json['data'] as String,
-      requiredStartByte = (json['requiredStartByte'] as num?)?.toInt() ?? 0,
-      eTag = json['eTag'] as String?;
+    : this(
+        Task.createFromJson(json['task']),
+        json['data'] as String,
+        (json['requiredStartByte'] as num?)?.toInt() ?? 0,
+        json['eTag'] as String?,
+      );
 
   /// Create object from [jsonString]
   factory ResumeData.fromJsonString(String jsonString) =>
@@ -452,14 +428,17 @@ enum NotificationType {
 /// Notification specification for a [Task]
 ///
 /// [body] and [title] may contain special strings to substitute display values:
-/// {filename] to insert the filename
-/// {progress} to insert progress in %
-/// {networkSpeed} to insert the network speed in MB/s or kB/s, or '--' if N/A
-/// {timeRemaining} to insert the estimated time remaining to complete the task
+/// `{filename}` to insert the filename
+/// `{displayName}` to insert the display name
+/// `{progress}` to insert progress in % (or empty string if unknown)
+/// `{metaData}` to insert the task metadata
+/// `{networkSpeed}` to insert the network speed in MB/s or kB/s, or '--' if N/A
+/// `{timeRemaining}` to insert the estimated time remaining to complete the task
 ///   in HH:MM:SS or MM:SS or --:-- if N/A
 ///
 /// Actual appearance of notification is dependent on the platform, e.g.
-/// on iOS {progress} is not available and ignored
+/// on iOS `{progress}` is empty for individual task notifications (though
+/// supported for group notifications)
 final class const TaskNotification(final String title, final String body) {
   /// Return JSON Map representing object
   Map<String, dynamic> toJson() => {"title": title, "body": body};
@@ -467,73 +446,44 @@ final class const TaskNotification(final String title, final String body) {
 
 /// Notification configuration object
 ///
-/// Determines how a [taskOrGroup] or [Task.group] of tasks needs to be notified
+/// Determines how a [taskOrGroup] or [Task.group] of tasks needs to be notified.
+/// Determines what notifications are shown, whether a progress bar is shown
+/// (Android only), and whether tapping the 'complete' notification opens the
+/// downloaded file.
 ///
 /// [running] is the notification used while the task is in progress
 /// [complete] is the notification used when the task completed
 /// [error] is the notification used when something went wrong,
-/// including pause, failed and notFound status
+/// including failed and notFound status
+/// [paused] is the notification shown when the task is paused
+/// [canceled] is the notification shown when the task is canceled programmatically
+///    or by the user via a notification button
 /// [progressBar] if set will show a progress bar
 /// [tapOpensFile] if set will attempt to open the file when the [complete]
 ///     notification is tapped
 /// [groupNotificationId] if set will group all notifications with the same
 ///    [groupNotificationId] and change the progress bar to number of finished
 ///    tasks versus total number of tasks in the groupNotification.
-///    Use {finished} and {total} tokens in the [TaskNotification.title] and
-///    [TaskNotification.body] to substitute. Task-specific substitutions
+///    Use {numFinished}, {numFailed} and {numTotal} tokens in the [TaskNotification.title]
+///    and [TaskNotification.body] to substitute. Task-specific substitutions
 ///    such as {filename} are not valid.
 ///    The groupNotification is considered [complete] when there are no
 ///    more tasks running within that group, and at that point the
 ///    [complete] notification is shown (if configured). If any task in the
 ///    groupNotification fails, the [error] notification is shown.
 ///    The first character of the [groupNotificationId] cannot be '*'.
-final class TaskNotificationConfig {
-  final dynamic taskOrGroup;
-  final TaskNotification? running;
-  final TaskNotification? complete;
-  final TaskNotification? error;
-  final TaskNotification? paused;
-  final TaskNotification? canceled;
-  final bool progressBar;
-  final bool tapOpensFile;
-  final String groupNotificationId;
-
-  /// Create notification configuration that determines what notifications are shown,
-  /// whether a progress bar is shown (Android only), and whether tapping
-  /// the 'complete' notification opens the downloaded file.
-  ///
-  /// [running] is the notification used while the task is in progress
-  /// [complete] is the notification used when the task completed
-  /// [error] is the notification used when something went wrong,
-  /// including failed and notFound status
-  /// [paused] is the notification shown when the task is paused
-  /// [canceled] is the notification shown when the task is canceled programmatically
-  ///    or by the user via a notification button
-  /// [progressBar] if set will show a progress bar
-  /// [tapOpensFile] if set will attempt to open the file when the [complete]
-  ///     notification is tapped
-  /// [groupNotificationId] if set will group all notifications with the same
-  ///    [groupNotificationId] and change the progress bar to number of finished
-  ///    tasks versus total number of tasks in the groupNotification.
-  ///    Use {numFinished}, {numFailed} and {numTotal} tokens in the [TaskNotification.title]
-  ///    and [TaskNotification.body] to substitute. Task-specific substitutions
-  ///    such as {filename} are not valid.
-  ///    The groupNotification is considered [complete] when there are no
-  ///    more tasks running within that group, and at that point the
-  ///    [complete] notification is shown (if configured). If any task in the
-  ///    groupNotification fails, the [error] notification is shown.
-  ///    The first character of the [groupNotificationId] cannot be '*'.
-  TaskNotificationConfig({
-    this.taskOrGroup,
-    this.running,
-    this.complete,
-    this.error,
-    this.paused,
-    this.canceled,
-    this.progressBar = false,
-    this.tapOpensFile = false,
-    this.groupNotificationId = '',
-  }) {
+final class TaskNotificationConfig({
+  final dynamic taskOrGroup,
+  final TaskNotification? running,
+  final TaskNotification? complete,
+  final TaskNotification? error,
+  final TaskNotification? paused,
+  final TaskNotification? canceled,
+  final bool progressBar = false,
+  final bool tapOpensFile = false,
+  final String groupNotificationId = '',
+}) {
+  this {
     assert(
       running != null ||
           complete != null ||

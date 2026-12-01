@@ -16,17 +16,34 @@ import 'package:path/path.dart' as p;
 
 import '../native_downloader.dart';
 import '../task.dart';
+import '../utils.dart';
+
+List<String> _validateNewDirectorySegments(String newDirectoryName) {
+  if (RegExp(r'^[a-zA-Z]:').hasMatch(newDirectoryName)) {
+    throw ArgumentError(
+      'newDirectoryName cannot contain a drive prefix: $newDirectoryName',
+    );
+  }
+  final cleanedSegments = newDirectoryName
+      .split(RegExp(r'[\\/]+'))
+      .where((segment) => segment.isNotEmpty)
+      .toList();
+  if (cleanedSegments.isEmpty ||
+      cleanedSegments.any((segment) => segment == '.' || segment == '..')) {
+    throw ArgumentError(
+      'Invalid newDirectoryName (cannot be empty or contain . or ..): $newDirectoryName',
+    );
+  }
+  return cleanedSegments;
+}
 
 /// Base implementation of the utilities related to File, Uri and filePath
 /// manipulation.
 ///
 /// Use the [withDownloader] factory constructor to get the appropriate subclass
 /// for the platform you're on
-sealed class UriUtils {
+sealed class UriUtils(final BaseDownloader _downloader) {
   final log = Logger('UriUtils');
-  final BaseDownloader _downloader;
-
-  UriUtils(BaseDownloader downloader) : _downloader = downloader;
 
   factory UriUtils.withDownloader(BaseDownloader downloader) =>
       switch (downloader) {
@@ -56,7 +73,7 @@ sealed class UriUtils {
   /// or null if the user canceled the operation.
   ///
   /// [startLocation] (optional) specifies a [SharedStorage] location to open the picker at.
-  ///   Only .videos and .images will launch the media picker instead of the file picker.
+  ///   Only .video and .images will launch the media picker instead of the file picker.
   /// [startLocationUri] (optional) specifies a URI to open the picker at.
   /// Only one of [startLocation] or [startLocationUri] should be provided.
   /// [allowedExtensions] (optional) specifies a list of file extensions to filter the picker by.
@@ -84,7 +101,7 @@ sealed class UriUtils {
   /// or null if the user canceled the operation.
   ///
   /// [startLocation] (optional) specifies a [SharedStorage] location to open the picker at.
-  ///   Only .videos and .images will launch the media picker instead of the file picker.
+  ///   Only .video and .images will launch the media picker instead of the file picker.
   /// [startLocationUri] (optional) specifies a URI to open the picker at.
   /// Only one of [startLocation] or [startLocationUri] should be provided.
   /// [allowedExtensions] (optional) specifies a list of file extensions to filter the picker by.
@@ -130,7 +147,7 @@ sealed class UriUtils {
   ///
   /// This method also converts a media:// scheme URI on iOS to a file:// URI,
   /// allowing you to access (and delete) it.  Media URIs on iOS are generated when
-  /// using [pickFiles] with a .images or .videos startingLocation (which
+  /// using [pickFiles] with a .images or .video startingLocation (which
   /// launches the media picker). Selected media is copied into the Application
   /// Support directory, subdirectory "com.bbflight.downloader.media" and
   /// returned as a media:// URI.  To access the actual copied file,
@@ -287,9 +304,7 @@ sealed class UriUtils {
   };
 }
 
-final class _DesktopUriUtils extends UriUtils {
-  _DesktopUriUtils(super.downloader);
-
+final class _DesktopUriUtils(super.downloader) extends UriUtils {
   @override
   Future<Uri?> pickDirectory({
     SharedStorage? startLocation,
@@ -323,11 +338,13 @@ final class _DesktopUriUtils extends UriUtils {
     final parentPath = parentDirectoryUri.toFilePath(
       windows: Platform.isWindows,
     );
-    final cleanedSegments = newDirectoryName
-        .split(RegExp(r'[\\/]+'))
-        .where((segment) => segment.isNotEmpty)
-        .toList();
+    final cleanedSegments = _validateNewDirectorySegments(newDirectoryName);
     final fullPath = p.joinAll([parentPath, ...cleanedSegments]);
+    if (!isPathWithinDirectory(fullPath, parentPath)) {
+      throw ArgumentError(
+        'newDirectoryName escapes parent directory: $newDirectoryName',
+      );
+    }
     final createdDirectory = await Directory(fullPath).create(recursive: true);
     return createdDirectory.uri;
   }
@@ -421,12 +438,10 @@ final class _DesktopUriUtils extends UriUtils {
   }
 }
 
-final class _NativeUriUtils extends UriUtils {
+final class _NativeUriUtils(super.downloader) extends UriUtils {
   final _methodChannel = MethodChannel(
     'com.bbflight.background_downloader.uriutils',
   );
-
-  _NativeUriUtils(super.downloader);
 
   @override
   Future<Uri?> pickDirectory({
@@ -480,6 +495,7 @@ final class _NativeUriUtils extends UriUtils {
     String newDirectoryName, {
     bool persistedUriPermission = false,
   }) async {
+    _validateNewDirectorySegments(newDirectoryName);
     final uriString = (await _methodChannel.invokeMethod<String>(
       'createDirectory',
       [parentDirectoryUri.toString(), newDirectoryName, persistedUriPermission],
@@ -559,13 +575,9 @@ final class _NativeUriUtils extends UriUtils {
   }
 }
 
-final class _AndroidUriUtils extends _NativeUriUtils {
-  _AndroidUriUtils(super.downloader);
-}
+final class _AndroidUriUtils(super.downloader) extends _NativeUriUtils;
 
-final class _IOSUriUtils extends _NativeUriUtils {
-  _IOSUriUtils(super.downloader);
-
+final class _IOSUriUtils(super.downloader) extends _NativeUriUtils {
   @override
   Future<Uri?> activate(Uri uri) async {
     try {

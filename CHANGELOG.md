@@ -1,3 +1,39 @@
+## 9.6.8
+
+* **Security & Path Hardening**:
+  * Enforce filename/directory sanitization, canonical path containment across dangling symlinks, URI delimiter injection guards, and non-shell `openFile` on Desktop
+  * Harden HTTP redirects (strip cross-origin auth headers), URL scheme and enqueue validation, RFC 6265 cookie matching, random multipart boundaries, header sanitization, credential log redaction, and debug-gated TLS bypass
+* **Cross-platform (`Transfer`, `FileDownloader`, `Task`, `TaskQueue`, `Database`)**:
+  * Fix deadlocks in `Transfer.allowCellular`/`resume`, duplicate/clobbered updates in `Transfers`, stall watchdog scoping, and pause-before-resume synchronization
+  * Scope `FileDownloader.scoped` namespaces consistently across `rescheduleKilledTasks`, `trackTasks`, `pauseAll`, `resumeAll`, and notification configs; fix all-group `cancelAll`/`pauseAll`
+  * Lazily initialize `Transfers`, handle failed/batch enqueues cleanly, preserve `expectedFileSize` in DB, complete `awaitTasks`/`canResumeTask` on `reset`, and fix `DownloadProgressIndicator` state/rebuild bugs
+  * Fix `TransferHint.allowPause` on non-GET tasks, balance `ParallelDownloadTask` chunk ranges/validation, fix `MultiUploadTask` duplicate file multipart terminator loops, fix `MemoryTaskQueue.reset(group:)` and enqueue rollback, and fix `Localstore` 0-byte reads, cache evictions, and isolate lifecycle
+* **[macOS][Windows][Linux]**:
+  * Apply `requestTimeout` to upload response wait rather than total upload duration, fix race reporting 200 OK uploads as failed, free slots on `beforeTaskStart`, await async `onTaskFinished`, fix `ParallelDownloadTask` stitching/cancel races, and catch isolate/mTLS client creation errors cleanly
+* **[Android]**:
+  * Harden `TaskWorker`/`UIDTJobService` foreground exceptions, notification config/channel guards, `HoldingQueue` API 23 locking, `TaskRunner` cancel/disconnect races, `BDPlugin` lifecycle and `QueueService` ordering, `ParallelDownloadTaskRunner`/`UploadTaskRunner` synchronization and cleanup, `UriUtils` I/O offloading and fallbacks, and UIDT notification finalization (refs #753)
+* **[iOS]**:
+  * Declare `DiskSpace` and `FileTimestamp` API reasons in `PrivacyInfo.xcprivacy`
+  * Merge notification categories instead of overwriting other plugins, run `Callbacks` on main thread, harden `UrlSessionDelegate`/`HoldingQueue`/`WiFiQueue` concurrency, move `ParallelDownloader` chunk stitching off main thread and align pause/resume lifecycle with Android/Desktop, persist temp upload cleanup, close `Uploader` file handles, and fix `UriUtils`/`OpenFile` security-scoped access, `Range` parsing, `TaskException` decoding, and case-insensitive `Content-Type` extraction
+* **[Documentation]**:
+  * Fix platform accuracy notes, broken code snippets, Dartdocs, and broken markdown links/anchors across `README.md` and `doc/`
+
+## 9.6.7
+
+* Migrate from deprecated Flutter `material.dart`/`cupertino.dart` imports to `material_ui` and `cupertino_ui`
+* Guard non-positive, non-finite, and overflowing `timeRemaining` in progress updates across iOS, Desktop, and Android (closes #764)
+* Fix persistent storage initialization when the Documents directory is unavailable (closes #755)
+* Avoid mutating `Logger.root` in `FileDownloader.request` (refs #761)
+* Send canceled status to notification when canceling tasks waiting to retry
+* Refactor eligible Dart classes to use primary constructors and resolve lint warnings
+* [Android] Preserve per-job UIDT foreground notifications in group notifications (refs #763)
+* [Android] Store notification tap payloads locally and open viewed files read-only
+* [iOS][Android] Track `numFailed` in `GroupNotification` `groupState`
+* [iOS] Compare `Task` equality and hash by `taskId` only (#765)
+* [iOS] Align error and upload notification updates on retry with Android
+* [Documentation] Clarify iOS SwiftPM permission bypass environment and caching behavior (refs #762)
+* [Example][iOS] Migrate example app to `UIScene` lifecycle
+
 ## 9.6.6
 
 * Bug fixes

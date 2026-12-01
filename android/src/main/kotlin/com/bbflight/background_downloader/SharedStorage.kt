@@ -53,6 +53,10 @@ suspend fun moveToSharedStorage(
     }
     val cleanDirectory =
         trailingPathSeparatorRegEx.replace(leadingPathSeparatorRegEx.replace(directory, ""), "")
+    if (cleanDirectory.split(Regex("""[/\\]+""")).contains("..")) {
+        Log.w(BDPlugin.TAG, "Rejected parent directory traversal in shared storage directory: $directory")
+        return null
+    }
     // Set up the content values for the new file
     val contentValues = ContentValues().apply {
         put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
@@ -143,7 +147,17 @@ private fun moveToPublicDirectory(
 
         val destinationMediaPath = getMediaStorePathBelowQ(destination)
         val rootDir = Environment.getExternalStoragePublicDirectory(destinationMediaPath)
-        val destDir = File(rootDir, directory)
+        val cleanDirectory =
+            trailingPathSeparatorRegEx.replace(leadingPathSeparatorRegEx.replace(directory, ""), "")
+        if (cleanDirectory.split(Regex("""[/\\]+""")).contains("..")) {
+            Log.w(BDPlugin.TAG, "Rejected parent directory traversal in public directory: $directory")
+            return null
+        }
+        val destDir = if (cleanDirectory.isEmpty()) rootDir else File(rootDir, cleanDirectory)
+        if (!isDirectoryWithinOrEqual(destDir, rootDir)) {
+            Log.w(BDPlugin.TAG, "Shared storage directory escapes public directory: $directory")
+            return null
+        }
         if (!destDir.exists()) {
             destDir.mkdirs()
         }
@@ -201,7 +215,17 @@ fun pathInSharedStorage(
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
         val destinationMediaPath = getMediaStorePathBelowQ(destination)
         val rootDir = Environment.getExternalStoragePublicDirectory(destinationMediaPath)
-        val destDir = File(rootDir, directory)
+        val cleanDirectory =
+            trailingPathSeparatorRegEx.replace(leadingPathSeparatorRegEx.replace(directory, ""), "")
+        if (cleanDirectory.split(Regex("""[/\\]+""")).contains("..")) {
+            Log.w(BDPlugin.TAG, "Rejected parent directory traversal in public directory: $directory")
+            return null
+        }
+        val destDir = if (cleanDirectory.isEmpty()) rootDir else File(rootDir, cleanDirectory)
+        if (!isDirectoryWithinOrEqual(destDir, rootDir)) {
+            Log.w(BDPlugin.TAG, "Shared storage directory escapes public directory: $directory")
+            return null
+        }
         val destinationFile = File(destDir, fileName)
         return destinationFile.path
     }

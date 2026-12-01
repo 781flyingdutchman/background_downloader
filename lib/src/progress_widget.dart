@@ -2,9 +2,7 @@ import 'dart:async';
 import 'dart:math';
 
 import 'package:collection/collection.dart';
-// Keep the Flutter SDK export for compatibility with older SDKs.
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'file_downloader.dart';
 import 'models.dart';
@@ -34,28 +32,17 @@ import 'uri/uri_helpers.dart';
 ///   indicator in collapsed state (i.e. never show the download progress of a
 ///   single file), set [maxExpandable] to 0
 /// [backgroundColor] background color for the widget
-class DownloadProgressIndicator extends StatefulWidget {
-  const DownloadProgressIndicator(
-    this.updates, {
-    this.message = '{filename}',
-    this.collapsedMessage = '{n}/{total}',
-    this.showPauseButton = false,
-    this.showCancelButton = false,
-    this.height = 50,
-    this.maxExpandable = 1,
-    this.backgroundColor = Colors.grey,
-    super.key,
-  });
-
-  final Stream<TaskUpdate> updates;
-  final String message;
-  final String collapsedMessage;
-  final bool showPauseButton;
-  final bool showCancelButton;
-  final double height;
-  final int maxExpandable;
-  final Color backgroundColor;
-
+class const DownloadProgressIndicator(
+  final Stream<TaskUpdate> updates, {
+  final String message = '{filename}',
+  final String collapsedMessage = '{n}/{total}',
+  final bool showPauseButton = false,
+  final bool showCancelButton = false,
+  final double height = 50,
+  final int maxExpandable = 1,
+  final Color backgroundColor = Colors.grey,
+  super.key,
+}) extends StatefulWidget {
   @override
   State<DownloadProgressIndicator> createState() =>
       _DownloadProgressIndicatorState();
@@ -74,6 +61,22 @@ class _DownloadProgressIndicatorState extends State<DownloadProgressIndicator> {
   void initState() {
     super.initState();
     isCollapsed = widget.maxExpandable == 0;
+    _subscribeToUpdates();
+  }
+
+  @override
+  void didUpdateWidget(DownloadProgressIndicator oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.updates != widget.updates) {
+      downloadUpdates?.cancel();
+      _subscribeToUpdates();
+    }
+    if (inProgress.isEmpty) {
+      isCollapsed = widget.maxExpandable == 0;
+    }
+  }
+
+  void _subscribeToUpdates() {
     downloadUpdates = widget.updates.listen((update) {
       if (update is TaskStatusUpdate) {
         switch (update.status) {
@@ -85,7 +88,7 @@ class _DownloadProgressIndicatorState extends State<DownloadProgressIndicator> {
               DateTime.now().millisecondsSinceEpoch,
             );
 
-          case .waitingToRetry:
+          case .enqueued || .waitingToRetry:
             break;
 
           case .paused:
@@ -117,9 +120,9 @@ class _DownloadProgressIndicatorState extends State<DownloadProgressIndicator> {
             // task finished
             _finish(update.task);
         }
-        if (mounted) {
-          setState(() {});
-        }
+      }
+      if (mounted) {
+        setState(() {});
       }
     });
   }
@@ -206,29 +209,19 @@ final _fileNameRegEx = RegExp("""{filename}""", caseSensitive: false);
 final _metadataRegEx = RegExp("""{metadata}""", caseSensitive: false);
 
 /// Single file download progress widget
-class _DownloadProgressItem extends StatelessWidget {
-  const _DownloadProgressItem(
-    this.task,
-    this.progress,
-    this.message,
-    this.showPauseButton,
-    this.showCancelButton,
-    this.height,
-    this.backgroundColor,
-    this.pausedTasks,
-  );
-
-  final Task task;
-  final double progress;
-  final String message;
-  final bool showPauseButton;
-  final bool showCancelButton;
-  final double height;
-  final Color backgroundColor;
-  final Set<Task> pausedTasks;
-
+class const _DownloadProgressItem(
+  final Task task,
+  final double progress,
+  final String message,
+  final bool showPauseButton,
+  final bool showCancelButton,
+  final double height,
+  final Color backgroundColor,
+  final Set<Task> pausedTasks,
+) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
+    final currentTask = task;
     final messageText = message
         .replaceAll(
           _fileNameRegEx,
@@ -255,18 +248,20 @@ class _DownloadProgressItem extends StatelessWidget {
               ),
             ),
             if (showPauseButton &&
-                task.allowPause &&
-                !pausedTasks.contains(task))
+                currentTask is DownloadTask &&
+                currentTask.allowPause &&
+                !pausedTasks.contains(currentTask))
               IconButton(
-                onPressed: () => FileDownloader().pause(task as DownloadTask),
+                onPressed: () => FileDownloader().pause(currentTask),
                 icon: const Icon(Icons.pause),
                 color: Theme.of(context).primaryColor,
               ),
             if (showPauseButton &&
-                task.allowPause &&
-                pausedTasks.contains(task))
+                currentTask is DownloadTask &&
+                currentTask.allowPause &&
+                pausedTasks.contains(currentTask))
               IconButton(
-                onPressed: () => FileDownloader().resume(task as DownloadTask),
+                onPressed: () => FileDownloader().resume(currentTask),
                 icon: const Icon(Icons.play_arrow),
                 color: Theme.of(context).primaryColor,
               ),
@@ -286,21 +281,13 @@ class _DownloadProgressItem extends StatelessWidget {
 /// Collapsed file download progress widget, showing the number of files
 /// downloaded out of the total number of files downloaded as a progress
 /// indicator
-class _CollapsedDownloadProgress extends StatelessWidget {
-  const _CollapsedDownloadProgress(
-    this.numCompleted,
-    this.numTotal,
-    this.collapsedMessage,
-    this.height,
-    this.backgroundColor,
-  );
-
-  final int numCompleted;
-  final int numTotal;
-  final String collapsedMessage;
-  final double height;
-  final Color backgroundColor;
-
+class const _CollapsedDownloadProgress(
+  final int numCompleted,
+  final int numTotal,
+  final String collapsedMessage,
+  final double height,
+  final Color backgroundColor,
+) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final messageText = collapsedMessage
@@ -332,21 +319,13 @@ class _CollapsedDownloadProgress extends StatelessWidget {
 
 /// Expanded file download progress widget, showing multiple file download
 /// progress indicators (up to expandable as defined in the core widget
-class _ExpandedDownloadProgress extends StatelessWidget {
-  const _ExpandedDownloadProgress(
-    this.tasks,
-    this.message,
-    this.height,
-    this.backgroundColor,
-    this.inProgress,
-  );
-
-  final List<Task> tasks;
-  final String message;
-  final double height;
-  final Color backgroundColor;
-  final Map<Task, (double, int)> inProgress;
-
+class const _ExpandedDownloadProgress(
+  final List<Task> tasks,
+  final String message,
+  final double height,
+  final Color backgroundColor,
+  final Map<Task, (double, int)> inProgress,
+) extends StatelessWidget {
   @override
   Widget build(BuildContext context) => DecoratedBox(
     decoration: BoxDecoration(

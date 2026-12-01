@@ -7,58 +7,74 @@ Configurations are platform-specific and support and behavior may change between
 A configuration can be a single config or a list of configs, and every config is a `Record` with the first element a `String` indicating what to configure (use the `Config.` variables to avoid typos), and the second element an argument (which itself can be a `Record` if more than one argument is needed).
 
 The following configurations are supported:
-* Timeouts
-  - `(Config.requestTimeout, Duration? duration)` sets the requestTimeout, or if null resets to default. This is the time allowed to connect with the server
-  - `(Config.resourceTimeout, Duration? duration)` sets the iOS resourceTimeout, or if null resets to default. This is the time allowed to complete the download/upload
-* Checking available space
-  - `(Config.checkAvailableSpace, int minMegabytes)` ensures a file download fails if less than `minMegabytes` space will be available after this download completes
-  - `(Config.checkAvailableSpace, false)` or `(Config.checkAvailableSpace, Config.never)` turns off checking available space
-* Skipping download if destination file already present. Note the skip check is done at the moment the file is enqueued, not when it starts downloading.
-  - `(Config.skipExistingFiles, true)` or `(Config.skipExistingFiles, Config.always)` skips download if the file is already present, and returns a `TaskStatusUpdate` with `TaskStatus.complete` and a 304 `responseStatusCode`
-  - `(Config.skipExistingFiles, int minMegabytes)` only skips if the file exists *and* is greater than `minMegabytes` in size
-  - `(Config.skipExistingFiles, false)` or `(Config.skipExistingFiles, Config.never)` is the default, and never skips file downloads
-* Using a holding queue to limit the number of tasks running concurrently
-  - `(Config.holdingQueue, (int? maxConcurrent, int? maxConcurrentByHost, int? maxConcurrentByGroup))` activates the holding queue and sets the constraints. Pass `null` for no constraint
-  - `(Config.holdingQueue, false)` or `(Config.holdingQueue, Config.never)` deactivates the holding queue (make sure it is empty before deactivating)
-  - Using the holding queue adds a queue on the native side where tasks may have to wait before being enqueued with the Android WorkManager or iOS URLSessions. Because the holding queue lives on the native side (not Dart) tasks will continue to get pulled from the holding queue even when the app is suspended by the OS. This is different from the `TaskQueue`, which lives on the Dart side and suspends when the app is suspended by the OS
-  - When using a holding queue:
-    - Tasks will be taken out of the queue based on their priority and time of creation, provided they pass the constraints imposed by the `maxConcurrent` values
-    - Status messages will differ slightly. You will get the `TaskStatus.enqueued` update immediately upon enqueuing. Once the task gets enqueued with the Android WorkManager or iOS URLSessions you will not get another "enqueue" update, but if that enqueue fails the task will fail. Once the task starts running you will get `TaskStatus.running` as usual.
-    - The holding queue and the native queues managed by the Android WorkManager or iOS URLSessions are treated as a single queue for queries like `taskForId` and `cancelTasksWithIds`. There is no way to determine whether a task is in the holding queue or already enqueued with the Android WorkManager or iOS URLSessions
-* [Android] When to use the cache directory
-  - `(Config.useCacheDir, String whenToUse)` with values 'never', 'always' or 'whenAble'. Default is `Config.whenAble`, which will use the cacheDir if the size of the file to download is less than half the cacheQuota given to your app by Android. If you find that your app fails to download large files or cannot resume from pause, set this to `Config.never` and make sure to clear up the directory aligned with `BaseDirectory.applicationSupport` for stray temp files. Temp file names start with `com.bbflight.background_downloader`. Note that the use of cache or applicationSupport directories responds to the configuration `Config.useExternalStorage`: if set, the external cache and applicationSupport directories will be used
-* HTTP Proxy
-  - `(Config.proxy, (String address, int port))` sets the proxy to this address and port (note: address and port are contained in a record)
-  - `(Config.proxy, false)` removes the proxy
-* [Android, Desktop] Bypassing HTTPS (TLS) certificate validation
-  - `(Config.bypassTLSCertificateValidation, bool bypass)`  bypasses TLS certificate validation for HTTPS connections. This is insecure, and can not be used in release mode. It is meant to make it easier to use a local server with a self-signed certificate during development only. On Android, to turn the bypass off, restart your app with this configuration removed.
-* [Android, Desktop] Custom temporary directory path
-  - `(Config.tempFilePath, String path)` sets a custom directory path where temporary download files are stored during downloads. On Android, this overrides the default cache / applicationSupport directory selection (and takes precedence over `useCacheDir`). On Desktop, this overrides the system temporary directory (`getTemporaryDirectory()`).
-  - `(Config.tempFilePath, false)`, `(Config.tempFilePath, null)`, `(Config.tempFilePath, '')`, or `(Config.tempFilePath, Config.never)` resets the configuration to use the default temporary location.
-* [Desktop] Mutual TLS (mTLS) client certificate authentication
-  - `(Config.mTLS, MTLSConfig mtlsConfig)` configures client certificate authentication for HTTPS connections on desktop platforms. `MTLSConfig` accepts client certificate and private key files (via `certificatePath` and `privateKeyPath`) or raw bytes (`certificateBytes` and `privateKeyBytes`), an optional key `password`, optional custom trusted server / CA certificates (`serverCertificatePath` or `serverCertificateBytes`), and an optional `host` filter (e.g. `'api.example.com'`). If `host` is omitted or null, the configuration applies globally.
-  - `(Config.mTLS, MTLSConfig(host: 'api.example.com'))` resets mTLS configuration for a specific host.
-  - `(Config.mTLS, false)` or `(Config.mTLS, null)` resets all mTLS configurations.
-* [Android] run task in foreground (removes 9 minute timeout and may improve chances of task surviving background). 
-  
-  For a task to run in foreground it _must_ have a `running` notification configured, otherwise it will execute normally regardless of this setting. If targeting API 34 or greater, you must also add to your `AndroidManifest.xml` a permission declaration `<uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />` and the foreground service type definition (under the `application` element):
-  ```
-  <service
-    android:name="androidx.work.impl.foreground.SystemForegroundService"
-    android:foregroundServiceType="dataSync" />
-  ```
-  
-  - `(Config.runInForeground, bool activate)` or `(Config.runInForeground, Config.always)` or `(Config.runInForeground, Config.never)` activates or de-activates foreground mode for all tasks.
-  - `(Config.runInForegroundIfFileLargerThan, int fileSize)` activates foreground mode for downloads/uploads that exceed this file size, expressed in MB.
-* [Android] Use external storage. 
 
-  Either your app runs in default (internal storage) mode, or in external storage. You cannot switch between internal and external, as the directory structure that - for example - `BaseDirectory.applicationDocuments` refers to is different in each mode
-  
-  - `(Config.useExternalStorage, String whenToUse)` with values 'never' or 'always'. Default is `Config.never`. See [here](#android-external-storage) for important details
-* [iOS] Localization
-  - `(Config.localize, Map<String, String> translation)` localizes the words 'Cancel', 'Pause' and 'Resume' as used in notifications, presented as a map (iOS only, see docs for Android notifications)
-* [iOS] Exclude downloaded file from iCloud backup
-  - `(Config.excludeFromCloudBackup, bool exclude)` or `(Config.excludeFromCloudBackup, Config.always)` or `(Config.excludeFromCloudBackup, Config.never)` 
+## Timeouts
+* `(Config.requestTimeout, Duration? duration)` sets the requestTimeout, or if null resets to default. This is the time allowed to connect with the server
+* `(Config.resourceTimeout, Duration? duration)` sets the iOS resourceTimeout, or if null resets to default. This is the time allowed to complete the download/upload
+
+## [Android, iOS] Checking available space
+* `(Config.checkAvailableSpace, int minMegabytes)` ensures a file download fails if less than `minMegabytes` space will be available after this download completes
+* `(Config.checkAvailableSpace, false)` or `(Config.checkAvailableSpace, Config.never)` turns off checking available space
+
+## Skipping download if destination file already present
+Note: On iOS, the skip check is done at the moment the file is enqueued; on Android and Desktop, the check is performed when the task starts running.
+* `(Config.skipExistingFiles, true)` or `(Config.skipExistingFiles, Config.always)` skips download if the file is already present, and returns a `TaskStatusUpdate` with `TaskStatus.complete` and a 304 `responseStatusCode`
+* `(Config.skipExistingFiles, int minMegabytes)` only skips if the file exists *and* is greater than `minMegabytes` in size
+* `(Config.skipExistingFiles, false)` or `(Config.skipExistingFiles, Config.never)` is the default, and never skips file downloads
+
+## Using a holding queue to limit concurrent tasks
+* `(Config.holdingQueue, (int? maxConcurrent, int? maxConcurrentByHost, int? maxConcurrentByGroup))` activates the holding queue and sets the constraints. Pass `null` for no constraint (on Desktop, `maxConcurrent: null` defaults to `10`)
+* `(Config.holdingQueue, false)` or `(Config.holdingQueue, Config.never)` deactivates the holding queue (make sure it is empty before deactivating)
+* Using the holding queue adds a queue on the native side where tasks may have to wait before being enqueued with the Android WorkManager or iOS URLSessions. Because the holding queue lives on the native side (not Dart) tasks will continue to get pulled from the holding queue even when the app is suspended by the OS. This is different from the `TaskQueue`, which lives on the Dart side and suspends when the app is suspended by the OS
+* When using a holding queue:
+  - Tasks will be taken out of the queue based on their priority and time of creation, provided they pass the constraints imposed by the `maxConcurrent` values
+  - Status messages will differ slightly. You will get the `TaskStatus.enqueued` update immediately upon enqueuing. Once the task gets enqueued with the Android WorkManager or iOS URLSessions you will not get another "enqueue" update, but if that enqueue fails the task will fail. Once the task starts running you will get `TaskStatus.running` as usual.
+  - The holding queue and the native queues managed by the Android WorkManager or iOS URLSessions are treated as a single queue for queries like `taskForId` and `cancelTasksWithIds`. There is no way to determine whether a task is in the holding queue or already enqueued with the Android WorkManager or iOS URLSessions
+
+## [Android] When to use the cache directory
+* `(Config.useCacheDir, String whenToUse)` with values 'never', 'always' or 'whenAble'. Default is `Config.whenAble`, which will use the cacheDir if the size of the file to download is less than half the cacheQuota given to your app by Android. If you find that your app fails to download large files or cannot resume from pause, set this to `Config.never` and make sure to clear up the directory aligned with `BaseDirectory.applicationSupport` for stray temp files. Temp file names start with `com.bbflight.background_downloader`. Note that the use of cache or applicationSupport directories responds to the configuration `Config.useExternalStorage`: if set, the external cache and applicationSupport directories will be used
+
+## HTTP Proxy
+* `(Config.proxy, (String address, int port))` sets the proxy to this address and port (note: address and port are contained in a record)
+* `(Config.proxy, false)` removes the proxy
+
+## [Android, Desktop] Bypassing HTTPS (TLS) certificate validation
+* `(Config.bypassTLSCertificateValidation, bool bypass)`  bypasses TLS certificate validation for HTTPS connections. This is insecure, and can not be used in release mode. It is meant to make it easier to use a local server with a self-signed certificate during development only. On Android, to turn the bypass off, restart your app with this configuration removed.
+
+## [Android, Desktop] Custom temporary directory path
+* `(Config.tempFilePath, String path)` sets a custom directory path where temporary download files are stored during downloads. On Android, this overrides the default cache / applicationSupport directory selection (and takes precedence over `useCacheDir`). On Desktop, this overrides the default temporary directory (`getTemporaryDirectory()` on macOS/Windows, `<applicationSupport>/tmp` on Linux).
+* `(Config.tempFilePath, false)`, `(Config.tempFilePath, null)`, `(Config.tempFilePath, '')`, or `(Config.tempFilePath, Config.never)` resets the configuration to use the default temporary location.
+
+## [Desktop] Mutual TLS (mTLS) client certificate authentication
+* `(Config.mTLS, MTLSConfig mtlsConfig)` configures client certificate authentication for HTTPS connections on desktop platforms. `MTLSConfig` accepts client certificate and private key files (via `certificatePath` and `privateKeyPath`) or raw bytes (`certificateBytes` and `privateKeyBytes`), an optional key `password`, optional custom trusted server / CA certificates (`serverCertificatePath` or `serverCertificateBytes`), `withTrustedRoots` (bool, defaults to `true`; set to `false` to trust only your custom server CA certificate), and an optional `host` filter (e.g. `'api.example.com'`). If `host` is omitted or null, the configuration applies globally.
+* `(Config.mTLS, MTLSConfig(host: 'api.example.com'))` resets mTLS configuration for a specific host.
+* `(Config.mTLS, false)` or `(Config.mTLS, null)` resets all mTLS configurations.
+
+## [Android] Run task in foreground
+Removes the 9-minute timeout and may improve chances of a task surviving in the background.
+
+For a task to run in foreground it _must_ have a `running` notification configured, otherwise it will execute normally regardless of this setting. If targeting API 34 or greater, you must also add to your `AndroidManifest.xml` a permission declaration `<uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />` and the foreground service type definition (under the `application` element):
+```xml
+<service
+  android:name="androidx.work.impl.foreground.SystemForegroundService"
+  android:foregroundServiceType="dataSync"
+  tools:node="merge" />
+```
+
+* `(Config.runInForeground, bool activate)` or `(Config.runInForeground, Config.always)` or `(Config.runInForeground, Config.never)` activates or de-activates foreground mode for all tasks.
+* `(Config.runInForegroundIfFileLargerThan, int fileSize)` activates foreground mode for downloads/uploads that exceed this file size, expressed in MB.
+
+## [Android] Use external storage
+
+Either your app runs in default (internal storage) mode, or in external storage. You cannot switch between internal and external, as the directory structure that - for example - `BaseDirectory.applicationDocuments` refers to is different in each mode
+
+* `(Config.useExternalStorage, String whenToUse)` with values 'never' or 'always'. Default is `Config.never`. See [here](#android-external-storage) for important details
+
+## [iOS] Localization
+* `(Config.localize, Map<String, String> translation)` localizes the words 'Cancel', 'Pause' and 'Resume' as used in notifications, presented as a map (iOS only, see docs for Android notifications)
+
+## [iOS] Exclude downloaded file from iCloud backup
+* `(Config.excludeFromCloudBackup, bool exclude)` or `(Config.excludeFromCloudBackup, Config.always)` or `(Config.excludeFromCloudBackup, Config.never)` 
 
 On Android and iOS, most configurations are stored in native 'shared preferences' to ensure that background tasks have access to the configuration. This means that configuration persists across application restarts, and this can lead to some surprising results. For example, if during testing you set a proxy and then remove that configuration line, the proxy configuration is not removed from persistent storage on your test device. You need to explicitly set `('proxy', false)` to remove the stored configuration on that device.
 

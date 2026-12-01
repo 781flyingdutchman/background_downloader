@@ -6,10 +6,12 @@ import android.app.ForegroundServiceStartNotAllowedException
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.job.JobService
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
 import android.os.Build
 import android.os.Bundle
@@ -18,6 +20,7 @@ import androidx.annotation.Keep
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationCompat.Builder
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.edit
 import androidx.work.Data
 import androidx.work.ForegroundInfo
 import androidx.work.OneTimeWorkRequestBuilder
@@ -35,6 +38,8 @@ import kotlinx.serialization.InternalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.encodeToString
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
@@ -130,13 +135,13 @@ class GroupNotification(
             notificationType == NotificationType.running
         }.keys
 
-    /** Int representing this group's state. If this number
+    /** Triple representing this group's state. If this value
      * does not change, the group state did not change.
      *
-     * State is determined by the number of finished notifications
-     * and the number of total notifications
+     * State is determined by the number of total, finished,
+     * and failed notifications
      */
-    private val groupState get() = 1000 * numTotal + numFinished
+    private val groupState get() = Triple(numTotal, numFinished, numFailed)
 
     /** Update a [task] and [notificationType] to this group,
      * and return True if this led to change in [groupState]
@@ -186,6 +191,7 @@ class NotificationReceiver : BroadcastReceiver() {
         const val keyNotificationType =
             "com.bbflight.background_downloader.notificationType" // ordinal of enum
         const val keyNotificationId = "com.bbflight.background_downloader.notificationId"
+        const val keyTapToken = "com.bbflight.background_downloader.tapToken"
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -270,7 +276,7 @@ class NotificationReceiver : BroadcastReceiver() {
                                 notificationConfigJsonString
                             )
                         } catch (e: Exception) {
-                            if (Build.VERSION.SDK_INT > Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
                                 // If resume button is clicked when app is in background,
                                 // bring app to foreground before attempting resume.
                                 val launchIntent =
@@ -404,47 +410,7 @@ object NotificationService {
                 delay(MIN_NOTIFICATION_INTERVAL_MS - timeSinceLastNotification)
             }
             val notificationData = mutex.withLock {
-                if (pendingNotifications.isEmpty()) {
-                    return@withLock null
-                }
-                var candidate = pendingNotifications.removeFirst()
-                // if the candidate is a progress update, check if there are more
-                // progress updates for the same notificationId in the queue
-                // and if so, use the last one
-                if (candidate.notificationType == NotificationType.running) {
-                    val iterator = pendingNotifications.iterator()
-                    while (iterator.hasNext()) {
-                        val next = iterator.next()
-                        if (next.taskWorker.notificationId == candidate.taskWorker.notificationId) {
-                            if (next.notificationType == NotificationType.running) {
-                                // Found a newer progress update, supersede the current candidate
-                                candidate = next
-                                iterator.remove()
-                            } else if (next.notificationType == null && next.builder == null) {
-                                // Found a removal for this notification, supersede candidate and remove
-                                candidate = next
-                                iterator.remove()
-                                break
-                            } else {
-                                // Found a non-running update (barrier), stop looking for this task
-                                break
-                            }
-                        }
-                    }
-                }
-                if (candidate.notificationType == null && candidate.builder == null) {
-                    // Deduplicate subsequent removals for the same notificationId
-                    val iterator = pendingNotifications.iterator()
-                    while (iterator.hasNext()) {
-                        val next = iterator.next()
-                        if (next.taskWorker.notificationId == candidate.taskWorker.notificationId &&
-                            next.notificationType == null && next.builder == null
-                        ) {
-                            iterator.remove()
-                        }
-                    }
-                }
-                candidate
+                dequeueNextNotificationLocked(pendingNotifications)
             }
             if (notificationData != null) {
                 processNotificationData(notificationData)
@@ -453,6 +419,68 @@ object NotificationService {
                 break
             }
         }
+    }
+
+    /**
+     * Pops the next [NotificationData] from [queue], collapsing subsequent updates
+     * when appropriate while preserving distinct foreground/UIDT workers.
+     *
+     * Must be called while holding [mutex].
+     */
+    internal fun dequeueNextNotificationLocked(
+        queue: java.util.ArrayDeque<NotificationData>
+    ): NotificationData? {
+        if (queue.isEmpty()) {
+            return null
+        }
+        var candidate = queue.removeFirst()
+        // if the candidate is a progress update, check if there are more
+        // progress updates for the same notificationId in the queue
+        // and if so, use the last one
+        if (candidate.notificationType == NotificationType.running) {
+            val iterator = queue.iterator()
+            while (iterator.hasNext()) {
+                val next = iterator.next()
+                if (next.taskWorker.notificationId == candidate.taskWorker.notificationId) {
+                    val canCollapseAcrossWorkers =
+                        next.taskWorker === candidate.taskWorker ||
+                            (!candidate.taskWorker.runInForeground && !next.taskWorker.runInForeground)
+                    if (next.notificationType == NotificationType.running) {
+                        // Only collapse updates from the same worker (or non-foreground workers),
+                        // so foreground/UIDT jobs sharing a group notificationId never lose their
+                        // required setForegroundNotification call.
+                        if (canCollapseAcrossWorkers) {
+                            // Found a newer progress update, supersede the current candidate
+                            candidate = next
+                            iterator.remove()
+                        }
+                    } else if (next.notificationType == null && next.builder == null) {
+                        // Found a removal for this notification, supersede candidate and remove
+                        if (canCollapseAcrossWorkers) {
+                            candidate = next
+                            iterator.remove()
+                            break
+                        }
+                    } else if (canCollapseAcrossWorkers) {
+                        // Found a non-running update (barrier), stop looking for this task
+                        break
+                    }
+                }
+            }
+        }
+        if (candidate.notificationType == null && candidate.builder == null) {
+            // Deduplicate subsequent removals for the same notificationId
+            val iterator = queue.iterator()
+            while (iterator.hasNext()) {
+                val next = iterator.next()
+                if (next.taskWorker.notificationId == candidate.taskWorker.notificationId &&
+                    next.notificationType == null && next.builder == null
+                ) {
+                    iterator.remove()
+                }
+            }
+        }
+        return candidate
     }
 
     /**
@@ -506,9 +534,10 @@ object NotificationService {
         progress: Double = 2.0,
         timeRemaining: Long = -1000
     ) {
+        val notificationConfig = taskWorker.notificationConfig ?: return
         val notificationType = notificationTypeForTaskStatus(taskStatus)
-        val groupNotificationId = taskWorker.notificationConfig?.groupNotificationId
-        if (groupNotificationId?.isNotEmpty() == true) {
+        val groupNotificationId = notificationConfig.groupNotificationId
+        if (groupNotificationId.isNotEmpty()) {
             if (progress == 2.0 && timeRemaining == -1000L) {
                 // filter out progress updates, as they are irrelevant for group notifications
                 updateGroupNotification(taskWorker, groupNotificationId, notificationType)
@@ -660,6 +689,9 @@ object NotificationService {
                     ).setPriority(NotificationCompat.PRIORITY_LOW).setSmallIcon(iconDrawable)
                         .setShowWhen(isFinished)
                         .setSilent(appIsInForeground())
+                    if (!isFinished) {
+                        builder.setOnlyAlertOnce(true)
+                    }
                     // title and body interpolation of tokens
                     val progress = groupNotification.progress
                     val numTotal = groupNotification.numTotal
@@ -862,17 +894,19 @@ object NotificationService {
             taskWorker.appContext.packageName
         )
         if (tapIntent != null) {
+            val tapToken = NotificationTapStore.register(
+                context = taskWorker.appContext,
+                notificationId = taskWorker.notificationId,
+                taskJson = taskJsonString,
+                notificationConfigJson = taskWorker.notificationConfigJsonString,
+                notificationTypeOrdinal = notificationType.ordinal
+            )
             tapIntent.apply {
                 setPackage(null)
                 action = NotificationReceiver.actionTap
                 addCategory(Intent.CATEGORY_LAUNCHER)
                 addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                putExtra(NotificationReceiver.keyTask, taskJsonString)
-                putExtra(
-                    NotificationReceiver.keyNotificationConfig,
-                    taskWorker.notificationConfigJsonString
-                )
-                putExtra(NotificationReceiver.keyNotificationType, notificationType.ordinal)
+                putExtra(NotificationReceiver.keyTapToken, tapToken)
                 putExtra(NotificationReceiver.keyNotificationId, taskWorker.notificationId)
             }
             val tapPendingIntent: PendingIntent = PendingIntent.getActivity(
@@ -943,23 +977,33 @@ object NotificationService {
             }
             val androidNotification = builder.build()
             if (taskWorker.runInForeground) {
-                if (notificationType == NotificationType.running && taskWorker.isActive) {
-                    try {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                            taskWorker.setForegroundNotification(
-                                taskWorker.notificationId,
-                                androidNotification,
-                                FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                            )
-                        } else {
-                            taskWorker.setForegroundNotification(
-                                taskWorker.notificationId, androidNotification, 0
-                            )
+                if (notificationType == NotificationType.running) {
+                    if (taskWorker.isActive) {
+                        try {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                taskWorker.setForegroundNotification(
+                                    taskWorker.notificationId,
+                                    androidNotification,
+                                    FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                                )
+                            } else {
+                                taskWorker.setForegroundNotification(
+                                    taskWorker.notificationId, androidNotification, 0
+                                )
+                            }
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Could not set foreground notification: ${e.message}")
+                            taskWorker.runInForeground = false
+                            notify(taskWorker.notificationId, androidNotification)
                         }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Could not set foreground notification: ${e.message}")
-                        taskWorker.runInForeground = false
-                        notify(taskWorker.notificationId, androidNotification)
+                    } else {
+                        val groupId = taskWorker.notificationConfig?.groupNotificationId
+                        val groupStillRunning = !groupId.isNullOrEmpty() &&
+                            !removedNotificationIds.contains(taskWorker.notificationId) &&
+                            mutex.withLock { groupNotifications[groupId]?.isFinished == false }
+                        if (groupStillRunning) {
+                            notify(taskWorker.notificationId, androidNotification)
+                        }
                     }
                 } else {
                     // to prevent the 'not running' notification getting killed as the foreground
@@ -1030,21 +1074,16 @@ object NotificationService {
         }
     }
 
-    // RegExes for token replacement
-    private val displayNameRegEx = Regex("""\{displayName\}""", RegexOption.IGNORE_CASE)
-    private val fileNameRegEx = Regex("""\{filename\}""", RegexOption.IGNORE_CASE)
-    private val progressRegEx = Regex("""\{progress\}""", RegexOption.IGNORE_CASE)
-    private val networkSpeedRegEx = Regex("""\{networkSpeed\}""", RegexOption.IGNORE_CASE)
-    private val timeRemainingRegEx = Regex("""\{timeRemaining\}""", RegexOption.IGNORE_CASE)
-    private val metaDataRegEx = Regex("""\{metadata\}""", RegexOption.IGNORE_CASE)
-    private val numFinishedRegEx = Regex("""\{numFinished\}""", RegexOption.IGNORE_CASE)
-    private val numFailedRegEx = Regex("""\{numFailed\}""", RegexOption.IGNORE_CASE)
-    private val numTotalRegEx = Regex("""\{numTotal\}""", RegexOption.IGNORE_CASE)
+    // Single-pass token regex so untrusted {filename} values cannot trigger secondary {metadata} expansion
+    private val notificationTokenRegEx = Regex(
+        """\{(displayName|filename|metadata|progress|networkSpeed|timeRemaining|numFinished|numFailed|numTotal)\}""",
+        RegexOption.IGNORE_CASE
+    )
 
 
     /**
      * Replace special tokens {displayName}, {filename}, {metadata}, {progress}, {networkSpeed},
-     * {timeRemaining}, {numFinished} and {numTotal} with their respective values.
+     * {timeRemaining}, {numFinished} and {numTotal} with their respective values in a single pass.
      */
     internal fun replaceTokens(
         input: String,
@@ -1059,54 +1098,42 @@ object NotificationService {
     ): String {
         val (unpackedFilename, _) = UriUtils.unpack(task.filename)
         val safeFilename = unpackedFilename ?: task.filename
-
-        // filename and metadata
-        val output = displayNameRegEx.replace(
-            fileNameRegEx.replace(
-                metaDataRegEx.replace(
-                    input, escapeReplacement(task.metaData)
-
-                ), escapeReplacement(safeFilename)
-            ), escapeReplacement(task.displayName)
-        )
-
-        // progress
         val progressString =
             if (progress in 0.0..1.0) (progress * 100).roundToInt().toString() + "%"
             else ""
-        val output2 = progressRegEx.replace(output, progressString)
-        // download speed
         val networkSpeedString =
-            if (networkSpeed <= 0.0 || !networkSpeed.isFinite()) "-- MB/s" else if (networkSpeed > 1) "${networkSpeed.roundToInt()} MB/s" else "${(networkSpeed * 1000).roundToInt()} kB/s"
-        val output3 = networkSpeedRegEx.replace(output2, networkSpeedString)
-        // time remaining
-        var output4 = output3
-        if (timeRemaining != null) {
+            if (networkSpeed <= 0.0 || !networkSpeed.isFinite()) "-- MB/s"
+            else if (networkSpeed > 1) "${networkSpeed.roundToInt()} MB/s"
+            else "${(networkSpeed * 1000).roundToInt()} kB/s"
+        val timeRemainingString: String? = if (timeRemaining != null) {
             val hours = timeRemaining.div(3600000L)
             val minutes = (timeRemaining.mod(3600000L)).div(60000L)
             val seconds = (timeRemaining.mod(60000L)).div(1000L)
-            val timeRemainingString =
-                if (timeRemaining < 0) "--:--" else if (hours > 0) String.format(
-                    Locale.US,
-                    "%02d:%02d:%02d", hours, minutes, seconds
-                ) else String.format(
-                    Locale.US,
-                    "%02d:%02d", minutes, seconds
-                )
-            output4 = timeRemainingRegEx.replace(output3, timeRemainingString)
+            if (timeRemaining < 0) "--:--"
+            else if (hours > 0) String.format(Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
+            else String.format(Locale.US, "%02d:%02d", minutes, seconds)
+        } else {
+            null
         }
         val effectiveNumTotal = numTotal ?: groupNotification?.numTotal
         val effectiveNumFinished = numFinished ?: groupNotification?.numFinished
         val effectiveNumFailed = numFailed ?: groupNotification?.numFailed
-        return if (effectiveNumTotal != null && effectiveNumFinished != null && effectiveNumFailed != null) {
-            numFailedRegEx.replace(
-                numFinishedRegEx.replace(
-                    numTotalRegEx.replace(output4, "$effectiveNumTotal"),
-                    "$effectiveNumFinished"
-                ), "$effectiveNumFailed"
-            )
-        } else {
-            output4
+        val hasGroupCounts =
+            effectiveNumTotal != null && effectiveNumFinished != null && effectiveNumFailed != null
+
+        return notificationTokenRegEx.replace(input) { match ->
+            when (match.groupValues[1].lowercase(Locale.ROOT)) {
+                "displayname" -> task.displayName
+                "filename" -> safeFilename
+                "metadata" -> task.metaData
+                "progress" -> progressString
+                "networkspeed" -> networkSpeedString
+                "timeremaining" -> timeRemainingString ?: match.value
+                "numfinished" -> if (hasGroupCounts) "$effectiveNumFinished" else match.value
+                "numfailed" -> if (hasGroupCounts) "$effectiveNumFailed" else match.value
+                "numtotal" -> if (hasGroupCounts) "$effectiveNumTotal" else match.value
+                else -> match.value
+            }
         }
     }
 
@@ -1129,22 +1156,139 @@ object NotificationService {
         notificationType: NotificationType? = null,
         builder: Builder? = null
     ) {
+        if (enqueueNotificationLocked(
+                pendingNotifications,
+                removedNotificationIds,
+                taskWorker,
+                notificationType,
+                builder
+            )
+        ) {
+            queue.trySend(Unit)
+        }
+    }
+
+    internal fun enqueueNotificationLocked(
+        pendingQueue: java.util.ArrayDeque<NotificationData>,
+        removedIds: MutableSet<Int>,
+        taskWorker: TaskJobContext,
+        notificationType: NotificationType? = null,
+        builder: Builder? = null,
+        sdkInt: Int = Build.VERSION.SDK_INT
+    ): Boolean {
         if (taskWorker.notificationId != 0) {
             if (notificationType != null && builder != null) {
-                removedNotificationIds.remove(taskWorker.notificationId)
+                removedIds.remove(taskWorker.notificationId)
+                if (taskWorker is UIDTNotificationTarget &&
+                    notificationType != NotificationType.running &&
+                    sdkInt >= 34
+                ) {
+                    taskWorker.pendingTerminalNotification = PendingTerminalNotification(
+                        taskWorker.notificationId,
+                        notificationType,
+                        builder
+                    )
+                    val iterator = pendingQueue.iterator()
+                    while (iterator.hasNext()) {
+                        if (iterator.next().taskWorker === taskWorker) {
+                            iterator.remove()
+                        }
+                    }
+                    return false
+                }
             } else {
-                removedNotificationIds.add(taskWorker.notificationId)
+                removedIds.add(taskWorker.notificationId)
+                if (taskWorker is UIDTNotificationTarget) {
+                    taskWorker.pendingTerminalNotification = null
+                }
             }
         }
-        pendingNotifications.add(NotificationData(taskWorker, notificationType, builder))
-        queue.trySend(Unit)
+        pendingQueue.add(NotificationData(taskWorker, notificationType, builder))
+        return true
+    }
+
+    internal fun finalizeUIDTJobNotificationLocked(
+        pendingQueue: java.util.ArrayDeque<NotificationData>,
+        removedIds: MutableSet<Int>,
+        target: UIDTNotificationTarget,
+        buildNotification: (Builder) -> android.app.Notification,
+        detachPolicy: Int = JobService.JOB_END_NOTIFICATION_POLICY_DETACH
+    ): UIDTFinishResult {
+        target.isFinishing = true
+        val notificationId = target.notificationId
+        if (notificationId == 0) {
+            return UIDTFinishResult(enqueueFallback = false, shouldRemoveTapStore = false)
+        }
+
+        val terminal = target.pendingTerminalNotification
+        target.pendingTerminalNotification = null
+        if (terminal != null) {
+            val iterator = pendingQueue.iterator()
+            while (iterator.hasNext()) {
+                if (iterator.next().taskWorker === target) {
+                    iterator.remove()
+                }
+            }
+            val updated = target.setFinalNotification(
+                terminal.notificationId,
+                buildNotification(terminal.builder),
+                detachPolicy
+            )
+            if (!updated) {
+                pendingQueue.add(
+                    NotificationData(target, terminal.notificationType, terminal.builder)
+                )
+                return UIDTFinishResult(enqueueFallback = true, shouldRemoveTapStore = false)
+            }
+            return UIDTFinishResult(enqueueFallback = false, shouldRemoveTapStore = false)
+        }
+
+        if (removedIds.contains(notificationId)) {
+            val iterator = pendingQueue.iterator()
+            while (iterator.hasNext()) {
+                val next = iterator.next()
+                if (next.notificationType == NotificationType.running &&
+                    next.taskWorker.notificationId == notificationId
+                ) {
+                    iterator.remove()
+                }
+            }
+            target.markNotificationForRemovalOnJobEnd(notificationId)
+            return UIDTFinishResult(enqueueFallback = false, shouldRemoveTapStore = true)
+        }
+
+        return UIDTFinishResult(enqueueFallback = false, shouldRemoveTapStore = false)
+    }
+
+    /**
+     * Finalize a UIDT job's notification before [JobService.jobFinished] is called so
+     * `system_server` removes or detaches the final notification atomically even if
+     * the app process is killed immediately after `jobFinished` (e.g. swiped from Recents).
+     */
+    internal suspend fun beforeUIDTJobFinished(jobContext: UIDTJobService.UIDTJobContext) {
+        jobContext.isFinishing = true
+        val notificationId = jobContext.notificationId
+        val result = mutex.withLock {
+            finalizeUIDTJobNotificationLocked(
+                pendingQueue = pendingNotifications,
+                removedIds = removedNotificationIds,
+                target = jobContext,
+                buildNotification = { it.build() }
+            )
+        }
+        if (result.enqueueFallback) {
+            queue.trySend(Unit)
+        }
+        if (result.shouldRemoveTapStore && notificationId != 0) {
+            NotificationTapStore.remove(jobContext.appContext, notificationId)
+        }
     }
 
     /**
      * Cancel a notification that was marked for removal while a UIDT job owned it,
      * once [JobService.jobFinished] has detached the notification from the job
      */
-    fun onUIDTJobFinished(jobContext: UIDTJobService.UIDTJobContext) {
+    internal fun onUIDTJobFinished(jobContext: UIDTJobService.UIDTJobContext) {
         val notificationId = jobContext.notificationId
         if (notificationId != 0 && removedNotificationIds.contains(notificationId)) {
             scope.launch {
@@ -1153,6 +1297,7 @@ object NotificationService {
                 delay(200)
                 if (removedNotificationIds.remove(notificationId)) {
                     NotificationManagerCompat.from(jobContext.appContext).cancel(notificationId)
+                    NotificationTapStore.remove(jobContext.appContext, notificationId)
                 }
             }
         }
@@ -1170,8 +1315,15 @@ object NotificationService {
             )
         } else {
             // remove the notification
-            with(NotificationManagerCompat.from(notificationData.taskWorker.appContext)) {
-                cancel(notificationData.taskWorker.notificationId)
+            val notificationId = notificationData.taskWorker.notificationId
+            if (notificationId != 0) {
+                with(NotificationManagerCompat.from(notificationData.taskWorker.appContext)) {
+                    cancel(notificationId)
+                }
+                NotificationTapStore.remove(
+                    notificationData.taskWorker.appContext,
+                    notificationId
+                )
             }
         }
     }
@@ -1196,3 +1348,273 @@ data class NotificationData(
     val notificationType: NotificationType?,
     val builder: Builder?
 )
+
+internal data class PendingTerminalNotification(
+    val notificationId: Int,
+    val notificationType: NotificationType,
+    val builder: Builder
+)
+
+internal interface UIDTNotificationTarget : TaskJobContext {
+    var isFinishing: Boolean
+    var pendingTerminalNotification: PendingTerminalNotification?
+    fun markNotificationForRemovalOnJobEnd(notificationId: Int): Boolean
+    fun setFinalNotification(
+        notificationId: Int,
+        notification: android.app.Notification,
+        jobEndNotificationPolicy: Int
+    ): Boolean
+}
+
+internal data class UIDTFinishResult(
+    val enqueueFallback: Boolean,
+    val shouldRemoveTapStore: Boolean
+)
+
+/**
+ * Persisted payload associated with a posted notification tap action
+ */
+@OptIn(InternalSerializationApi::class)
+@Serializable
+internal data class StoredNotificationTap(
+    val token: String,
+    val taskJson: String,
+    val notificationConfigJson: String?,
+    val notificationTypeOrdinal: Int,
+    val notificationId: Int,
+    val createdAtMillis: Long
+)
+
+internal interface TapBackingStore {
+    fun get(key: String): String?
+    fun put(key: String, value: String)
+    fun remove(key: String)
+    fun getAllKeys(): Set<String>
+    fun size(): Int
+}
+
+internal class SharedPreferencesTapBackingStore(
+    private val prefs: SharedPreferences
+) : TapBackingStore {
+    override fun get(key: String): String? = prefs.getString(key, null)
+
+    override fun put(key: String, value: String) {
+        prefs.edit { putString(key, value) }
+    }
+
+    override fun remove(key: String) {
+        prefs.edit { remove(key) }
+    }
+
+    override fun getAllKeys(): Set<String> = prefs.all.keys.toSet()
+
+    override fun size(): Int = prefs.all.size
+}
+
+/**
+ * Stores pending notification tap payloads locally keyed by notification ID and token
+ */
+internal class NotificationTapStoreEngine(
+    private val store: TapBackingStore,
+    private val clock: () -> Long = System::currentTimeMillis
+) {
+    companion object {
+        private const val KEY_PREFIX = "tap_"
+        private const val TOKEN_BYTE_LENGTH = 32
+        private const val MAX_ENTRIES_BEFORE_PRUNE = 50
+        internal const val PRUNE_GRACE_MILLIS = 60_000L
+        private val HEX_CHARS = "0123456789abcdef".toCharArray()
+    }
+
+    private val lock = Any()
+    private val secureRandom = SecureRandom()
+    private val cache = HashMap<Int, StoredNotificationTap>()
+
+    fun register(
+        notificationId: Int,
+        taskJson: String,
+        notificationConfigJson: String?,
+        notificationTypeOrdinal: Int,
+        activeNotificationIds: (() -> Set<Int>?)? = null
+    ): String {
+        synchronized(lock) {
+            val existing = loadEntryLocked(notificationId)
+            if (existing != null &&
+                existing.taskJson == taskJson &&
+                existing.notificationConfigJson == notificationConfigJson &&
+                existing.notificationTypeOrdinal == notificationTypeOrdinal
+            ) {
+                return existing.token
+            }
+            val token = generateToken()
+            val entry = StoredNotificationTap(
+                token = token,
+                taskJson = taskJson,
+                notificationConfigJson = notificationConfigJson,
+                notificationTypeOrdinal = notificationTypeOrdinal,
+                notificationId = notificationId,
+                createdAtMillis = clock()
+            )
+            cache[notificationId] = entry
+            store.put(keyFor(notificationId), bdJson.encodeToString(entry))
+            if (store.size() > MAX_ENTRIES_BEFORE_PRUNE && activeNotificationIds != null) {
+                pruneLocked(activeNotificationIds())
+            }
+            return token
+        }
+    }
+
+    fun resolve(
+        notificationId: Int,
+        token: String?,
+        consumeIfTerminal: Boolean = true
+    ): StoredNotificationTap? {
+        if (token.isNullOrEmpty()) {
+            return null
+        }
+        synchronized(lock) {
+            val entry = loadEntryLocked(notificationId) ?: return null
+            val matches = MessageDigest.isEqual(
+                entry.token.toByteArray(Charsets.UTF_8),
+                token.toByteArray(Charsets.UTF_8)
+            )
+            if (!matches) {
+                return null
+            }
+            if (consumeIfTerminal && isTerminalType(entry.notificationTypeOrdinal)) {
+                removeLocked(notificationId)
+            }
+            return entry
+        }
+    }
+
+    fun remove(notificationId: Int) {
+        synchronized(lock) {
+            removeLocked(notificationId)
+        }
+    }
+
+    fun prune(activeNotificationIds: Set<Int>?) {
+        synchronized(lock) {
+            pruneLocked(activeNotificationIds)
+        }
+    }
+
+    private fun loadEntryLocked(notificationId: Int): StoredNotificationTap? {
+        cache[notificationId]?.let { return it }
+        val key = keyFor(notificationId)
+        val raw = store.get(key) ?: return null
+        return try {
+            val decoded = bdJson.decodeFromString<StoredNotificationTap>(raw)
+            cache[notificationId] = decoded
+            decoded
+        } catch (_: Exception) {
+            store.remove(key)
+            null
+        }
+    }
+
+    private fun removeLocked(notificationId: Int) {
+        cache.remove(notificationId)
+        store.remove(keyFor(notificationId))
+    }
+
+    private fun pruneLocked(activeNotificationIds: Set<Int>?) {
+        if (activeNotificationIds == null) {
+            return
+        }
+        val now = clock()
+        for (key in store.getAllKeys().toList()) {
+            if (!key.startsWith(KEY_PREFIX)) {
+                continue
+            }
+            val id = key.removePrefix(KEY_PREFIX).toIntOrNull()
+            if (id == null) {
+                store.remove(key)
+                continue
+            }
+            val entry = loadEntryLocked(id)
+            if (entry == null) {
+                cache.remove(id)
+                continue
+            }
+            if (id !in activeNotificationIds && (now - entry.createdAtMillis) > PRUNE_GRACE_MILLIS) {
+                removeLocked(id)
+            }
+        }
+    }
+
+    private fun isTerminalType(notificationTypeOrdinal: Int): Boolean {
+        return notificationTypeOrdinal == NotificationType.complete.ordinal ||
+            notificationTypeOrdinal == NotificationType.error.ordinal
+    }
+
+    private fun keyFor(notificationId: Int): String = "$KEY_PREFIX$notificationId"
+
+    private fun generateToken(): String {
+        val bytes = ByteArray(TOKEN_BYTE_LENGTH)
+        secureRandom.nextBytes(bytes)
+        val chars = CharArray(bytes.size * 2)
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            chars[i * 2] = HEX_CHARS[v ushr 4]
+            chars[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+        }
+        return String(chars)
+    }
+}
+
+internal object NotificationTapStore {
+    private const val PREFS_NAME = "com.bbflight.background_downloader.notification_taps"
+
+    @Volatile
+    private var engine: NotificationTapStoreEngine? = null
+
+    private fun getEngine(context: Context): NotificationTapStoreEngine {
+        return engine ?: synchronized(this) {
+            engine ?: NotificationTapStoreEngine(
+                SharedPreferencesTapBackingStore(
+                    context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                )
+            ).also { engine = it }
+        }
+    }
+
+    fun register(
+        context: Context,
+        notificationId: Int,
+        taskJson: String,
+        notificationConfigJson: String?,
+        notificationTypeOrdinal: Int
+    ): String {
+        return getEngine(context).register(
+            notificationId = notificationId,
+            taskJson = taskJson,
+            notificationConfigJson = notificationConfigJson,
+            notificationTypeOrdinal = notificationTypeOrdinal,
+            activeNotificationIds = { getActiveNotificationIds(context) }
+        )
+    }
+
+    fun resolve(context: Context, notificationId: Int, token: String?): StoredNotificationTap? {
+        return getEngine(context).resolve(notificationId, token)
+    }
+
+    fun remove(context: Context, notificationId: Int) {
+        getEngine(context).remove(notificationId)
+    }
+
+    fun prune(context: Context) {
+        getEngine(context).prune(getActiveNotificationIds(context))
+    }
+
+    private fun getActiveNotificationIds(context: Context): Set<Int>? {
+        return try {
+            val manager = context.applicationContext
+                .getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            manager?.activeNotifications?.map { it.id }?.toSet()
+        } catch (_: Exception) {
+            null
+        }
+    }
+}

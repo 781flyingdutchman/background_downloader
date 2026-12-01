@@ -10,21 +10,29 @@ import 'package:path/path.dart' as p;
 import '../exceptions.dart';
 import '../models.dart';
 import '../task.dart';
+import '../utils.dart';
 import 'desktop_downloader.dart';
 import 'isolate.dart';
 
-const boundary = '-----background_downloader-akjhfw281onqciyhnIk';
 const lineFeed = '\r\n';
 
 /// Do the binary or multi-part upload task
 ///
 /// Sends updates via the [sendPort] and can be commanded to cancel via
 /// the [messagesToIsolate] queue
-Future<void> doUploadTask(UploadTask task, SendPort sendPort) async {
+Future<void> doUploadTask(
+  UploadTask task,
+  SendPort sendPort, {
+  Duration requestTimeout = const Duration(seconds: 60),
+}) async {
+  if (isCanceled) {
+    await processStatusUpdateInIsolate(task, TaskStatus.canceled, sendPort);
+    return;
+  }
   final (updatedTask, resultStatus) = task.post == 'binary'
-      ? await binaryUpload(task, sendPort)
-      : await multipartUpload(task, sendPort);
-  processStatusUpdateInIsolate(updatedTask, resultStatus, sendPort);
+      ? await binaryUpload(task, sendPort, requestTimeout: requestTimeout)
+      : await multipartUpload(task, sendPort, requestTimeout: requestTimeout);
+  await processStatusUpdateInIsolate(updatedTask, resultStatus, sendPort);
 }
 
 /// Do the binary upload and return the TaskStatus
@@ -42,8 +50,9 @@ Future<void> doUploadTask(UploadTask task, SendPort sendPort) async {
 /// the [messagesToIsolate] queue
 Future<(Task, TaskStatus)> binaryUpload(
   UploadTask task,
-  SendPort sendPort,
-) async {
+  SendPort sendPort, {
+  Duration requestTimeout = const Duration(seconds: 60),
+}) async {
   final filePath = await task.filePath();
   final inFile = File(filePath);
   if (!inFile.existsSync()) {
@@ -72,6 +81,13 @@ Future<(Task, TaskStatus)> binaryUpload(
         if (match.group(2)!.isNotEmpty) {
           end = int.parse(match.group(2)!);
         }
+        if (start < 0 || start > end || end >= fileSize) {
+          final message =
+              'Range header $rangeHeader out of bounds for fileSize $fileSize';
+          logError(task, message);
+          taskException = TaskException(message);
+          return (task, TaskStatus.failed);
+        }
       } else {
         final message = 'Invalid Range header $rangeHeader';
         logError(task, message);
@@ -94,61 +110,102 @@ Future<(Task, TaskStatus)> binaryUpload(
     request.maxRedirects = defaultMaxRedirects;
     request.headers.addAll(task.headers);
     request.contentLength = contentLength;
-    request.headers['Content-Type'] = task.mimeType;
+    final cleanMimeType = sanitizeHeaderValue(task.mimeType);
+    request.headers['Content-Type'] = cleanMimeType.isEmpty
+        ? 'application/octet-stream'
+        : cleanMimeType;
     final taskContentDisposition =
         task.headers['Content-Disposition'] ??
         task.headers['content-disposition'];
     if (taskContentDisposition != '') {
-      request.headers['Content-Disposition'] =
-          taskContentDisposition ??
-          'attachment; filename="${Uri.encodeComponent(task.filename)}"';
+      request.headers['Content-Disposition'] = taskContentDisposition != null
+          ? sanitizeHeaderValue(taskContentDisposition)
+          : 'attachment; filename="${Uri.encodeComponent(task.filename)}"';
     } else {
       request.headers.remove('Content-Disposition');
+      request.headers.remove('content-disposition');
     }
     request.persistentConnection = false;
     // initiate the request and handle completion async
-    final requestCompleter = Completer();
+    final requestCompleter = Completer<void>();
+    final earlyFailureCompleter = Completer<TaskStatus>();
+    Object? responseError;
+    String? responseReasonPhrase;
     var transferBytesResult = TaskStatus.failed;
-    client.send(request).then((response) async {
-      // request completed, so send status update and finish
-      resultStatus =
-          transferBytesResult == TaskStatus.complete &&
-              !okResponses.contains(response.statusCode)
-          ? TaskStatus.failed
-          : transferBytesResult;
-      responseBody = await responseContent(response);
-      responseHeaders = response.headers;
-      responseStatusCode = response.statusCode;
-      taskException ??= TaskHttpException(
-        responseBody?.isNotEmpty == true
-            ? responseBody!
-            : response.reasonPhrase ?? 'Invalid HTTP response',
-        response.statusCode,
-      );
-      if (response.statusCode == 404) {
-        resultStatus = TaskStatus.notFound;
-      }
-      requestCompleter.complete();
-    });
-    // send the bytes to the request sink
+    client
+        .send(request)
+        .then((response) async {
+          responseBody = await responseContent(
+            response,
+            timeout: requestTimeout,
+            maxBytes: okResponses.contains(response.statusCode)
+                ? DesktopDownloader.maxResponseBodyBytes
+                : DesktopDownloader.maxErrorBodyBytes,
+          );
+          responseHeaders = response.headers;
+          responseStatusCode = response.statusCode;
+          responseReasonPhrase = response.reasonPhrase;
+          if (!okResponses.contains(response.statusCode) &&
+              !earlyFailureCompleter.isCompleted) {
+            earlyFailureCompleter.complete(
+              response.statusCode == 404
+                  ? TaskStatus.notFound
+                  : TaskStatus.failed,
+            );
+          }
+          if (!requestCompleter.isCompleted) {
+            requestCompleter.complete();
+          }
+        })
+        .catchError((Object e) {
+          responseError = e;
+          if (!earlyFailureCompleter.isCompleted) {
+            earlyFailureCompleter.complete(TaskStatus.failed);
+          }
+          if (!requestCompleter.isCompleted) {
+            requestCompleter.complete();
+          }
+        });
+    // send the bytes to the request sink (aborting immediately if client.send fails or returns an error status)
     final inStream = inFile.openRead(start, end + 1);
-    transferBytesResult = await transferBytes(
-      inStream,
-      request.sink,
-      fileSize,
-      task,
-      sendPort,
-    );
-    request.sink.close(); // triggers request completion, handled above
+    transferBytesResult = await Future.any([
+      transferBytes(
+        inStream,
+        request.sink,
+        fileSize,
+        task,
+        sendPort,
+        requestTimeout,
+      ),
+      earlyFailureCompleter.future,
+    ]);
+    if (!requestCompleter.isCompleted) {
+      unawaited(request.sink.close().catchError((_) {}));
+    }
     if (isCanceled) {
       // cancellation overrides other results
       resultStatus = TaskStatus.canceled;
     } else {
-      await requestCompleter.future; // wait for request to complete
+      await _waitForRequestOrCancel(requestCompleter.future, requestTimeout);
+      if (isCanceled) {
+        resultStatus = TaskStatus.canceled;
+      } else {
+        resultStatus = _resolveUploadResult(
+          transferBytesResult: transferBytesResult,
+          responseError: responseError,
+          statusCode: responseStatusCode,
+          responseBodyText: responseBody,
+          reasonPhrase: responseReasonPhrase,
+        );
+      }
     }
   } catch (e) {
     resultStatus = TaskStatus.failed;
     setTaskError(e);
+  }
+  if (isCanceled) {
+    // cancellation overrides other results
+    resultStatus = TaskStatus.canceled;
   }
   return (task, resultStatus);
 }
@@ -159,8 +216,10 @@ Future<(Task, TaskStatus)> binaryUpload(
 /// the [messagesToIsolate] queue
 Future<(Task, TaskStatus)> multipartUpload(
   UploadTask task,
-  SendPort sendPort,
-) async {
+  SendPort sendPort, {
+  Duration requestTimeout = const Duration(seconds: 60),
+}) async {
+  final boundary = generateMultipartBoundary();
   // field portion of the multipart, all in one string
   // multiple values should be encoded as '"value1", "value2", ...'
   final multiValueRegEx = RegExp(r'^(?:"[^"]+"\s*,\s*)+"[^"]+"$');
@@ -169,12 +228,17 @@ Future<(Task, TaskStatus)> multipartUpload(
     if (multiValueRegEx.hasMatch(entry.value)) {
       // extract multiple values from entry.value
       for (final match in RegExp(r'"([^"]+)"').allMatches(entry.value)) {
-        fieldsString += fieldEntry(entry.key, match.group(1) ?? 'error');
+        fieldsString += fieldEntry(
+          entry.key,
+          match.group(1) ?? 'error',
+          boundary,
+        );
       }
     } else {
       fieldsString += fieldEntry(
         entry.key,
         entry.value,
+        boundary,
       ); // single value for key
     }
   }
@@ -182,8 +246,8 @@ Future<(Task, TaskStatus)> multipartUpload(
   // Assumes list of files. If only one file, that becomes a list of length one.
   // For each file, determine contentDispositionString, contentTypeString
   // and file length, so that we can calculate total size of upload
-  const separator = '$lineFeed--$boundary$lineFeed'; // between files
-  const terminator = '$lineFeed--$boundary--$lineFeed'; // after last file
+  final separator = '$lineFeed--$boundary$lineFeed'; // between files
+  final terminator = '$lineFeed--$boundary--$lineFeed'; // after last file
   final filesData = (task is MultiUploadTask)
       ? await task
             .extractFilesData() // MultiUpload case
@@ -202,7 +266,11 @@ Future<(Task, TaskStatus)> multipartUpload(
       );
       return (task, TaskStatus.failed);
     }
-    final resolvedMimeType = mimeType.isEmpty ? lookupMimeType(path) : mimeType;
+    final rawMimeType = mimeType.isEmpty ? lookupMimeType(path) : mimeType;
+    final sanitizedMimeType = sanitizeHeaderValue(rawMimeType ?? '');
+    final resolvedMimeType = sanitizedMimeType.isEmpty
+        ? 'application/octet-stream'
+        : sanitizedMimeType;
     final derivedFilename = p.basename(file.path);
     if (filesData.length == 1) {
       // only for single file uploads do we set the task's filename property
@@ -224,13 +292,16 @@ Future<(Task, TaskStatus)> multipartUpload(
         0,
         (sum, string) => sum + lengthInBytes(string),
       ) +
-      contentTypeStrings.fold<int>(0, (sum, string) => sum + string.length) +
+      contentTypeStrings.fold<int>(
+        0,
+        (sum, string) => sum + lengthInBytes(string),
+      ) +
       fileLengths.fold<int>(0, (sum, length) => sum + length) +
-      separator.length * contentDispositionStrings.length +
+      lengthInBytes(separator) * contentDispositionStrings.length +
       2;
   final contentLength =
       lengthInBytes(fieldsString) +
-      '--$boundary$lineFeed'.length +
+      lengthInBytes('--$boundary$lineFeed') +
       fileDataLength;
   var resultStatus = TaskStatus.failed;
   try {
@@ -251,55 +322,100 @@ Future<(Task, TaskStatus)> multipartUpload(
     });
     request.persistentConnection = false;
     // initiate the request and handle completion async
-    final requestCompleter = Completer();
+    final requestCompleter = Completer<void>();
+    final earlyFailureCompleter = Completer<TaskStatus>();
+    Object? responseError;
+    String? responseReasonPhrase;
     var transferBytesResult = TaskStatus.failed;
-    client.send(request).then((response) async {
-      // request completed, so send status update and finish
-      resultStatus =
-          transferBytesResult == TaskStatus.complete &&
-              !okResponses.contains(response.statusCode)
-          ? TaskStatus.failed
-          : transferBytesResult;
-      responseBody = await responseContent(response);
-      responseHeaders = response.headers;
-      responseStatusCode = response.statusCode;
-      taskException ??= TaskHttpException(
-        responseBody?.isNotEmpty == true
-            ? responseBody!
-            : response.reasonPhrase ?? 'Invalid HTTP response',
-        response.statusCode,
-      );
-      if (response.statusCode == 404) {
-        resultStatus = TaskStatus.notFound;
-      }
-      requestCompleter.complete();
-    });
+    client
+        .send(request)
+        .then((response) async {
+          responseBody = await responseContent(
+            response,
+            timeout: requestTimeout,
+            maxBytes: okResponses.contains(response.statusCode)
+                ? DesktopDownloader.maxResponseBodyBytes
+                : DesktopDownloader.maxErrorBodyBytes,
+          );
+          responseHeaders = response.headers;
+          responseStatusCode = response.statusCode;
+          responseReasonPhrase = response.reasonPhrase;
+          if (!okResponses.contains(response.statusCode) &&
+              !earlyFailureCompleter.isCompleted) {
+            earlyFailureCompleter.complete(
+              response.statusCode == 404
+                  ? TaskStatus.notFound
+                  : TaskStatus.failed,
+            );
+          }
+          if (!requestCompleter.isCompleted) {
+            requestCompleter.complete();
+          }
+        })
+        .catchError((Object e) {
+          responseError = e;
+          if (!earlyFailureCompleter.isCompleted) {
+            earlyFailureCompleter.complete(TaskStatus.failed);
+          }
+          if (!requestCompleter.isCompleted) {
+            requestCompleter.complete();
+          }
+        });
 
     // write fields
-    request.sink.add(utf8.encode('$fieldsString--$boundary$lineFeed'));
+    if (!requestCompleter.isCompleted) {
+      request.sink.add(utf8.encode('$fieldsString--$boundary$lineFeed'));
+    }
     // write each file
     for (final (index, fileData) in filesData.indexed) {
+      if (requestCompleter.isCompleted) {
+        break;
+      }
       request.sink.add(utf8.encode(contentDispositionStrings[index]));
       request.sink.add(utf8.encode(contentTypeStrings[index]));
       // send the bytes to the request sink
       final inStream = File(fileData.$2).openRead();
-      transferBytesResult = await transferBytes(
-        inStream,
-        request.sink,
-        contentLength,
-        task,
-        sendPort,
-      );
-      if (transferBytesResult != TaskStatus.complete || isCanceled) {
+      transferBytesResult = await Future.any([
+        transferBytes(
+          inStream,
+          request.sink,
+          contentLength,
+          task,
+          sendPort,
+          requestTimeout,
+        ),
+        earlyFailureCompleter.future,
+      ]);
+      if (transferBytesResult != TaskStatus.complete ||
+          isCanceled ||
+          requestCompleter.isCompleted) {
         break;
       } else {
         request.sink.add(
-          utf8.encode(fileData == filesData.last ? terminator : separator),
+          utf8.encode(index == filesData.length - 1 ? terminator : separator),
         );
       }
     }
-    request.sink.close(); // triggers request completion, handled above
-    await requestCompleter.future; // wait for request to complete
+    if (!requestCompleter.isCompleted) {
+      unawaited(request.sink.close().catchError((_) {}));
+    }
+    if (isCanceled) {
+      // cancellation overrides other results
+      resultStatus = TaskStatus.canceled;
+    } else {
+      await _waitForRequestOrCancel(requestCompleter.future, requestTimeout);
+      if (isCanceled) {
+        resultStatus = TaskStatus.canceled;
+      } else {
+        resultStatus = _resolveUploadResult(
+          transferBytesResult: transferBytesResult,
+          responseError: responseError,
+          statusCode: responseStatusCode,
+          responseBodyText: responseBody,
+          reasonPhrase: responseReasonPhrase,
+        );
+      }
+    }
   } catch (e) {
     resultStatus = TaskStatus.failed;
     setTaskError(e);
@@ -309,4 +425,73 @@ Future<(Task, TaskStatus)> multipartUpload(
     resultStatus = TaskStatus.canceled;
   }
   return (task, resultStatus);
+}
+
+/// Waits for [requestFuture] to complete up to [timeout], or returns early if
+/// [cancelCompleter] fires. Always cancels the timer to avoid dangling timers
+/// or unhandled [TimeoutException]s after cancellation.
+Future<void> _waitForRequestOrCancel(
+  Future<void> requestFuture,
+  Duration timeout,
+) async {
+  final done = Completer<void>();
+  final timer = Timer(timeout, () {
+    if (!done.isCompleted) {
+      done.completeError(TimeoutException('Request timed out', timeout));
+    }
+  });
+  unawaited(
+    requestFuture.then(
+      (_) {
+        if (!done.isCompleted) {
+          done.complete();
+        }
+      },
+      onError: (Object e, StackTrace st) {
+        if (!done.isCompleted) {
+          done.completeError(e, st);
+        }
+      },
+    ),
+  );
+  unawaited(
+    cancelCompleter.future.then((_) {
+      if (!done.isCompleted) {
+        done.complete();
+      }
+    }),
+  );
+  try {
+    await done.future;
+  } finally {
+    timer.cancel();
+  }
+}
+
+/// Resolves the final upload [TaskStatus] and populates [taskException] once
+/// both the body transfer and HTTP response have completed.
+TaskStatus _resolveUploadResult({
+  required TaskStatus transferBytesResult,
+  required Object? responseError,
+  required int? statusCode,
+  required String? responseBodyText,
+  required String? reasonPhrase,
+}) {
+  if (responseError != null) {
+    setTaskError(responseError);
+    return TaskStatus.failed;
+  }
+  if (statusCode == 404) {
+    return TaskStatus.notFound;
+  }
+  if (statusCode != null && !okResponses.contains(statusCode)) {
+    taskException ??= TaskHttpException(
+      responseBodyText?.isNotEmpty == true
+          ? responseBodyText!
+          : reasonPhrase ?? 'Invalid HTTP response',
+      statusCode,
+    );
+    return TaskStatus.failed;
+  }
+  return transferBytesResult;
 }

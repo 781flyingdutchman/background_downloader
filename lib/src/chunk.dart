@@ -102,13 +102,22 @@ Future<bool> resumeChunkTasks(
   final chunks = List<Chunk>.from(
     jsonDecode(resumeData.data, reviver: Chunk.listReviver),
   );
+  final downloader = FileDownloader();
   final results = await Future.wait(
-    chunks.map((chunk) => FileDownloader().resume(chunk.task)),
+    chunks.map((chunk) async {
+      if (chunk.status == TaskStatus.complete) {
+        return true;
+      }
+      if (await downloader.resume(chunk.task)) {
+        return true;
+      }
+      return downloader.enqueue(chunk.task);
+    }),
   );
   if (results.any((result) => result == false)) {
     // cancel [ParallelDownloadTask] if any resume did not succeed.
     // this will also cancel all chunk tasks
-    await FileDownloader().cancelTaskWithId(task.taskId);
+    await downloader.cancelTaskWithId(task.taskId);
     return false;
   }
   return true;

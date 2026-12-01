@@ -2,27 +2,24 @@ part of 'localstore.dart';
 
 /// A [CollectionRef] object can be used for adding documents, getting
 /// [DocumentRef]s, and querying for documents.
-final class CollectionRef implements CollectionRefImpl {
-  String _id;
-
+final class CollectionRef._(
+  final String _id, [
+  final CollectionRef? _parent,
+  final DocumentRef? _delegate,
+  var List<List>? _conditions,
+]) implements CollectionRefImpl {
   /// A string representing the path of the referenced document (relative to the
   /// root of the database).
   String get path => _path;
 
   String _path = '';
 
-  DocumentRef? _delegate;
-
-  CollectionRef? _parent;
-
-  List<List>? _conditions;
-
   static final pathSeparatorRegEx = RegExp(r'[/\\]');
 
   /// The parent [CollectionRef] of this document.
   CollectionRef? get parent => _parent;
 
-  CollectionRef._(this._id, [this._parent, this._delegate, this._conditions]) {
+  this {
     _path = _buildPath(_parent?.path, _id, _delegate?.id);
   }
   static final _cache = <String, CollectionRef>{};
@@ -87,14 +84,16 @@ final class CollectionRef implements CollectionRefImpl {
 
   @override
   Future<void> delete() async {
-    final docs = await _utils.get(path, true, _conditions);
-    if (docs != null) {
-      for (final key in docs.keys) {
-        final id = key.split(pathSeparatorRegEx).last;
-        DocumentRef(id, this)._data.clear();
+    DocumentRef._cache.removeWhere((key, ref) {
+      if (key.startsWith(path)) {
+        ref._data.clear();
+        return true;
       }
-    }
+      return false;
+    });
 
-    await _utils.delete(path);
+    await _utils.delete(path, isCollection: true);
   }
+
+  static void _clearCache() => _cache.clear();
 }

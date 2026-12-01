@@ -1,6 +1,4 @@
-// Keep the Flutter SDK export for compatibility with older SDKs.
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../models.dart';
 import '../task.dart';
@@ -10,34 +8,26 @@ import '../transfer.dart';
 ///
 /// Dynamically toggles between Pause, Resume, Retry, and Complete actions
 /// based on the transfer's current [TaskStatus].
-class TransferButton extends StatelessWidget {
+class const TransferButton({
+  super.key,
+
   /// The [Transfer] to control.
-  final Transfer transfer;
+  required final Transfer transfer,
 
   /// Icon size in logical pixels (defaults to `24.0`).
-  final double iconSize;
+  final double iconSize = 24.0,
 
   /// Padding around the icon button.
-  final EdgeInsetsGeometry padding;
+  final EdgeInsetsGeometry padding = const EdgeInsets.all(8.0),
 
   /// Color override for the icon.
-  final Color? color;
+  final Color? color,
 
   /// Optional callback invoked when the user cancels the transfer.
   ///
   /// If omitted, defaults to calling [Transfer.cancel].
-  final VoidCallback? onCancel;
-
-  /// Creates a reactive [TransferButton].
-  const TransferButton({
-    super.key,
-    required this.transfer,
-    this.iconSize = 24.0,
-    this.padding = const EdgeInsets.all(8.0),
-    this.color,
-    this.onCancel,
-  });
-
+  final VoidCallback? onCancel,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);

@@ -8,7 +8,7 @@ const backgroundDownloaderTempFilePrefix = 'com.bbflight.background_downloader';
 // Includes the current dotted form and the legacy undelimited form. A leading
 // dot was used by the desktop fallback that stages beside the destination.
 final _temporaryFileName = RegExp(
-  r'^\.?com\.bbflight\.background_downloader(?:\.-?\d+|\.[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|-?\d+)$',
+  r'^\.?com\.bbflight\.background_downloader(?:\.-?\d+|\.[0-9a-fA-F]{32}|\.[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|-?\d+)$',
 );
 
 /// Whether [entity] is a regular file with a current or legacy temporary-file

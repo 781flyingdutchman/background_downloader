@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:async/async.dart';
 import 'package:flutter/foundation.dart';
@@ -31,6 +32,8 @@ var bytesTotalAtLastProgressUpdate = 0;
 var networkSpeed = 0.0; // in MB/s
 var isPaused = false;
 var isCanceled = false;
+var _sentFinalStatus = false;
+final cancelCompleter = Completer<void>();
 
 // additional parameters for final TaskStatusUpdate
 TaskException? taskException;
@@ -78,66 +81,93 @@ Future<void> doTask((RootIsolateToken, SendPort) isolateArguments) async {
       sendPort.send(('log', (rec.message)));
     }
   });
-  // process native callbacks beforeTaskStart, onTaskStart and onAuth
-  final statusUpdate = await originalTask.options?.beforeTaskStartCallBack
-      ?.call(originalTask);
-  if (statusUpdate != null) {
-    log.fine(
-      'TaskId ${originalTask.taskId} interrupted by beforeTaskStart callback',
-    );
-    // set global vars for final TaskStatusUpdate
-    taskException = statusUpdate.exception;
-    responseBody = statusUpdate.responseBody;
-    responseHeaders = statusUpdate.responseHeaders;
-    responseStatusCode = statusUpdate.responseStatusCode;
-    processStatusUpdateInIsolate(originalTask, statusUpdate.status, sendPort);
-    return;
-  }
-  final task = await getModifiedTask(
-    originalTask,
-  ); // processes onStart and onAuth
-  // start listener/processor for incoming messages
-  unawaited(listenToIncomingMessages(task, messagesToIsolate, sendPort));
-  processStatusUpdateInIsolate(task, TaskStatus.running, sendPort);
-  if (!isResume) {
-    processProgressUpdateInIsolate(task, 0.0, sendPort);
-  }
-  if (task.retriesRemaining < 0) {
-    const message = 'Task has negative retries remaining';
-    logError(task, message);
-    taskException = TaskException(message);
-    processStatusUpdateInIsolate(task, TaskStatus.failed, sendPort);
-  } else {
-    // allow immediate cancel message to come through
-    await Future.delayed(const Duration(milliseconds: 0));
-    await switch (task) {
-      ParallelDownloadTask() => doParallelDownloadTask(
-        task,
-        resumeData,
-        isResume,
-        requestTimeout ?? const Duration(seconds: 60),
+  _sentFinalStatus = false;
+  var activeTask = originalTask;
+  try {
+    // process native callbacks beforeTaskStart, onTaskStart and onAuth
+    final statusUpdate = await originalTask.options?.beforeTaskStartCallBack
+        ?.call(originalTask);
+    if (statusUpdate != null) {
+      log.fine(
+        'TaskId ${originalTask.taskId} interrupted by beforeTaskStart callback',
+      );
+      // set global vars for final TaskStatusUpdate
+      taskException = statusUpdate.exception;
+      responseBody = statusUpdate.responseBody;
+      responseHeaders = statusUpdate.responseHeaders;
+      responseStatusCode = statusUpdate.responseStatusCode;
+      mimeType = statusUpdate.mimeType;
+      charSet = statusUpdate.charSet;
+      await processStatusUpdateInIsolate(
+        statusUpdate.task,
+        statusUpdate.status,
         sendPort,
-      ),
-      DownloadTask() => doDownloadTask(
-        task,
-        resumeData,
-        isResume,
-        requestTimeout ?? const Duration(seconds: 60),
-        tempFilePathConfig,
+      );
+      return;
+    }
+    final task = await getModifiedTask(
+      originalTask,
+    ); // processes onStart and onAuth
+    activeTask = task;
+    // start listener/processor for incoming messages
+    unawaited(listenToIncomingMessages(task, messagesToIsolate, sendPort));
+    await processStatusUpdateInIsolate(task, TaskStatus.running, sendPort);
+    if (!isResume) {
+      processProgressUpdateInIsolate(task, 0.0, sendPort);
+    }
+    if (task.retriesRemaining < 0) {
+      const message = 'Task has negative retries remaining';
+      logError(task, message);
+      taskException = TaskException(message);
+      await processStatusUpdateInIsolate(task, TaskStatus.failed, sendPort);
+    } else {
+      // allow immediate cancel message to come through
+      await Future.delayed(const Duration(milliseconds: 0));
+      await switch (task) {
+        ParallelDownloadTask() => doParallelDownloadTask(
+          task,
+          resumeData,
+          isResume,
+          requestTimeout ?? const Duration(seconds: 60),
+          sendPort,
+        ),
+        DownloadTask() => doDownloadTask(
+          task,
+          resumeData,
+          isResume,
+          requestTimeout ?? const Duration(seconds: 60),
+          tempFilePathConfig,
+          sendPort,
+        ),
+        UploadTask() => doUploadTask(
+          task,
+          sendPort,
+          requestTimeout: requestTimeout ?? const Duration(seconds: 60),
+        ),
+        DataTask() => doDataTask(
+          task,
+          requestTimeout ?? const Duration(seconds: 60),
+          sendPort,
+        ),
+        _ => throw UnimplementedError(),
+      };
+    }
+  } catch (e, stackTrace) {
+    logError(activeTask, e.toString());
+    log.fine('Stack trace: $stackTrace');
+    if (!_sentFinalStatus) {
+      setTaskError(e);
+      await processStatusUpdateInIsolate(
+        activeTask,
+        TaskStatus.failed,
         sendPort,
-      ),
-      UploadTask() => doUploadTask(task, sendPort),
-      DataTask() => doDataTask(
-        task,
-        requestTimeout ?? const Duration(seconds: 60),
-        sendPort,
-      ),
-      _ => throw UnimplementedError(),
-    };
+      );
+    }
+  } finally {
+    DesktopDownloader.closeHttpClients();
+    receivePort.close();
+    sendPort.send('done'); // signals end
   }
-  DesktopDownloader.httpClient.close();
-  receivePort.close();
-  sendPort.send('done'); // signals end
   Isolate.exit();
 }
 
@@ -155,6 +185,9 @@ Future<void> listenToIncomingMessages(
     switch (message) {
       case 'cancel':
         isCanceled = true; // checked in loop elsewhere
+        if (!cancelCompleter.isCompleted) {
+          cancelCompleter.complete();
+        }
         if (task is ParallelDownloadTask) {
           cancelParallelDownloadTask(task, sendPort);
         }
@@ -258,11 +291,11 @@ Future<TaskStatus> transferBytes(
 ///
 /// Sends status update via the [sendPort], if requested
 /// If the task is finished, processes a final progressUpdate update
-void processStatusUpdateInIsolate(
+Future<void> processStatusUpdateInIsolate(
   Task task,
   TaskStatus status,
   SendPort sendPort,
-) {
+) async {
   final retryNeeded = status == TaskStatus.failed && task.retriesRemaining > 0;
   // if task is in final state, process a final progressUpdate
   // A 'failed' progress update is only provided if
@@ -314,7 +347,8 @@ void processStatusUpdateInIsolate(
     ));
   }
   if (status.isFinalState) {
-    task.options?.onTaskFinishedCallBack?.call(statusUpdate);
+    _sentFinalStatus = true;
+    await task.options?.onTaskFinishedCallBack?.call(statusUpdate);
   }
 }
 
@@ -331,26 +365,33 @@ void processProgressUpdateInIsolate(
     if (progress > 0 && progress < 1) {
       // calculate download speed and time remaining
       final now = DateTime.now();
-      final timeSinceLastUpdate = now.difference(lastProgressUpdateTime);
-      lastProgressUpdateTime = now;
-      if (task is ParallelDownloadTask) {
+      if (task is ParallelDownloadTask && expectedFileSize > 0) {
         // approximate based on aggregate progress
         bytesTotal = (progress * expectedFileSize).floor();
       }
-      final bytesSinceLastUpdate = bytesTotal - bytesTotalAtLastProgressUpdate;
-      bytesTotalAtLastProgressUpdate = bytesTotal;
-      final currentNetworkSpeed = timeSinceLastUpdate.inHours > 0
-          ? -1.0
-          : bytesSinceLastUpdate / timeSinceLastUpdate.inMicroseconds;
-      networkSpeed = switch (currentNetworkSpeed) {
-        -1.0 => -1.0,
-        _ when networkSpeed == -1.0 => currentNetworkSpeed,
-        _ => (networkSpeed * 3 + currentNetworkSpeed) / 4.0,
-      };
-      final remainingBytes = (1 - progress) * expectedFileSize;
-      final timeRemaining = networkSpeed == -1.0 || expectedFileSize < 0
-          ? const Duration(seconds: -1)
-          : Duration(microseconds: (remainingBytes / networkSpeed).round());
+      final timeSinceLastUpdate = now.difference(lastProgressUpdateTime);
+      if (timeSinceLastUpdate.inMicroseconds > 0) {
+        lastProgressUpdateTime = now;
+        final bytesSinceLastUpdate =
+            bytesTotal - bytesTotalAtLastProgressUpdate;
+        bytesTotalAtLastProgressUpdate = bytesTotal;
+        final currentNetworkSpeed =
+            timeSinceLastUpdate.inHours > 0 || bytesSinceLastUpdate < 0
+            ? -1.0
+            : bytesSinceLastUpdate / timeSinceLastUpdate.inMicroseconds;
+        networkSpeed = switch (currentNetworkSpeed) {
+          -1.0 => -1.0,
+          _ when networkSpeed == -1.0 => currentNetworkSpeed,
+          _ => (networkSpeed * 3 + currentNetworkSpeed) / 4.0,
+        };
+      } else if (timeSinceLastUpdate.inMicroseconds < 0) {
+        lastProgressUpdateTime = now;
+      }
+      final timeRemaining = calculateTimeRemaining(
+        progress: progress,
+        expectedFileSize: expectedFileSize,
+        networkSpeed: networkSpeed,
+      );
       sendPort.send((
         'progressUpdate',
         task,
@@ -371,6 +412,30 @@ void processProgressUpdateInIsolate(
       ));
     }
   }
+}
+
+/// Calculates the remaining time for a transfer, returning `-1` second if
+/// the estimate is unavailable, non-finite, or outside 64-bit Duration range.
+Duration calculateTimeRemaining({
+  required double progress,
+  required int expectedFileSize,
+  required double networkSpeed,
+}) {
+  if (networkSpeed <= 0 ||
+      !networkSpeed.isFinite ||
+      expectedFileSize <= 0 ||
+      progress < 0 ||
+      progress > 1) {
+    return const Duration(seconds: -1);
+  }
+  final remainingBytes = (1 - progress) * expectedFileSize;
+  final timeRemainingMicros = remainingBytes / networkSpeed;
+  if (!timeRemainingMicros.isFinite ||
+      timeRemainingMicros < 0 ||
+      timeRemainingMicros >= 9223372036854775808.0) {
+    return const Duration(seconds: -1);
+  }
+  return Duration(microseconds: timeRemainingMicros.round());
 }
 
 /// Returns a [task] that may be modified through callbacks
@@ -412,7 +477,7 @@ Future<Task> getModifiedTask(Task task) async {
 // in Kotlin and Swift are translations of the same code
 
 /// Returns the multipart entry for one field name/value pair
-String fieldEntry(String name, String value) =>
+String fieldEntry(String name, String value, String boundary) =>
     '--$boundary$lineFeed${headerForField(name, value)}$value$lineFeed';
 
 /// Returns the header string for a field.
@@ -480,15 +545,43 @@ void setTaskError(dynamic e) {
   };
 }
 
-/// Return the response's content as a String, or null if unable
-Future<String?> responseContent(http.StreamedResponse response) {
+/// Return the response's content as a UTF-8 String (up to [maxBytes]), or null
+/// if unable or canceled.
+///
+/// Applies [timeout] per stream chunk and decodes invalid UTF-8 sequences
+/// lossily so non-UTF-8 server responses never crash or hang worker isolates.
+Future<String?> responseContent(
+  http.StreamedResponse response, {
+  Duration? timeout,
+  int? maxBytes,
+}) async {
   try {
-    return response.stream.bytesToString();
+    final byteLimit = maxBytes ?? DesktopDownloader.maxResponseBodyBytes;
+    final builder = BytesBuilder(copy: false);
+    final stream = timeout != null
+        ? response.stream.timeout(timeout)
+        : response.stream;
+    await for (final chunk in stream) {
+      if (isCanceled) {
+        return null;
+      }
+      final remaining = byteLimit - builder.length;
+      if (remaining <= 0) {
+        break;
+      }
+      if (chunk.length <= remaining) {
+        builder.add(chunk);
+      } else {
+        builder.add(chunk.sublist(0, remaining));
+        break;
+      }
+    }
+    return utf8.decode(builder.takeBytes(), allowMalformed: true);
   } catch (e) {
     log.fine(
       'Could not read response content from httpResponseCode ${response.statusCode}: $e',
     );
-    return Future.value(null);
+    return null;
   }
 }
 

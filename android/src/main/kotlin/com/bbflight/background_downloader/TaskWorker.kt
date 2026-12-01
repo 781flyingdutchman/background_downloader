@@ -1,8 +1,10 @@
 package com.bbflight.background_downloader
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 import androidx.preference.PreferenceManager
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
@@ -109,6 +111,11 @@ open class TaskWorker(
         try {
             setForeground(ForegroundInfo(notificationId, notification, notificationType))
         } catch (e: IllegalStateException) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                e is ForegroundServiceStartNotAllowedException
+            ) {
+                throw e
+            }
             Log.d("TaskWorker", "Ignoring setForeground: worker already completed. ${e.message}")
         }
     }

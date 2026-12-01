@@ -1,6 +1,4 @@
-// Keep the Flutter SDK export for compatibility with older SDKs.
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../models.dart';
 import '../transfer.dart';
@@ -9,44 +7,33 @@ import '../transfer.dart';
 ///
 /// Automatically updates progress, percentage, transfer speed, and status
 /// without requiring parent widget rebuilds.
-class TransferProgressBar extends StatelessWidget {
+class const TransferProgressBar({
+  super.key,
+
   /// The [Transfer] to observe.
-  final Transfer transfer;
+  required final Transfer transfer,
 
   /// Whether to display percentage text (e.g. `'45%'`). Defaults to `true`.
-  final bool showPercentage;
+  final bool showPercentage = true,
 
   /// Whether to display the text status badge (e.g. `'Transferring'`, `'Waiting for Wi-Fi'`). Defaults to `true`.
-  final bool showStatusText;
+  final bool showStatusText = true,
 
   /// Whether to display live network transfer speed (e.g. `'1.2 MB/s'`). Defaults to `true`.
-  final bool showSpeed;
+  final bool showSpeed = true,
 
   /// Custom color override for the progress bar. If null, a color based on [TaskStatus] is used.
-  final Color? progressColor;
+  final Color? progressColor,
 
   /// Background color of the progress bar track.
-  final Color? backgroundColor;
+  final Color? backgroundColor,
 
   /// Custom [TextStyle] for the status, speed, and percentage labels.
-  final TextStyle? textStyle;
+  final TextStyle? textStyle,
 
   /// Height of the progress bar in logical pixels. Defaults to `6.0`.
-  final double height;
-
-  /// Creates a reactive [TransferProgressBar].
-  const TransferProgressBar({
-    super.key,
-    required this.transfer,
-    this.showPercentage = true,
-    this.showStatusText = true,
-    this.showSpeed = true,
-    this.progressColor,
-    this.backgroundColor,
-    this.textStyle,
-    this.height = 6.0,
-  });
-
+  final double height = 6.0,
+}) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);

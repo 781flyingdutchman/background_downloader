@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:background_downloader/src/temp_file_cleanup.dart';
+import 'package:background_downloader/src/utils.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 
@@ -38,6 +39,13 @@ void main() {
         ),
       ),
       File(
+        p.join(
+          tempDirectory.path,
+          '$backgroundDownloaderTempFilePrefix.'
+          '0123456789abcdef0123456789ABCDEF',
+        ),
+      ),
+      File(
         p.join(tempDirectory.path, '.$backgroundDownloaderTempFilePrefix.789'),
       ),
     ];
@@ -53,6 +61,22 @@ void main() {
     for (final file in files) {
       expect(await file.exists(), isFalse);
     }
+  });
+
+  test('matches the desktop download and chunk filenames', () async {
+    final file = File(
+      p.join(
+        tempDirectory.path,
+        generateSecureTempFilename('$backgroundDownloaderTempFilePrefix.'),
+      ),
+    );
+    await file.writeAsString('temporary');
+
+    expect(await isBackgroundDownloaderTempFile(file), isTrue);
+    expect(
+      generateSecureTempFilename(),
+      startsWith('$backgroundDownloaderTempFilePrefix.'),
+    );
   });
 
   test('explicit heuristic also deletes an exact-name collision', () async {

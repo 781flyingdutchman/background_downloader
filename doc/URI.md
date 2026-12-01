@@ -42,14 +42,14 @@ The `FileDownloader().uri` property provides access to a set of utility function
 *   `moveToSharedStorage()`: Moves a file to a shared storage location.
 *   `activate()`: Activates a previously accessed directory or file. Only relevant if you use `persistedUriPermission` or use the photo/video picker. In those cases, before using the Uri returned from the picker (or when retrieving that Uri if you stored it in a database), you must first activate it by calling `final uri = await downloader.uri.activate(persistentUri)` and use the resulting `uri` for subsequent operations. This is platform-agnostic (and will return the `persistentUri` on platforms other than iOS, so no `Platform.isIOS` check is needed).
 
-The `pick...` methods and `createDirectory` take an optional `persistedUriPermission` argument (defaults to `false`) that when `true` registers the picked directory with the OS, allowing access in a later session - see [persistent URI permissions](#Persistent-URI-Permissions).
+The `pick...` methods and `createDirectory` take an optional `persistedUriPermission` argument (defaults to `false`) that when `true` registers the picked directory with the OS, allowing access in a later session - see [persistent URI permissions](#persistent-uri-permissions).
 
 ### `UriDownloadTask` and `UriUploadTask`
 
 These task types are analogous to `DownloadTask` and `UploadTask` but are designed to work with URIs instead of file paths.
 
 *   `UriDownloadTask`: Downloads a file to a specified directory URI. On Android, this bypasses the temp file used in the traditional approach and downloads directly to the destination.
-*   `UriUploadTask`: Uploads a file from a given file URI. If the `filename` is omitted, it will be based on the task's URL.
+*   `UriUploadTask`: Uploads a file from a given file URI. If the `filename` is omitted, it will be derived from the `fileUri`.
 
 These tasks may have a `directoryUri` (for `UriDownloadTask` only) and/or `fileUri` that may only be available in the status update.
 
@@ -74,7 +74,8 @@ Future<void> downloadFileToPickedDirectory() async {
     );
     final result = await downloader.download(task);
     if (result.status == TaskStatus.complete) {
-      print('File downloaded to: ${result.task.fileUri}'); // note use of result.task
+      final uriTask = result.task as UriDownloadTask;
+      print('File downloaded to: ${uriTask.fileUri}'); // note use of result.task
     }
   } else {
     print('User canceled directory selection.');
@@ -93,7 +94,7 @@ Future<void> uploadPickedFile() async {
     final task = UriUploadTask(
       url: 'https://example.com/upload',
       fileUri: fileUri,
-      // omitting filename will set it based on the url
+      // omitting filename derives it from fileUri
     );
     final result = await downloader.upload(task);
     if (result.status == TaskStatus.complete) {
@@ -148,7 +149,7 @@ Future<void> pickAndUploadMediaIOS() async {
   final downloader = FileDownloader();
 
   // Pick a photo or video. On iOS and Android this will use the media picker, and on
-  // iOS this will copy the file to cache (ONLY for startLocation .images and .videos)
+  // iOS this will copy the file to Application Support (ONLY for startLocation .images and .video)
   final fileUri = await downloader.uri.pickFile(startLocation: SharedStorage.images);
   if (fileUri != null) {
     final task = UriUploadTask(
@@ -196,7 +197,7 @@ While the URI approach abstracts away many platform differences, there are still
 
 ### iOS
 * **`urlbookmark://`** URIs: When requesting persistent permissions for a directory or file using `persistedUriPermission` set to true, iOS returns a special `urlbookmark://` URI. This URI contains security information and can safely be stored in a database for later use. You can 'manually' convert the bookmark URL to a regular `file://` url by calling `activate`, but it is safer to pass the bookmark URI directly to `uri` methods and tasks, so no platform-specific treatment is required.
-* **`media://` URIs**: When using the media picker on iOS (`pickFile` with `SharedStorage.images` or `SharedStorage.videos`), the selected media file is copied to the application's cache directory, and a `media://` URI is returned. This URI can safely be used with the `uri` methods, or used as the `fileUri` in a `UriUploadTask`. Note that the developer is responsible for deleting the file using `FileDownloader().uri.deleteFile` after use. If you need to access the referenced file directly, then use `activate()` to obtain a `file://` URI.
+* **`media://` URIs**: When using the media picker on iOS (`pickFile` with `SharedStorage.images` or `SharedStorage.video`), the selected media file is copied to `<Application Support>/com.bbflight.downloader.media`, and a `media://` URI is returned. This URI can safely be used with the `uri` methods, or used as the `fileUri` in a `UriUploadTask`. Note that the developer is responsible for deleting the file using `FileDownloader().uri.deleteFile` after use. If you need to access the referenced file directly, then use `activate()` to obtain a `file://` URI.
 * **Temporary File Deletion**: After using a `media://` URI (obtained from the media picker), you must delete the temporary file using `downloader.uri.deleteFile()`.
 
 ### Desktop (macOS, Windows, Linux)
