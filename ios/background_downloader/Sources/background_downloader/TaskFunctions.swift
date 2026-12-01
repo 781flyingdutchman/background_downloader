@@ -728,9 +728,6 @@ func postOnBackgroundChannel(
     arg: Any,
     onMainThreadFailure: (() -> Void)? = nil
 ) -> Bool {
-    if BDPlugin.forceFailPostOnBackgroundChannel {
-        return false
-    }
     guard let channel = BDPlugin.backgroundChannel else {
         os_log("Could not find background channel", log: log, type: .error)
         return false
@@ -739,6 +736,7 @@ func postOnBackgroundChannel(
         os_log("Could not convert task to JSON", log: log, type: .error)
         return false
     }
+    let forceFail = BDPlugin.forceFailPostOnBackgroundChannel
     var argsList: [Any?] = [jsonString]
     if arg is [Any?] {
         argsList.append(contentsOf: arg as! [Any?])
@@ -748,7 +746,7 @@ func postOnBackgroundChannel(
     if Thread.isMainThread {
         DispatchQueue.main.async {
             channel.invokeMethod(method, arguments: argsList, result: { r in
-                if !((r as? Bool) == true) || BDPlugin.forceFailPostOnBackgroundChannel {
+                if forceFail || !((r as? Bool) == true) || BDPlugin.forceFailPostOnBackgroundChannel {
                     onMainThreadFailure?()
                 }
             })
@@ -761,7 +759,7 @@ func postOnBackgroundChannel(
         let semaphore = DispatchSemaphore(value: 0)
         DispatchQueue.main.async {
             channel.invokeMethod(method, arguments: argsList, result: { (r: Any?) -> Void in
-                let ok = (r as? Bool) == true && !BDPlugin.forceFailPostOnBackgroundChannel
+                let ok = !forceFail && !BDPlugin.forceFailPostOnBackgroundChannel && (r as? Bool) == true
                 resultLock.withLock {
                     success = ok
                 }
