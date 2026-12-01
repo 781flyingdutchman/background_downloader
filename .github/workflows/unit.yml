@@ -40,3 +40,9 @@ jobs:
             xargs dart format --output=none --set-exit-if-changed
       - run: flutter analyze --fatal-infos
       - run: flutter test -r expanded
+      # No other job compiles for web: dart:ffi exists on every native
+      # platform, so a desktop import without the web stub passes there
+      # (9.6.8 options/auth.dart, fixed in 8b86e47).
+      - name: Web build (dart2js)
+        working-directory: example
+        run: flutter build web
