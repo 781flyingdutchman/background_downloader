@@ -6,7 +6,9 @@ import 'dart:ui';
 import 'package:http/http.dart' as http;
 import 'package:logging/logging.dart';
 
-import '../desktop/desktop_downloader.dart';
+// The web stub keeps dart:ffi out of web builds.
+import '../web_downloader.dart'
+    if (dart.library.io) '../desktop/desktop_downloader.dart';
 import '../utils.dart';
 import 'auth_callback.dart';
 
