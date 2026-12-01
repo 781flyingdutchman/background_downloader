@@ -202,7 +202,6 @@ public class ParallelDownloader: NSObject {
     /// The Dart side will resume each chunk task, so we just wait for the
     /// completer to complete
     func resume(resumeData: String) -> Bool {
-        ParallelDownloader.setDownload(self, for: parentTask.taskId)
         let decoder = JSONDecoder()
         guard
             let chunkList = try? decoder.decode([Chunk].self, from: resumeData.data(using: .utf8)!)
@@ -210,11 +209,17 @@ public class ParallelDownloader: NSObject {
             os_log("Could not decode resumeData for taskid %@", log: log, type: .info, parentTask.taskId)
             return false
         }
-        chunks = chunkList
-        parallelDownloadContentLength = chunks.reduce(0, { partialResult, chunk in
-            partialResult + chunk.toByte - chunk.fromByte + 1
-        })
-        lastTaskStatus = .paused
+        for chunk in chunkList where chunk.status != .complete {
+            chunk.status = .paused
+        }
+        stateLock.withLock {
+            chunks = chunkList
+            parallelDownloadContentLength = chunks.reduce(0, { partialResult, chunk in
+                partialResult + chunk.toByte - chunk.fromByte + 1
+            })
+            lastTaskStatus = .paused
+        }
+        ParallelDownloader.setDownload(self, for: parentTask.taskId)
         return true
     }
     
@@ -559,10 +564,7 @@ public class ParallelDownloader: NSObject {
             finishTask(status: .failed)
             return false
         }
-        stateLock.withLock {
-            lastTaskStatus = .paused
-        }
-        processStatusUpdate(task: parentTask, status: .paused)
+        finishTask(status: .paused)
         return true
     }
     
@@ -595,7 +597,7 @@ public class ParallelDownloader: NSObject {
             return (true, taskException, responseBody, responseHeaders)
         }
         guard shouldFinish else { return }
-        if status != .complete {
+        if status != .complete && status != .paused {
             removeChunkFiles()
         }
         let taskId = parentTask.taskId
@@ -614,11 +616,13 @@ public class ParallelDownloader: NSObject {
                 responseStatusCode = nil
         }
         processStatusUpdate(task: parentTask, status: status, taskException: capturedException, responseBody: capturedBody, responseHeaders: capturedHeaders, responseStatusCode: responseStatusCode, mimeType: mimeType, charSet: charSet)
-        BDPlugin.propertyLock.withLock({
-            BDPlugin.mimeTypes.removeValue(forKey: taskId)
-            BDPlugin.charSets.removeValue(forKey: taskId)
-            BDPlugin.tasksWithModifications.removeValue(forKey: taskId)
-        })
+        if status != .paused {
+            BDPlugin.propertyLock.withLock({
+                BDPlugin.mimeTypes.removeValue(forKey: taskId)
+                BDPlugin.charSets.removeValue(forKey: taskId)
+                BDPlugin.tasksWithModifications.removeValue(forKey: taskId)
+            })
+        }
         ParallelDownloader.removeDownload(for: taskId)
         if let hq = BDPlugin.currentHoldingQueue() {
             let task = self.parentTask
