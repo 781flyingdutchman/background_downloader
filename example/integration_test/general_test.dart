@@ -617,6 +617,14 @@ void main() {
       (widgetTester) async {
         var task = DownloadTask(url: 'invalid%url.com', filename: 'test.html');
         expect(await FileDownloader().enqueue(task), isFalse);
+        // non-HTTP(S) schemes must be rejected at enqueue time across all platforms
+        task = DownloadTask(url: 'file://doesNotExist', filename: 'test.html');
+        expect(await FileDownloader().enqueue(task), isFalse);
+        task = DownloadTask(
+          url: 'ftp://example.com/file.html',
+          filename: 'test.html',
+        );
+        expect(await FileDownloader().enqueue(task), isFalse);
         task = DownloadTask(
           url: 'http://google.com?query=5&some%other=true',
           filename: 'test.html',
@@ -2233,7 +2241,7 @@ void main() {
         expect(
           response.reasonPhrase,
           equals(
-            'Invalid argument(s): No host specified in URI somethingRandom',
+            'ClientException: Invalid or unsupported URL scheme: , uri=somethingRandom',
           ),
         );
       },
@@ -2821,7 +2829,7 @@ void main() {
       },
     );
 
-    /// If a task fails immediately, eg due to a malformed url, it
+    /// If a task fails immediately, eg due to an immediate server error, it
     /// must still be cancellable. This test cancels a failing task
     /// immediately after enqueueing it, and should succeed in doing so
     testWidgets(
@@ -2829,18 +2837,15 @@ void main() {
       timeout: const Timeout(Duration(minutes: 2)),
       (widgetTester) async {
         FileDownloader().registerCallbacks(taskStatusCallback: statusCallback);
-        final task = DownloadTask(url: 'file://doesNotExist', filename: 'test');
+        final task = DownloadTask(url: urlWithFailure, filename: 'test');
         expect(await FileDownloader().enqueue(task), equals(true));
         expect(
           await FileDownloader().cancelTaskWithId(task.taskId),
           equals(true),
         );
         await statusCallbackCompleter.future;
-        if (Platform.isIOS) {
-          // cannot avoid fail on iOS
-          expect(lastStatus, equals(TaskStatus.failed));
-        } else if (Platform.isAndroid) {
-          // on Android, may fail before cancel arrives depending on thread timing
+        if (Platform.isIOS || Platform.isAndroid) {
+          // on iOS and Android, may fail before cancel arrives depending on thread/IPC timing
           expect(lastStatus, anyOf(TaskStatus.canceled, TaskStatus.failed));
         } else {
           expect(lastStatus, equals(TaskStatus.canceled));

@@ -6,20 +6,22 @@ part of 'localstore.dart';
 /// The document at the referenced location may or may not exist.
 /// A [DocumentRef] can also be used to create a [CollectionRef]
 /// to a subcollection.
-final class DocumentRef implements DocumentRefImpl {
-  String _id;
-
+final class DocumentRef._(final String _id, [final CollectionRef? _delegate])
+    implements DocumentRefImpl {
   /// This document's given ID within the collection.
   String get id => _id;
-
-  CollectionRef? _delegate;
-
-  DocumentRef._(this._id, [this._delegate]);
 
   static final _cache = <String, DocumentRef>{};
 
   /// Returns an instance using the default [DocumentRef].
   factory DocumentRef(String id, [CollectionRef? delegate]) {
+    if (id.isEmpty ||
+        id == '.' ||
+        id == '..' ||
+        id.contains('/') ||
+        id.contains(r'\')) {
+      throw ArgumentError.value(id, 'id', 'Invalid DocumentRef identifier');
+    }
     final key = '${delegate?.path ?? ''}$id';
     return _cache.putIfAbsent(key, () => DocumentRef._(id, delegate));
   }
@@ -54,8 +56,16 @@ final class DocumentRef implements DocumentRefImpl {
 
   @override
   Future delete() async {
-    await _utils.delete(path);
+    await _utils.delete(path, isCollection: false);
     _data.remove(id);
+    _cache.remove('${_delegate?.path ?? ''}$_id');
+  }
+
+  static void _clearCache() {
+    for (final ref in _cache.values) {
+      ref._data.clear();
+    }
+    _cache.clear();
   }
 
   @override

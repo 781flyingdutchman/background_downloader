@@ -152,14 +152,14 @@ actor GroupNotification {
         }
     }
     
-    /// Int representing this group's state. If this number
+    /// Tuple representing this group's state. If this value
     /// does not change, the group state did not change.
     ///
-    /// State is determined by the number of finished notifications
-    /// and the number of total notifications
-    private var groupState: Int {
+    /// State is determined by the number of total, finished,
+    /// and failed notifications
+    private var groupState: (Int, Int, Int) {
         get {
-            return 1000 * numTotal + numFinished
+            return (numTotal, numFinished, numFailed)
         }
     }
     
@@ -364,43 +364,73 @@ func notificationTypeForTaskStatus(status: TaskStatus) -> NotificationType {
     }
 }
 
-let displayNameRegEx = try! NSRegularExpression(pattern: "\\{displayName\\}", options: NSRegularExpression.Options.caseInsensitive)
-let fileNameRegEx = try! NSRegularExpression(pattern: "\\{filename\\}", options: NSRegularExpression.Options.caseInsensitive)
-let metaDataRegEx = try! NSRegularExpression(pattern: "\\{metadata\\}", options: NSRegularExpression.Options.caseInsensitive)
-let progressRegEx = try! NSRegularExpression(pattern: "\\{progress\\}", options: NSRegularExpression.Options.caseInsensitive)
-let networkSpeedRegEx = try! NSRegularExpression(pattern: "\\{networkSpeed\\}", options: NSRegularExpression.Options.caseInsensitive)
-let timeRemainingRegEx = try! NSRegularExpression(pattern: "\\{timeRemaining\\}", options: NSRegularExpression.Options.caseInsensitive)
-let numFinishedRegEx = try! NSRegularExpression(pattern: "\\{numFinished\\}", options: NSRegularExpression.Options.caseInsensitive)
-let numFailedRegEx = try! NSRegularExpression(pattern: "\\{numFailed\\}", options: NSRegularExpression.Options.caseInsensitive)
-let numTotalRegEx = try! NSRegularExpression(pattern: "\\{numTotal\\}", options: NSRegularExpression.Options.caseInsensitive)
+private let notificationTokenRegEx = try! NSRegularExpression(
+    pattern: "\\{(displayName|filename|metadata|progress|networkSpeed|timeRemaining|numFinished|numFailed|numTotal)\\}",
+    options: .caseInsensitive
+)
 
-/// Replace special tokens {filename} and {metadata} with their respective values
+/// Replace special tokens such as {filename} and {metadata} with their respective values in a single pass
+/// so untrusted {filename} values cannot trigger secondary expansion of {metadata} or regex template escapes.
 func replaceTokens(input: String, task: Task, progress: Double? = nil, notificationGroup: GroupNotification? = nil) async -> String {
-    let inputString = NSMutableString()
-    inputString.append(input)
-
     let unpacked = unpack(packedString: task.filename)
     let safeFilename = unpacked.filename ?? task.filename
+    let progressValue = progress == nil ? "" : "\(Int(progress! * 100))%"
+    let numFinishedValue: String?
+    let numFailedValue: String?
+    let numTotalValue: String?
+    if let group = notificationGroup {
+        numFinishedValue = "\(await group.numFinished)"
+        numFailedValue = "\(await group.numFailed)"
+        numTotalValue = "\(await group.numTotal)"
+    } else {
+        numFinishedValue = nil
+        numFailedValue = nil
+        numTotalValue = nil
+    }
 
-    displayNameRegEx.replaceMatches(in: inputString, range: NSMakeRange(0, inputString.length), withTemplate: task.displayName)
-    fileNameRegEx.replaceMatches(in: inputString, range: NSMakeRange(0, inputString.length), withTemplate: safeFilename)
-    metaDataRegEx.replaceMatches(in: inputString, range: NSMakeRange(0, inputString.length), withTemplate: task.metaData)
-    if (progress == nil) {
-        progressRegEx.replaceMatches(in: inputString, range: NSMakeRange(0, inputString.length), withTemplate: "")}
-    else {
-        progressRegEx.replaceMatches(in: inputString, range: NSMakeRange(0, inputString.length), withTemplate: "\(Int(progress! * 100))%")
+    let nsRange = NSRange(input.startIndex..<input.endIndex, in: input)
+    let matches = notificationTokenRegEx.matches(in: input, options: [], range: nsRange)
+    if matches.isEmpty {
+        return input
     }
-    networkSpeedRegEx.replaceMatches(in: inputString, range: NSMakeRange(0, inputString.length), withTemplate: "-- MB/s")
-    timeRemainingRegEx.replaceMatches(in: inputString, range: NSMakeRange(0, inputString.length), withTemplate: "--:--")
-    if (notificationGroup != nil) {
-        let numFinished = await notificationGroup!.numFinished
-        let numFailed = await notificationGroup!.numFailed
-        let numTotal = await notificationGroup!.numTotal
-        numFinishedRegEx.replaceMatches(in: inputString, range: NSMakeRange(0, inputString.length), withTemplate: "\(numFinished)")
-        numFailedRegEx.replaceMatches(in: inputString, range: NSMakeRange(0, inputString.length), withTemplate: "\(numFailed)")
-        numTotalRegEx.replaceMatches(in: inputString, range: NSMakeRange(0, inputString.length), withTemplate: "\(numTotal)")
+    var result = ""
+    var cursor = input.startIndex
+    for match in matches {
+        guard let fullRange = Range(match.range, in: input),
+              let tokenRange = Range(match.range(at: 1), in: input)
+        else {
+            continue
+        }
+        result.append(contentsOf: input[cursor..<fullRange.lowerBound])
+        let tokenName = input[tokenRange].lowercased()
+        let replacement: String?
+        switch tokenName {
+        case "displayname":
+            replacement = task.displayName
+        case "filename":
+            replacement = safeFilename
+        case "metadata":
+            replacement = task.metaData
+        case "progress":
+            replacement = progressValue
+        case "networkspeed":
+            replacement = "-- MB/s"
+        case "timeremaining":
+            replacement = "--:--"
+        case "numfinished":
+            replacement = numFinishedValue
+        case "numfailed":
+            replacement = numFailedValue
+        case "numtotal":
+            replacement = numTotalValue
+        default:
+            replacement = nil
+        }
+        result.append(replacement ?? String(input[fullRange]))
+        cursor = fullRange.upperBound
     }
-    return inputString as String
+    result.append(contentsOf: input[cursor..<input.endIndex])
+    return result
 }
 
 /// Registers notification categories and actions for the different notification types
@@ -459,9 +489,13 @@ func registerNotificationCategories() {
                            intentIdentifiers: [],
                            hiddenPreviewsBodyPlaceholder: "",
                            options: .customDismissAction)
-    // Register the notification type.
+    // Register the notification categories, preserving any registered by other plugins or the host app.
     let notificationCenter = UNUserNotificationCenter.current()
-    notificationCenter.setNotificationCategories([runningWithPauseCategory, runningWithoutPauseCategory, pausedCategory, completeCategory, errorCategory, canceledCategory])
+    let newCategories: Set<UNNotificationCategory> = [runningWithPauseCategory, runningWithoutPauseCategory, pausedCategory, completeCategory, errorCategory, canceledCategory]
+    notificationCenter.getNotificationCategories { existingCategories in
+        let preserved = existingCategories.filter { !ourCategories.contains($0.identifier) }
+        notificationCenter.setNotificationCategories(preserved.union(newCategories))
+    }
 }
 
 /// Returns a JSON string for this NotificationConfig, or nil

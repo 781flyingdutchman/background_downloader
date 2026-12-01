@@ -220,6 +220,11 @@ class Task(
         return taskType == "MultiUploadTask"
     }
 
+    /** True if this task is a UriDownloadTask or UriUploadTask */
+    fun isUriTask(): Boolean {
+        return taskType == "UriDownloadTask" || taskType == "UriUploadTask"
+    }
+
     /** True if this task is a DataTask */
     fun isDataTask(): Boolean {
         return taskType == "DataTask"
@@ -238,11 +243,34 @@ class Task(
         if (isMultiUploadTask() && withFilename == null) {
             return ""
         }
-        val filenameToUse = withFilename ?: filename
+        if (isUriTask() && withFilename == null) {
+            val (unpackedFilename, unpackedUri) = UriUtils.unpack(filename)
+            if (unpackedFilename.isNullOrEmpty() && unpackedUri?.scheme == "file") {
+                val uriPath = unpackedUri.path
+                if (!uriPath.isNullOrEmpty()) {
+                    return uriPath
+                }
+            }
+        }
+        val rawFilename = withFilename ?: if (isUriTask()) {
+            UriUtils.unpack(filename).first ?: ""
+        } else {
+            filename
+        }
+        val safeFilename = if (rawFilename == "?") rawFilename else sanitizeFilename(rawFilename).ifEmpty {
+            throw SecurityException("Invalid filename: $rawFilename")
+        }
+        val cleanDirectory = directory.replaceFirst(Regex("""^[/\\]+"""), "")
         val baseDirPath = baseDirPath(context, baseDirectory)
             ?: throw IllegalStateException("External storage is requested but not available")
-        return if (directory.isEmpty()) "$baseDirPath/${filenameToUse}" else
-            "$baseDirPath/${directory}/${filenameToUse}"
+        val resolvedPath = if (cleanDirectory.isEmpty()) "$baseDirPath/$safeFilename" else
+            "$baseDirPath/$cleanDirectory/$safeFilename"
+        if (baseDirectory != BaseDirectory.root &&
+            !isFileWithinDirectory(File(resolvedPath), File(baseDirPath))
+        ) {
+            throw SecurityException("Task filePath escapes baseDirectory: $resolvedPath")
+        }
+        return resolvedPath
     }
 
     /**
@@ -298,8 +326,13 @@ class Task(
 
         // start of main method
         val suggestedFilename = suggestFilename(responseHeaders, url)
+        val resolvedFilename = when {
+            suggestedFilename.isNotEmpty() -> suggestedFilename
+            this.filename == "?" -> "${java.security.SecureRandom().nextInt(Int.MAX_VALUE)}"
+            else -> this.filename
+        }
         return taskWithUniqueFilename(
-            this.copyWith(filename = if (suggestedFilename.isNotEmpty()) suggestedFilename else this.filename),
+            this.copyWith(filename = resolvedFilename),
             unique
         )
     }
@@ -327,8 +360,10 @@ class Task(
                 // for Uri, keep the Uri string
                 result.add(Triple(fileFields[i], filenameOrPathOrUriString, mimeTypes[i]))
             } else {
-                // For filePath, check if full path or construct it
-                if (File(filenameOrPathOrUriString).exists()) {
+                // Only treat explicit absolute paths as full paths; relative names always resolve
+                // against baseDirectory and directory (never process CWD).
+                val candidateFile = File(filenameOrPathOrUriString)
+                if (candidateFile.isAbsolute && candidateFile.exists()) {
                     result.add(Triple(fileFields[i], filenameOrPathOrUriString, mimeTypes[i]))
                 } else {
                     result.add(
@@ -363,7 +398,7 @@ class Task(
 
 
     override fun toString(): String {
-        return "Task(taskId='$taskId', url='$url', filename='$filename', headers=$headers, httpRequestMethod=$httpRequestMethod, post=$post, fileField='$fileField', mimeType='$mimeType', fields=$fields, directory='$directory', baseDirectory=$baseDirectory, group='$group', updates=$updates, requiresWiFi=$requiresWiFi, retries=$retries, retriesRemaining=$retriesRemaining, allowPause=$allowPause, priority=$priority, metaData='$metaData', displayName='$displayName', creationTime=$creationTime, options=$options, transferHints=$transferHints, stallTimeout=$stallTimeout, taskType='$taskType')"
+        return "Task(taskId='$taskId', url='${redactUrl(url)}', filename='$filename', headers=${redactMapValues(headers)}, httpRequestMethod=$httpRequestMethod, post=${if (post == null) "null" else "not null"}, fileField='$fileField', mimeType='$mimeType', fields=${redactMapValues(fields)}, directory='$directory', baseDirectory=$baseDirectory, group='$group', updates=$updates, requiresWiFi=$requiresWiFi, retries=$retries, retriesRemaining=$retriesRemaining, allowPause=$allowPause, priority=$priority, metaData='$metaData', displayName='$displayName', creationTime=$creationTime, options=${if (options == null) "null" else "TaskOptions(...)"}, transferHints=$transferHints, stallTimeout=$stallTimeout, taskType='$taskType')"
     }
 
     /**

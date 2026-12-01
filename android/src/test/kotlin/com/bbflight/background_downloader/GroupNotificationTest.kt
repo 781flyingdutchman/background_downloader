@@ -122,4 +122,67 @@ class GroupNotificationTest {
         assertTrue(group.isFinished)
         assertTrue(group.hasError)
     }
+
+    @Test
+    fun groupNotificationRetryAndReEnqueueReplacesEntry() {
+        val config = createNotificationConfig()
+        val group = GroupNotification("testGroup", config)
+        val t1 = createTask("1").copyWith(retries = 2, retriesRemaining = 2)
+
+        assertTrue(group.update(t1, NotificationType.running))
+        assertEquals(1, group.numTotal)
+        assertEquals(0, group.numFinished)
+
+        // Automatic retry decrements retriesRemaining -> same taskId, stays running
+        assertFalse(group.update(t1.copyWith(retriesRemaining = 1), NotificationType.running))
+        assertEquals(1, group.numTotal)
+        assertEquals(0, group.numFinished)
+
+        // Modified filename (e.g. server-suggested) completes -> replaces entry
+        assertTrue(group.update(t1.copyWith(filename = "resolved.txt"), NotificationType.complete))
+        assertEquals(1, group.numTotal)
+        assertEquals(1, group.numFinished)
+        assertTrue(group.isFinished)
+        assertFalse(group.hasError)
+
+        // Re-enqueue a failed task with a fresh URL -> clears error and completes cleanly
+        val t2 = createTask("2")
+        assertTrue(group.update(t2, NotificationType.running))
+        assertTrue(group.update(t2, NotificationType.error))
+        assertTrue(group.hasError)
+        assertEquals(1, group.numFailed)
+
+        assertTrue(group.update(t2.copyWith(url = "https://example.com/fresh"), NotificationType.running))
+        assertEquals(2, group.numTotal)
+        assertEquals(1, group.numFinished)
+        assertEquals(0, group.numFailed)
+        assertFalse(group.hasError)
+        assertFalse(group.isFinished)
+
+        assertTrue(group.update(t2.copyWith(url = "https://example.com/fresh"), NotificationType.complete))
+        assertEquals(2, group.numTotal)
+        assertEquals(2, group.numFinished)
+        assertEquals(0, group.numFailed)
+        assertTrue(group.isFinished)
+        assertFalse(group.hasError)
+    }
+
+    @Test
+    fun groupNotificationDirectFailureStateChangeDetected() {
+        val config = createNotificationConfig()
+        val group = GroupNotification("testGroup", config)
+        val t1 = createTask("1")
+
+        assertTrue(group.update(t1, NotificationType.running))
+        assertTrue(group.update(t1, NotificationType.error))
+        assertEquals(1, group.numFailed)
+        assertTrue(group.hasError)
+
+        // Direct transition from error -> complete changes numFailed even though numTotal/numFinished are unchanged
+        assertTrue(group.update(t1, NotificationType.complete))
+        assertEquals(1, group.numTotal)
+        assertEquals(1, group.numFinished)
+        assertEquals(0, group.numFailed)
+        assertFalse(group.hasError)
+    }
 }

@@ -25,6 +25,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     public static var keyConfigExcludeFromCloudBackup = "com.bbflight.background_downloader.config.excludeFromCloudBackup"
     public static var keyConfigSkipExistingFiles = "com.bbflight.background_downloader.config.skipExistingFiles"
     public static var keyRequireWiFi = "com.bbflight.background_downloader.requireWiFi"
+    public static var keyTempUploadFilesMap = "com.bbflight.background_downloader.tempUploadFilesMap"
     public static var forceFailPostOnBackgroundChannel = false
     
     static var progressInfo = [String: (lastProgressUpdateTime: TimeInterval,
@@ -49,8 +50,48 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     static var mimeTypes = [String : String]() // [taskId : mimeType]
     static var charSets = [String : String]() // [taskId : charSet]
     static var holdingQueue: HoldingQueue? = nil
+
+    static func currentHoldingQueue() -> HoldingQueue? {
+        propertyLock.withLock { holdingQueue }
+    }
     
     static var propertyLock: NSLock = NSLock() // used to synchronize access to static properties
+    static let localStorageLock = NSLock() // synchronizes UserDefaults map reads/writes
+
+    static func registerTempUploadFile(taskId: String, url: URL) {
+        propertyLock.withLock {
+            tasksWithTempUploadFile[taskId] = url
+        }
+        localStorageLock.withLock {
+            let defaults = UserDefaults.standard
+            var map = defaults.dictionary(forKey: keyTempUploadFilesMap) as? [String: String] ?? [:]
+            map[taskId] = url.path
+            defaults.set(map, forKey: keyTempUploadFilesMap)
+        }
+    }
+
+    static func removeTempUploadFile(taskId: String) {
+        let inMemoryUrl = propertyLock.withLock {
+            tasksWithTempUploadFile.removeValue(forKey: taskId)
+        }
+        let persistedPath: String? = localStorageLock.withLock {
+            let defaults = UserDefaults.standard
+            var map = defaults.dictionary(forKey: keyTempUploadFilesMap) as? [String: String] ?? [:]
+            let path = map.removeValue(forKey: taskId)
+            if map.isEmpty {
+                defaults.removeObject(forKey: keyTempUploadFilesMap)
+            } else {
+                defaults.set(map, forKey: keyTempUploadFilesMap)
+            }
+            return path
+        }
+        if let url = inMemoryUrl {
+            try? FileManager.default.removeItem(at: url)
+        }
+        if let path = persistedPath, path != inMemoryUrl?.path {
+            try? FileManager.default.removeItem(atPath: path)
+        }
+    }
     
     public static var backgroundChannel: FlutterMethodChannel? // for native <-> plugin comms
     public static var callbackChannel: FlutterMethodChannel? // for native to trigger task callbacks
@@ -148,7 +189,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             case "configCheckAvailableSpace":
                 storeInUserDefaults(key: BDPlugin.keyConfigCheckAvailableSpace, value: call.arguments, result: result)
             case "configHoldingQueue":
-                methodConfigHoldingQueue(call: call, result: result)
+                await methodConfigHoldingQueue(call: call, result: result)
             case "configExcludeFromCloudBackup":
                 storeInUserDefaults(key: BDPlugin.keyConfigExcludeFromCloudBackup, value: call.arguments, result: result)
             case "configSkipExistingFiles":
@@ -177,7 +218,8 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         let resumeDataAsBase64String = isResume
         ? args[2] as? String ?? ""
         : ""
-        if BDPlugin.holdingQueue == nil {
+        let hq = BDPlugin.currentHoldingQueue()
+        if hq == nil {
             postResult(result: result, value: await doEnqueue(taskJsonString: taskJsonString, notificationConfigJsonString: notificationConfigJsonString, resumeDataAsBase64String: resumeDataAsBase64String))
         } else {
             // add entry for HoldingQueue, after checks
@@ -194,7 +236,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 return
             }
             os_log("Enqueueing task with id %@ to the HoldingQueue", log: log, type: .info, task.taskId)
-            await BDPlugin.holdingQueue?.add(item: EnqueueItem(task: task, notificationConfigJsonString: notificationConfigJsonString, resumeDataAsBase64String: resumeDataAsBase64String))
+            await hq?.add(item: EnqueueItem(task: task, notificationConfigJsonString: notificationConfigJsonString, resumeDataAsBase64String: resumeDataAsBase64String))
             processStatusUpdate(task: task, status: .enqueued)
             postResult(result: result, value: true)
         }
@@ -223,7 +265,8 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                         results.append(false)
                         continue
                     }
-                    if BDPlugin.holdingQueue == nil {
+                    let hq = BDPlugin.currentHoldingQueue()
+                    if hq == nil {
                         // Enqueue directly using doEnqueue
                         let success = await self.doEnqueue(taskJsonString: taskJsonString, notificationConfigJsonString: notificationConfigJsonString, resumeDataAsBase64String: "")
                         results.append(success)
@@ -235,7 +278,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                             continue
                         }
                         os_log("Enqueueing task with id %@ to the HoldingQueue", log: log, type: .info, task.taskId)
-                        await BDPlugin.holdingQueue?.add(item: EnqueueItem(task: task, notificationConfigJsonString: notificationConfigJsonString, resumeDataAsBase64String: ""))
+                        await hq?.add(item: EnqueueItem(task: task, notificationConfigJsonString: notificationConfigJsonString, resumeDataAsBase64String: ""))
                         processStatusUpdate(task: task, status: .enqueued)
                         results.append(true)
                     }
@@ -385,13 +428,21 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 }
                 fileUrl = maybeFileUrl!
             }
+            let startedBinaryUploadAccess = fileUrl.startAccessingSecurityScopedResource()
+            defer {
+                if startedBinaryUploadAccess {
+                    fileUrl.stopAccessingSecurityScopedResource()
+                }
+            }
             if !FileManager.default.fileExists(atPath: fileUrl.path) {
                 os_log("Could not find file %@ for taskId %@", log: log, type: .info, fileUrl.path, task.taskId)
                 return false
             }
-            let resolvedMimeType = task.mimeType?.isEmpty == true
+            let rawMimeType = task.mimeType?.isEmpty == true
                 ? getMimeType(fromFilename: fileUrl.path)
                 : task.mimeType ?? "application/octet-stream"
+            let sanitizedMimeType = sanitizeHeaderValue(rawMimeType)
+            let resolvedMimeType = sanitizedMimeType.isEmpty ? "application/octet-stream" : sanitizedMimeType
             request.setValue(resolvedMimeType, forHTTPHeaderField: "Content-Type")
             let taskContentDisposition = task.headers["Content-Disposition"] ?? task.headers["content-disposition"]
             if (taskContentDisposition != "") {
@@ -403,7 +454,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                         return false
                     }
                 } else {
-                    request.setValue(taskContentDisposition!, forHTTPHeaderField: "Content-Disposition")
+                    request.setValue(sanitizeHeaderValue(taskContentDisposition!), forHTTPHeaderField: "Content-Disposition")
                 }
             }
             var uploadFileUrl = fileUrl // if no range given
@@ -414,30 +465,36 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 if let match = regex?.firstMatch(in: rangeHeader, options: [], range: range) {
                     if let startRange = Range(match.range(at: 1), in: rangeHeader),
                        let start = UInt64(rangeHeader[startRange]) {
-                        let contentLength: UInt64
-                        if let endRange = Range(match.range(at: 2), in: rangeHeader),
-                           let end = UInt64(rangeHeader[endRange]) {
-                            contentLength = end - start + 1
-                        } else {
-                            // get file size to determine contentLength
-                            do {
-                                let attributes = try FileManager.default.attributesOfItem(atPath: fileUrl.path)
-                                if let fileSize = attributes[.size] as? UInt64 {
-                                    contentLength = fileSize - start
-                                } else {
-                                    os_log("Could not get file size", log: log, type: .info)
-                                    return false
-                                }
-                            } catch {
+                        let fileSize: UInt64
+                        do {
+                            let attributes = try FileManager.default.attributesOfItem(atPath: fileUrl.path)
+                            guard let size = attributes[.size] as? UInt64 else {
                                 os_log("Could not get file size", log: log, type: .info)
                                 return false
                             }
+                            fileSize = size
+                        } catch {
+                            os_log("Could not get file size", log: log, type: .info)
+                            return false
+                        }
+                        let contentLength: UInt64
+                        if let endRange = Range(match.range(at: 2), in: rangeHeader),
+                           let end = UInt64(rangeHeader[endRange]) {
+                            guard start <= end && end < fileSize else {
+                                os_log("Invalid Range header bounds %@ for file size %llu", log: log, type: .info, rangeHeader, fileSize)
+                                return false
+                            }
+                            contentLength = end - start + 1
+                        } else {
+                            guard start < fileSize else {
+                                os_log("Invalid Range start %@ for file size %llu", log: log, type: .info, rangeHeader, fileSize)
+                                return false
+                            }
+                            contentLength = fileSize - start
                         }
                         // create the partial file for upload
                         if let tempFileUrl = createTempFileWithRange(from: fileUrl, start: start, contentLength: contentLength) {
-                            BDPlugin.propertyLock.withLock({
-                                BDPlugin.tasksWithTempUploadFile[task.taskId] = tempFileUrl
-                            })
+                            BDPlugin.registerTempUploadFile(taskId: task.taskId, url: tempFileUrl)
                             uploadFileUrl = tempFileUrl
                         }
                         else {
@@ -465,7 +522,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             if !uploader.createMultipartFile() {
                 return false
             }
-            request.setValue("multipart/form-data; boundary=\(Uploader.boundary)", forHTTPHeaderField: "Content-Type")
+            request.setValue("multipart/form-data; boundary=\(uploader.boundary)", forHTTPHeaderField: "Content-Type")
             request.setValue("UTF-8", forHTTPHeaderField: "Accept-Charset")
             request.setValue("Keep-Alive", forHTTPHeaderField: "Connection")
             request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
@@ -475,6 +532,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             BDPlugin.propertyLock.withLock {
                 BDPlugin.uploaderForUrlSessionTaskIdentifier[urlSessionUploadTask.taskIdentifier] = uploader
             }
+            BDPlugin.registerTempUploadFile(taskId: task.taskId, url: uploader.outputFileUrl())
             urlSessionUploadTask.resume()
         }
         await postEnqueuedStatusIfNotAlreadyDone(task: task, notificationConfigJsonString: notificationConfigJsonString)
@@ -483,7 +541,8 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     
     /// Post [TaskStatus.enqueued] only if this was not already done when adding the task to the [holdingQueue]
     func postEnqueuedStatusIfNotAlreadyDone(task: Task, notificationConfigJsonString: String?) async {
-        if BDPlugin.holdingQueue?.enqueuedTaskIds.contains(task.taskId) != true {
+        let isHeld = await BDPlugin.currentHoldingQueue()?.isEnqueued(task.taskId) ?? false
+        if !isHeld {
             processStatusUpdate(task: task, status: TaskStatus.enqueued)
         }
         // register the enqueue with the notification service (for accurate groupnotification count)
@@ -495,12 +554,21 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     /// Returns the number of tasks canceled
     private func methodReset(call: FlutterMethodCall, result: @escaping FlutterResult) async {
         let group = call.arguments as! String
-        await BDPlugin.holdingQueue?.stateLock.lock()
-        var counter = BDPlugin.holdingQueue?.cancelAllTasks(group: group) ?? 0
+        let hq = BDPlugin.currentHoldingQueue()
+        var counter = await hq?.cancelAllTasks(group: group) ?? 0
         let tasksToCancel = await UrlSessionDelegate.getAllUrlSessionTasks(group: group)
-        tasksToCancel.forEach({$0.cancel()})
-        await BDPlugin.holdingQueue?.stateLock.unlock()
+        for urlSessionTask in tasksToCancel {
+            if let task = getTaskFrom(urlSessionTask: urlSessionTask) {
+                BDPlugin.removeTempUploadFile(taskId: task.taskId)
+            }
+            urlSessionTask.cancel()
+        }
         counter += tasksToCancel.count
+        let parallelDownloads = ParallelDownloader.allDownloads(group: group)
+        for download in parallelDownloads {
+            download.cancelTask()
+        }
+        counter += parallelDownloads.count
         os_log("reset removed %d unfinished tasks", log: log, type: .debug, counter)
         result(counter)
     }
@@ -508,16 +576,32 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     /// Returns a list with all tasks in progress, as a list of JSON strings, optionally filtered by [group]
     private func methodAllTasks(call: FlutterMethodCall, result: @escaping FlutterResult) async {
         let group = call.arguments as? String
+        var seenTaskIds = Set<String>()
         var tasksAsListOfJsonStrings = [String]()
-        await BDPlugin.holdingQueue?.stateLock.lock()
-        if let heldTasksJsonStrings = BDPlugin.holdingQueue?.allTasks(group: group).compactMap({jsonStringFor(task: $0)}) {
-            tasksAsListOfJsonStrings.append(contentsOf:  heldTasksJsonStrings)
+        let hq = BDPlugin.currentHoldingQueue()
+        if let heldTasks = await hq?.allTasks(group: group) {
+            for task in heldTasks {
+                if seenTaskIds.insert(task.taskId).inserted, let json = jsonStringFor(task: task) {
+                    tasksAsListOfJsonStrings.append(json)
+                }
+            }
         }
         UrlSessionDelegate.createUrlSession()
         if let urlSessionTasks = await UrlSessionDelegate.urlSession?.allTasks {
-            tasksAsListOfJsonStrings.append(contentsOf: urlSessionTasks.filter({ $0.state == .running || $0.state == .suspended }).compactMap({ getTaskFrom(urlSessionTask: $0)}).filter({group == nil || $0.group == group }).compactMap({ jsonStringFor(task: $0) }))
+            for urlSessionTask in urlSessionTasks where urlSessionTask.state == .running || urlSessionTask.state == .suspended {
+                if let task = getTaskFrom(urlSessionTask: urlSessionTask),
+                   group == nil || task.group == group,
+                   seenTaskIds.insert(task.taskId).inserted,
+                   let json = jsonStringFor(task: task) {
+                    tasksAsListOfJsonStrings.append(json)
+                }
+            }
         }
-        await BDPlugin.holdingQueue?.stateLock.unlock()
+        for task in ParallelDownloader.allTasks(group: group) {
+            if seenTaskIds.insert(task.taskId).inserted, let json = jsonStringFor(task: task) {
+                tasksAsListOfJsonStrings.append(json)
+            }
+        }
         os_log("Returning %d unfinished tasks", log: log, type: .debug, tasksAsListOfJsonStrings.count)
         result(tasksAsListOfJsonStrings)
         
@@ -529,8 +613,8 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     private func methodCancelTasksWithIds(call: FlutterMethodCall, result: @escaping FlutterResult) async {
         let taskIds = call.arguments as! [String]
         os_log("Canceling taskIds %@", log: log, type: .info, taskIds)
-        await BDPlugin.holdingQueue?.stateLock.lock()
-        let taskIdsRemovedFromHoldingQueue = BDPlugin.holdingQueue?.cancelTasksWithIds(taskIds) ?? []
+        let hq = BDPlugin.currentHoldingQueue()
+        let taskIdsRemovedFromHoldingQueue = await hq?.cancelTasksWithIds(taskIds) ?? []
         let taskIdsRemaining = taskIds.filter({ !taskIdsRemovedFromHoldingQueue.contains($0) })
         let tasksToCancel = await UrlSessionDelegate.getAllUrlSessionTasks().filter({
             guard let task = getTaskFrom(urlSessionTask: $0) else { return false }
@@ -538,9 +622,8 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         })
         tasksToCancel.forEach({$0.cancel()})
         // cancel all ParallelDownloadTasks (they would not have shown up in tasksToCancel)
-        taskIdsRemaining.forEach { ParallelDownloader.downloads[$0]?.cancelTask() }
+        taskIdsRemaining.forEach { ParallelDownloader.getDownload(for: $0)?.cancelTask() }
         result(true)
-        await BDPlugin.holdingQueue?.stateLock.unlock()
     }
     
     
@@ -548,13 +631,15 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     /// Returns Task for this taskId, or nil
     private func methodTaskForId(call: FlutterMethodCall, result: @escaping FlutterResult) async {
         let taskId = call.arguments as! String
-        await BDPlugin.holdingQueue?.stateLock.lock()
-        var foundTask = BDPlugin.holdingQueue?.taskForId(taskId)
-        if (foundTask == nil) {
+        let hq = BDPlugin.currentHoldingQueue()
+        var foundTask = await hq?.taskForId(taskId)
+        if foundTask == nil {
             foundTask = await UrlSessionDelegate.getTaskWithId(taskId: taskId)
         }
+        if foundTask == nil {
+            foundTask = ParallelDownloader.getDownload(for: taskId)?.parentTask
+        }
         result(foundTask == nil ? nil : jsonStringFor(task: foundTask!))
-        await BDPlugin.holdingQueue?.stateLock.unlock()
     }
     
     
@@ -609,7 +694,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             BDPlugin.propertyLock.withLock({
                 _ = BDPlugin.taskIdsProgrammaticallyCanceledAfterStart.remove(taskId)
             })
-            if let parallelDownloadTask = ParallelDownloader.downloads[taskId] {
+            if let parallelDownloadTask = ParallelDownloader.getDownload(for: taskId) {
                 if await parallelDownloadTask.pauseTask() {
                     os_log("Paused task with taskId %@", log: log, type: .info, taskId)
                     return true
@@ -633,7 +718,10 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             processStatusUpdate(task: task, status: .paused)
             os_log("Paused task with taskId %@", log: log, type: .info, taskId)
             // update 'paused' notification if needed
-            if let notificationConfigJsonString = BDPlugin.notificationConfigJsonStrings[taskId],
+            let notificationConfigJsonString = BDPlugin.propertyLock.withLock {
+                BDPlugin.notificationConfigJsonStrings[taskId]
+            }
+            if let notificationConfigJsonString = notificationConfigJsonString,
                let notificationConfig = notificationConfigFrom(jsonString: notificationConfigJsonString)
             {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
@@ -642,6 +730,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             }
             BDPlugin.propertyLock.withLock({
                 _ = BDPlugin.progressInfo.removeValue(forKey: taskId) // ensure .running update on resume
+                BDPlugin.initialResponseDataProcessed.remove(taskId)
             })
             return true
         } else {
@@ -667,6 +756,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
               let notificationConfig = notificationConfigFrom(jsonString: notificationConfigJsonString)
         else {
             os_log("Cannot decode Task or NotificationConfig", log: log)
+            result(nil)
             return
         }
         if (taskStatusOrdinal == nil) {
@@ -675,6 +765,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             let notificationType = notificationTypeForTaskStatus(status: TaskStatus(rawValue: taskStatusOrdinal!)!)
             updateNotification(task: task, notificationType: notificationType, notificationConfig: notificationConfig)
         }
+        result(nil)
     }
     
     
@@ -701,18 +792,23 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     
     /// Pops and returns locally stored map for this key as a JSON String, via the FlutterResult
     private func popLocalStorage(key: String, result: @escaping FlutterResult) {
-        let defaults = UserDefaults.standard
-        guard let map = defaults.dictionary(forKey: key),
-              let jsonData = try? JSONSerialization.data(withJSONObject: map),
-              let jsonString = String(data: jsonData, encoding: .utf8)
-        else {
+        let jsonString: String? = BDPlugin.localStorageLock.withLock {
+            let defaults = UserDefaults.standard
+            guard let map = defaults.dictionary(forKey: key),
+                  let jsonData = try? JSONSerialization.data(withJSONObject: map),
+                  let decoded = String(data: jsonData, encoding: .utf8)
+            else {
+                return nil
+            }
+            defaults.removeObject(forKey: key)
+            return decoded
+        }
+        guard let jsonString = jsonString else {
             os_log("Could not pop local storage for key %@", log: log, type: .info, key)
             result("{}")
             return
         }
-        defaults.removeObject(forKey: key)
         result(jsonString)
-        return
     }
     
     /// Moves a file represented by the first argument to a SharedStorage destination
@@ -759,24 +855,49 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         let args = call.arguments as! [Any]
         let taskJsonMapString = args[0] as? String
         var filePath = args[1] as? String
+        var securityScopedUrl: URL? = nil
         if filePath == nil {
             guard let task = taskFrom(jsonString: taskJsonMapString!)
             else {
                 return
             }
-            let unpacked = unpack(packedString: task.filename)
-            if let uri = unpacked.uri {
-                filePath = decodeToFileUrl(uri: uri)?.path
+            if isUriTask(task: task) {
+                let unpacked = unpack(packedString: task.filename)
+                if let uri = unpacked.uri {
+                    let resolvedFileUrl = decodeToFileUrl(uri: uri)
+                    if let directoryUri = uriFromStringValue(maybePacked: task.directory),
+                       let resolvedDirUrl = decodeToFileUrl(uri: directoryUri),
+                       let resolvedFileUrl = resolvedFileUrl,
+                       !isFileURL(resolvedFileUrl, within: resolvedDirUrl) {
+                        os_log("Refusing to open file outside task directoryUri: %@", log: log, type: .error, resolvedFileUrl.path)
+                        return
+                    }
+                    securityScopedUrl = uri.scheme == "urlbookmark" ? resolvedFileUrl : nil
+                    filePath = resolvedFileUrl?.path
+                } else {
+                    filePath = getFilePath(for: task)
+                }
             } else {
                 filePath = getFilePath(for: task)
             }
         }
-        if filePath == nil || !FileManager.default.fileExists(atPath: filePath!) {
-            os_log("File does not exist: %@", log: log, type: .info, filePath ?? "nil")
+        guard let resolvedPath = filePath else {
+            os_log("File path is nil", log: log, type: .info)
+            return
+        }
+        let exists = if let scoped = securityScopedUrl {
+            withSecurityScopedAccess(to: scoped) {
+                FileManager.default.fileExists(atPath: resolvedPath)
+            }
+        } else {
+            FileManager.default.fileExists(atPath: resolvedPath)
+        }
+        if !exists {
+            os_log("File does not exist: %@", log: log, type: .info, resolvedPath)
             return
         }
         let mimeType = args[2] as? String
-        success = doOpenFile(filePath: filePath!, mimeType: mimeType)
+        success = doOpenFile(filePath: resolvedPath, mimeType: mimeType, securityScopedUrl: securityScopedUrl)
     }
     
     /**
@@ -821,7 +942,8 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             let taskId = args[0] as? String,
             let chunkTaskId = args[1] as? String,
             let statusRawvalue = args[2] as? Int,
-            let parallelDownloadTask = ParallelDownloader.downloads[taskId]
+            let status = TaskStatus(rawValue: statusRawvalue),
+            let parallelDownloadTask = ParallelDownloader.getDownload(for: taskId)
         else {
             os_log("Could not process chunkStatusUpdate", log: log, type: .info)
             result(nil)
@@ -830,7 +952,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         let exceptionJson = args[3] as? String
         let exception = exceptionJson != nil ? taskException(jsonString: exceptionJson!) : nil
         let responseBody = args[4] as? String
-        parallelDownloadTask.chunkStatusUpdate(chunkTaskId: chunkTaskId, status: TaskStatus.init(rawValue: statusRawvalue)!, taskException: exception, responseBody: responseBody)
+        parallelDownloadTask.chunkStatusUpdate(chunkTaskId: chunkTaskId, status: status, taskException: exception, responseBody: responseBody)
         result(nil)
     }
     
@@ -840,7 +962,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             let taskId = args[0] as? String,
             let chunkTaskId = args[1] as? String,
             let progress = args[2] as? Double,
-            let parallelDownloadTask = ParallelDownloader.downloads[taskId]
+            let parallelDownloadTask = ParallelDownloader.getDownload(for: taskId)
         else {
             result(nil)
             return
@@ -878,15 +1000,26 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     }
     
     /// Configure the HoldingQueue (and create if necessary)
-    private func methodConfigHoldingQueue(call: FlutterMethodCall, result: @escaping FlutterResult) {
+    private func methodConfigHoldingQueue(call: FlutterMethodCall, result: @escaping FlutterResult) async {
         let args = call.arguments as! [Any]
         if (args.isEmpty) { // deactivate the holding queue
-            BDPlugin.holdingQueue = nil
+            let oldQueue = BDPlugin.propertyLock.withLock {
+                let q = BDPlugin.holdingQueue
+                BDPlugin.holdingQueue = nil
+                return q
+            }
+            await oldQueue?.shutdown()
         } else {
-            BDPlugin.holdingQueue = BDPlugin.holdingQueue ?? HoldingQueue()
-            BDPlugin.holdingQueue?.maxConcurrent = args[0] as! Int
-            BDPlugin.holdingQueue?.maxConcurrentByHost = args[1] as! Int
-            BDPlugin.holdingQueue?.maxConcurrentByGroup = args[2] as! Int
+            let hq = BDPlugin.propertyLock.withLock {
+                let q = BDPlugin.holdingQueue ?? HoldingQueue()
+                BDPlugin.holdingQueue = q
+                return q
+            }
+            await hq.configure(
+                maxConcurrent: args[0] as! Int,
+                maxConcurrentByHost: args[1] as! Int,
+                maxConcurrentByGroup: args[2] as! Int
+            )
         }
         result(nil)
     }
@@ -932,25 +1065,34 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     
     //MARK: UNUserNotificationCenterDelegate
     
-    @MainActor
-    public func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions
-    {
-        if ourCategories.contains(notification.request.content.categoryIdentifier) {
-            if #available(iOS 14.0, *) {
-                return UNNotificationPresentationOptions.list
-            } else {
-                return UNNotificationPresentationOptions.alert
-            }
+    public func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        guard ourCategories.contains(notification.request.content.categoryIdentifier) else {
+            // Leave foreign notifications for the host app / other plugins to present
+            return
         }
-        return []
+        if #available(iOS 14.0, *) {
+            completionHandler(UNNotificationPresentationOptions.list)
+        } else {
+            completionHandler(UNNotificationPresentationOptions.alert)
+        }
     }
     
     /// Respond to notification actions (general tap and button taps)
-    @MainActor
-    public func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async
-    {
-        if ourCategories.contains(response.notification.request.content.categoryIdentifier) {
-            // only handle "our" categories, in case another plugin is a notification center delegate
+    public func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        guard ourCategories.contains(response.notification.request.content.categoryIdentifier) else {
+            // Only handle "our" categories, in case another plugin is a notification center delegate
+            return
+        }
+        _Concurrency.Task { @MainActor in
+            defer { completionHandler() }
             let userInfo = response.notification.request.content.userInfo
             guard
                 let taskAsJsonString = userInfo["task"] as? String,
@@ -961,13 +1103,9 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             }
             switch response.actionIdentifier {
             case "pause_action":
-                guard let urlSessionTask = await UrlSessionDelegate.getUrlSessionTaskWithId(taskId: task.taskId) as? URLSessionDownloadTask,
-                      let resumeData = await urlSessionTask.cancelByProducingResumeData()
-                else {
+                if !(await self.pauseSingleTask(taskId: task.taskId)) {
                     os_log("Could not pause task in response to notification action", log: log, type: .info)
-                    return
                 }
-                _ = processResumeData(task: task, resumeData: resumeData)
                 
             case "cancel_action":
                 let urlSessionTaskToCancel = await UrlSessionDelegate.getAllUrlSessionTasks().first(where: {
@@ -975,6 +1113,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                     return taskInUrlSessionTask.taskId == task.taskId
                 })
                 urlSessionTaskToCancel?.cancel()
+                ParallelDownloader.getDownload(for: task.taskId)?.cancelTask()
                 
             case "cancel_inactive_action":
                 processStatusUpdate(task: task, status: .canceled)
@@ -991,7 +1130,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                     _Concurrency.Task {
                         if await(BDPlugin.instance.doEnqueue(taskJsonString: taskAsJsonString, notificationConfigJsonString: userInfo["notificationConfig"] as? String, resumeDataAsBase64String: resumeDataAsBase64String)) == false {
                             os_log("Could not enqueue taskId %@ to resume", log: log, type: .info, task.taskId)
-                            await BDPlugin.holdingQueue?.taskFinished(task)
+                            await BDPlugin.currentHoldingQueue()?.taskFinished(task)
                         }
                     }
                 }
@@ -1015,15 +1154,29 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                         return
                     }
                     if notificationConfig.tapOpensFile {
-                        let unpacked = unpack(packedString: task.filename)
                         var filePath: String? = nil
-                        if let uri = unpacked.uri {
-                            filePath = decodeToFileUrl(uri: uri)?.path
+                        var securityScopedUrl: URL? = nil
+                        if isUriTask(task: task) {
+                            let unpacked = unpack(packedString: task.filename)
+                            if let uri = unpacked.uri {
+                                let resolvedFileUrl = decodeToFileUrl(uri: uri)
+                                if let directoryUri = uriFromStringValue(maybePacked: task.directory),
+                                   let resolvedDirUrl = decodeToFileUrl(uri: directoryUri),
+                                   let resolvedFileUrl = resolvedFileUrl,
+                                   !isFileURL(resolvedFileUrl, within: resolvedDirUrl) {
+                                    os_log("Refusing to open notification file outside task directoryUri: %@", log: log, type: .error, resolvedFileUrl.path)
+                                } else {
+                                    securityScopedUrl = uri.scheme == "urlbookmark" ? resolvedFileUrl : nil
+                                    filePath = resolvedFileUrl?.path
+                                }
+                            } else {
+                                filePath = getFilePath(for: task)
+                            }
                         } else {
                             filePath = getFilePath(for: task)
                         }
                         if let filePath = filePath {
-                            if !doOpenFile(filePath: filePath, mimeType: nil) {
+                            if !doOpenFile(filePath: filePath, mimeType: nil, securityScopedUrl: securityScopedUrl) {
                                 os_log("Failed to open file on notification tap", log: log, type: .info)
                             }
                         } else {

@@ -50,6 +50,11 @@ func isBinaryUploadTask(task: Task) -> Bool {
     return isUploadTask(task: task) && task.post?.lowercased() == "binary"
 }
 
+/// True if this task is a UriDownloadTask or UriUploadTask
+func isUriTask(task: Task) -> Bool {
+    return task.taskType == "UriDownloadTask" || task.taskType == "UriUploadTask"
+}
+
 /// True if this is a DataTask
 func isDataTask(task: Task) -> Bool {
     return task.taskType == "DataTask"
@@ -75,11 +80,128 @@ func getFilePath(for task: Task, withFilename: String? = nil) -> String? {
     if isMultiUploadTask(task: task) && withFilename == nil {
         return ""
     }
+    let rawFilename = withFilename ?? task.filename
+    let safeFilename: String
+    if rawFilename == "?" {
+        safeFilename = rawFilename
+    } else {
+        let sanitized = sanitizeFilename(rawFilename)
+        guard !sanitized.isEmpty else {
+            os_log("Rejected invalid filename: %@", log: log, type: .error, rawFilename)
+            return nil
+        }
+        safeFilename = sanitized
+    }
     guard let directory = try? directoryForTask(task: task)
     else {
         return nil
     }
-    return directory.appendingPath(withFilename ?? task.filename).path
+    let fileUrl = directory.appendingPath(safeFilename)
+    if task.baseDirectory != BaseDirectory.root.rawValue {
+        guard isFileURL(fileUrl, within: directory) else {
+            os_log("Rejected filePath escaping task directory: %@", log: log, type: .error, fileUrl.path)
+            return nil
+        }
+    }
+    return fileUrl.path
+}
+
+private let controlCharsRegEx = try! NSRegularExpression(pattern: #"[\u0000-\u001F\u007F]"#)
+private let illegalFilenameCharsRegEx = try! NSRegularExpression(pattern: #"[:<>"|?*]"#)
+private let trailingDotsAndSpacesRegEx = try! NSRegularExpression(pattern: #"[. ]+$"#)
+private let onlyUnderscoresOrDotsRegEx = try! NSRegularExpression(pattern: #"^[_.]+$"#)
+private let windowsReservedNameRegEx = try! NSRegularExpression(
+    pattern: #"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$"#,
+    options: .caseInsensitive
+)
+
+/// Strips ASCII control characters (`0x00`–`0x1F`, `0x7F`), including `\r` and `\n`,
+/// to prevent HTTP / multipart header injection.
+func sanitizeHeaderValue(_ value: String) -> String {
+    return controlCharsRegEx.stringByReplacingMatches(
+        in: value,
+        options: [],
+        range: NSRange(value.startIndex..<value.endIndex, in: value),
+        withTemplate: ""
+    ).trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+/// Sanitizes an untrusted `rawFilename` into a safe single-segment filename.
+func sanitizeFilename(_ rawFilename: String) -> String {
+    if rawFilename == "?" {
+        return ""
+    }
+    var s = rawFilename.replacingOccurrences(of: "\\", with: "/")
+    if let lastSlash = s.lastIndex(of: "/") {
+        s = String(s[s.index(after: lastSlash)...])
+    }
+    s = controlCharsRegEx.stringByReplacingMatches(
+        in: s,
+        options: [],
+        range: NSRange(s.startIndex..<s.endIndex, in: s),
+        withTemplate: ""
+    ).trimmingCharacters(in: .whitespacesAndNewlines)
+    s = illegalFilenameCharsRegEx.stringByReplacingMatches(
+        in: s,
+        options: [],
+        range: NSRange(s.startIndex..<s.endIndex, in: s),
+        withTemplate: "_"
+    )
+    s = trailingDotsAndSpacesRegEx.stringByReplacingMatches(
+        in: s,
+        options: [],
+        range: NSRange(s.startIndex..<s.endIndex, in: s),
+        withTemplate: ""
+    )
+    if s.isEmpty || s == "." || s == ".." {
+        return ""
+    }
+    let fullRange = NSRange(s.startIndex..<s.endIndex, in: s)
+    if onlyUnderscoresOrDotsRegEx.firstMatch(in: s, options: [], range: fullRange) != nil ||
+        windowsReservedNameRegEx.firstMatch(in: s, options: [], range: fullRange) != nil {
+        return ""
+    }
+    return s
+}
+
+/// Resolves symlinks on the deepest existing ancestor of `url` and re-appends remaining
+/// standardized components so `/var` -> `/private/var` matches before file creation.
+func canonicalPath(for url: URL) -> String {
+    let standardized = url.standardizedFileURL
+    var current = standardized
+    var tailComponents: [String] = []
+    let fm = FileManager.default
+    while true {
+        if fm.fileExists(atPath: current.path) {
+            var resolved = current.resolvingSymlinksInPath()
+            for component in tailComponents.reversed() {
+                resolved = resolved.appendingPathComponent(component)
+            }
+            return resolved.standardizedFileURL.path
+        }
+        let parent = current.deletingLastPathComponent()
+        if parent.path == current.path {
+            return standardized.path
+        }
+        tailComponents.append(current.lastPathComponent)
+        current = parent
+    }
+}
+
+/// Returns `true` if `fileURL` resolves strictly inside `directoryURL`.
+func isFileURL(_ fileURL: URL, within directoryURL: URL) -> Bool {
+    let base = canonicalPath(for: directoryURL)
+    let target = canonicalPath(for: fileURL)
+    let prefix = base.hasSuffix("/") ? base : base + "/"
+    return target.hasPrefix(prefix)
+}
+
+/// Returns `true` if `dirURL` resolves to `baseURL` or a subdirectory strictly inside it.
+func isDirectoryURL(_ dirURL: URL, withinOrEqual baseURL: URL) -> Bool {
+    let base = canonicalPath(for: baseURL)
+    let target = canonicalPath(for: dirURL)
+    let prefix = base.hasSuffix("/") ? base : base + "/"
+    return target == base || target.hasPrefix(prefix)
 }
 
 func stripFileExtension ( _ filename: String ) -> String {
@@ -100,30 +222,41 @@ func suggestFilename(responseHeaders: [AnyHashable: Any], urlString: String) -> 
     do {
         if let disposition = responseHeaders["Content-Disposition"] as? String ?? responseHeaders["content-disposition"] as? String {
             // Try filename*=UTF-8'language'"encodedFilename"
-            let encodedFilenameRegEx = try NSRegularExpression(pattern: #"filename\*=\s*([^']+)'([^']*)'"?([^"]+)"?"#, options: .caseInsensitive)
+            let encodedFilenameRegEx = try NSRegularExpression(pattern: #"filename\*=\s*([^']+)'([^']*)'(?:"([^"]+)"|([^;]+))"#, options: .caseInsensitive)
             let range = NSRange(location: 0, length: disposition.utf16.count)
-            if let match = encodedFilenameRegEx.firstMatch(in: disposition, options: [], range: range) {
-                if let encodingRange = Range(match.range(at: 1), in: disposition),
-                   let filenameRange = Range(match.range(at: 3), in: disposition) {
+            if let match = encodedFilenameRegEx.firstMatch(in: disposition, options: [], range: range),
+               let encodingRange = Range(match.range(at: 1), in: disposition) {
+                let valueNSRange = match.range(at: 3).location != NSNotFound ? match.range(at: 3) : match.range(at: 4)
+                if let filenameRange = Range(valueNSRange, in: disposition) {
                     let encoding = String(disposition[encodingRange]).uppercased()
-                    let filename = String(disposition[filenameRange])
+                    let rawFilename = String(disposition[filenameRange]).trimmingCharacters(in: .whitespacesAndNewlines)
                     if encoding == "UTF-8" {
-                        if let decodedFilename = filename.removingPercentEncoding {
-                            return decodedFilename
+                        if let decodedFilename = rawFilename.removingPercentEncoding {
+                            let sanitized = sanitizeFilename(decodedFilename)
+                            if !sanitized.isEmpty {
+                                return sanitized
+                            }
                         } else {
-                            os_log("Could not interpret suggested filename (UTF-8 url encoded) %@", log: log, type: .debug, filename)
+                            os_log("Could not interpret suggested filename (UTF-8 url encoded) %@", log: log, type: .debug, rawFilename)
                         }
                     } else {
-                        return filename
+                        let sanitized = sanitizeFilename(rawFilename)
+                        if !sanitized.isEmpty {
+                            return sanitized
+                        }
                     }
                 }
             }
 
-            // Try filename="filename"
-            let plainFilenameRegEx = try NSRegularExpression(pattern: #"filename=\s*"?([^"]+)"?.*$"#, options: .caseInsensitive)
+            // Try filename="filename" or filename=filename
+            let plainFilenameRegEx = try NSRegularExpression(pattern: #"filename=\s*(?:"([^"]+)"|([^;]+))"#, options: .caseInsensitive)
             if let match = plainFilenameRegEx.firstMatch(in: disposition, options: [], range: range) {
-                if let filenameRange = Range(match.range(at: 1), in: disposition) {
-                    return String(disposition[filenameRange])
+                let valueNSRange = match.range(at: 1).location != NSNotFound ? match.range(at: 1) : match.range(at: 2)
+                if let filenameRange = Range(valueNSRange, in: disposition) {
+                    let sanitized = sanitizeFilename(String(disposition[filenameRange]))
+                    if !sanitized.isEmpty {
+                        return sanitized
+                    }
                 }
             }
         }
@@ -135,7 +268,10 @@ func suggestFilename(responseHeaders: [AnyHashable: Any], urlString: String) -> 
 
     // Try filename derived from last path segment of the url
     if let url = URL(string: urlString), !url.lastPathComponent.isEmpty {
-        return url.lastPathComponent
+        let sanitized = sanitizeFilename(url.lastPathComponent)
+        if !sanitized.isEmpty {
+            return sanitized
+        }
     }
 
     os_log("Could not parse URL pathSegment for suggested filename", log: log, type: .debug)
@@ -164,6 +300,10 @@ func taskWithSuggestedFilenameFromResponseHeaders(
     if !suggestedFilenameValue.isEmpty {
         return uniqueFilename(task: task.copyWith(filename: suggestedFilenameValue), unique: unique)
     }
+    if task.filename == "?" {
+        let fallback = String(UInt32.random(in: 1...UInt32.max))
+        return uniqueFilename(task: task.copyWith(filename: fallback), unique: unique)
+    }
     
     // If everything fails, return the task with an unchanged filename
     // except for possibly making it unique
@@ -189,18 +329,26 @@ func uniqueFilename(task: Task, unique: Bool) -> Task {
     while exists {
         let range = NSMakeRange(0, newTask.filename.utf16.count)
         let extMatch = extensionRegEx.firstMatch(in: newTask.filename, options: [], range: range)
-        let extString = extMatch != nil ? String(newTask.filename[Range(extMatch!.range, in: newTask.filename)!]) : ""
+        let extString: String
+        if let extMatch = extMatch, let swiftExtRange = Range(extMatch.range, in: newTask.filename) {
+            extString = String(newTask.filename[swiftExtRange])
+        } else {
+            extString = ""
+        }
         let seqMatch = sequenceRegEx.firstMatch(in: newTask.filename, options: [], range: range)
-        let seqString = seqMatch != nil ? String(newTask.filename[Range(seqMatch!.range(at: 1), in: newTask.filename)!]) : ""
-        let newSequence = seqString.isEmpty ? 1 : Int(seqString)! + 1
+        let seqString: String
+        if let seqMatch = seqMatch, let swiftSeqGroupRange = Range(seqMatch.range(at: 1), in: newTask.filename) {
+            seqString = String(newTask.filename[swiftSeqGroupRange])
+        } else {
+            seqString = ""
+        }
+        let newSequence = (Int(seqString) ?? 0) + 1
         let newFilename: String
-        if seqMatch == nil {
+        if let seqMatch = seqMatch, let swiftSeqRange = Range(seqMatch.range, in: newTask.filename) {
+            newFilename = "\(newTask.filename[..<swiftSeqRange.lowerBound])(\(newSequence))\(extString)"
+        } else {
             let baseNameWithoutExtension = stripFileExtension(newTask.filename)
             newFilename = "\(baseNameWithoutExtension) (\(newSequence))\(extString)"
-        } else {
-            let startOfSeq = seqMatch!.range.location
-            let index = newTask.filename.index(newTask.filename.startIndex, offsetBy: startOfSeq)
-            newFilename = "\(newTask.filename.prefix(upTo: index))(\(newSequence))\(extString)"
         }
         newTask = newTask.copyWith(filename: newFilename)
         guard let filePath = getFilePath(for: newTask) else {
@@ -220,14 +368,21 @@ func uniqueFilename(task: Task, unique: Bool) -> Task {
  */
 func parseRange(rangeStr: String) -> (Int64, Int64?) {
     let regex = try! NSRegularExpression(pattern: #"bytes=(\d*)-(\d*)"#)
-    let range = NSMakeRange(0, rangeStr.utf16.count)
-    if let match = regex.firstMatch(in: rangeStr, options: [], range: range) {
-        let start = Int64(String(rangeStr[Range(match.range(at: 1), in: rangeStr)!]))
-        let end = Int64(String(rangeStr[Range(match.range(at: 2), in: rangeStr)!]))
-        return (start!, end!)
-    } else {
+    let range = NSRange(location: 0, length: rangeStr.utf16.count)
+    guard let match = regex.firstMatch(in: rangeStr, options: [], range: range) else {
         return (0, nil)
     }
+    let start: Int64 = if let startRange = Range(match.range(at: 1), in: rangeStr), !startRange.isEmpty {
+        Int64(rangeStr[startRange]) ?? 0
+    } else {
+        0
+    }
+    let end: Int64? = if let endRange = Range(match.range(at: 2), in: rangeStr), !endRange.isEmpty {
+        Int64(rangeStr[endRange])
+    } else {
+        nil
+    }
+    return (start, end)
 }
 
 /// Returns the content length extracted from the [responseHeaders], or from
@@ -258,7 +413,9 @@ func getContentLength(responseHeaders: [AnyHashable: Any], task: Task) -> Int64 
 /// Sets the mimeType and charSet extracted from the Content-Type header
 /// in [responseHeaders] and stores in static maps keyed by [task.taskId]
 func extractContentType(responseHeaders: [AnyHashable: Any], task: Task)  {
-    guard let contentType = responseHeaders["Content-Type"] as? String else { return }
+    guard let contentType = responseHeaders.first(where: {
+        ($0.key as? String)?.lowercased() == "content-type"
+    })?.value as? String else { return }
     let regEx = try! NSRegularExpression(pattern: #"(.*);\s*charset\s*=(.*)"#)
     let range = NSMakeRange(0, contentType.utf16.count)
     let match = regEx.firstMatch(in: contentType, options: [], range: range)
@@ -287,23 +444,31 @@ func extractContentType(responseHeaders: [AnyHashable: Any], task: Task)  {
 func extractFilesData(task: Task) -> [((String, String, String))] {
     let decoder = JSONDecoder()
     guard
-        let fileFields = try? decoder.decode([String].self, from: task.fileField!.data(using: .utf8)!),
-        let filenames = try? decoder.decode([String].self, from: task.filename.data(using: .utf8)!),
-        let mimeTypes = try? decoder.decode([String].self, from: task.mimeType!.data(using: .utf8)!)
+        let fileFieldStr = task.fileField,
+        let mimeTypeStr = task.mimeType,
+        let fileFieldsData = fileFieldStr.data(using: .utf8),
+        let filenamesData = task.filename.data(using: .utf8),
+        let mimeTypesData = mimeTypeStr.data(using: .utf8),
+        let fileFields = try? decoder.decode([String].self, from: fileFieldsData),
+        let filenames = try? decoder.decode([String].self, from: filenamesData),
+        let mimeTypes = try? decoder.decode([String].self, from: mimeTypesData),
+        fileFields.count == filenames.count,
+        fileFields.count == mimeTypes.count
     else {
-        os_log("Could not parse filesData from field=%@, filename=%@ and mimeType=%@", log: log, type: .error, task.fileField!, task.filename, task.mimeType!)
+        os_log("Could not parse filesData for taskId %@", log: log, type: .error, task.taskId)
         return []
     }
     var result = [(String, String, String)]()
     for i in 0 ..< fileFields.count {
         let fileUrl = URL(string: filenames[i])
         let decodedFileUrl = fileUrl != nil ? decodeToFileUrl(uri: fileUrl!) : nil
-        if decodedFileUrl?.scheme == "file" {
+        if decodedFileUrl?.scheme == "file", let decodedPath = decodedFileUrl?.path {
             // URI mode, return path
-            result.append((fileFields[i], decodedFileUrl!.path, mimeTypes[i]))
+            result.append((fileFields[i], decodedPath, mimeTypes[i]))
         } else {
-            // file path mode
-            if FileManager.default.fileExists(atPath: filenames[i]) {
+            // Only treat explicit absolute paths as full paths; relative names always resolve
+            // against baseDirectory and directory (never process CWD).
+            if filenames[i].hasPrefix("/") && FileManager.default.fileExists(atPath: filenames[i]) {
                 result.append((fileFields[i], filenames[i], mimeTypes[i]))
             } else {
                 result.append((
@@ -329,17 +494,23 @@ func updateProgress(task: Task, totalBytesExpected: Int64, totalBytesDone: Int64
         return BDPlugin.progressInfo[task.taskId] ?? (lastProgressUpdateTime: 0.0, lastProgressValue: 0.0, lastTotalBytesDone: 0, lastNetworkSpeed: -1.0)
     })
     let now = Date().timeIntervalSince1970
-    if totalBytesExpected != NSURLSessionTransferSizeUnknown && now > info.lastProgressUpdateTime + 0.5 {
+    if totalBytesExpected > 0 && now > info.lastProgressUpdateTime + 0.5 {
         let progress = min(Double(totalBytesDone) / Double(totalBytesExpected), 0.999)
         if (progress - info.lastProgressValue > 0.02) || (progress > info.lastProgressValue && now > info.lastProgressUpdateTime + 2.5) {
             // calculate network speed and time remaining
             let now = Date().timeIntervalSince1970
             let timeSinceLastUpdate = now - info.lastProgressUpdateTime
             let bytesSinceLastUpdate = totalBytesDone - info.lastTotalBytesDone
-            let currentNetworkSpeed: Double = timeSinceLastUpdate > 3600 ? -1.0 : Double(bytesSinceLastUpdate) / timeSinceLastUpdate / 1000000.0
-            let newNetworkSpeed = info.lastNetworkSpeed == -1.0 ? currentNetworkSpeed : (info.lastNetworkSpeed * 3.0 + currentNetworkSpeed) / 4.0
+            let currentNetworkSpeed: Double = (timeSinceLastUpdate > 3600 || timeSinceLastUpdate <= 0 || bytesSinceLastUpdate < 0)
+                ? -1.0
+                : Double(bytesSinceLastUpdate) / timeSinceLastUpdate / 1000000.0
+            let newNetworkSpeed = currentNetworkSpeed == -1.0
+                ? -1.0
+                : (info.lastNetworkSpeed == -1.0 ? currentNetworkSpeed : (info.lastNetworkSpeed * 3.0 + currentNetworkSpeed) / 4.0)
             let remainingBytes = (1.0 - progress) * Double(totalBytesExpected)
-            let timeRemaining: TimeInterval = newNetworkSpeed == -1.0 ? -1.0 : (remainingBytes / newNetworkSpeed / 1000000.0)
+            let timeRemaining: TimeInterval = newNetworkSpeed > 0 && newNetworkSpeed.isFinite && remainingBytes >= 0
+                ? (remainingBytes / newNetworkSpeed / 1000000.0)
+                : -1.0
             BDPlugin.propertyLock.withLock({
                 BDPlugin.progressInfo[task.taskId] = (lastProgressUpdateTime: now, lastProgressValue: progress, lastTotalBytesDone: totalBytesDone, lastNetworkSpeed: newNetworkSpeed)
             })
@@ -428,13 +599,16 @@ func processStatusUpdate(task: Task, status: TaskStatus, taskException: TaskExce
     }
     if providesStatusUpdates(downloadTask: task) || retryNeeded {
         let arg = statusUpdate.argList()
-        if !postOnBackgroundChannel(method: "statusUpdate", task: task, arg: arg) {
+        let storeStatusLocally = {
             // store update locally as a merged task/status JSON string, without error info
-            guard let jsonData = try? JSONEncoder().encode(statusUpdate)
-            else {
+            guard let jsonData = try? JSONEncoder().encode(statusUpdate) else {
                 os_log("Could not store status update locally", log: log, type: .debug)
-                return }
+                return
+            }
             storeLocally(prefsKey: BDPlugin.keyStatusUpdateMap, taskId: task.taskId, item: jsonData)
+        }
+        if !postOnBackgroundChannel(method: "statusUpdate", task: task, arg: arg, onMainThreadFailure: storeStatusLocally) {
+            storeStatusLocally()
         }
     }
     if isFinalState(status: status) {
@@ -470,13 +644,24 @@ func processProgressUpdate(task: Task, progress: Double, expectedFileSize: Int64
         onNativeTaskProgressChange(task, progress)
     }
     if providesProgressUpdates(task: task) {
-        if (!postOnBackgroundChannel(method: "progressUpdate", task: task, arg: [progress, expectedFileSize, networkSpeed, Int(timeRemaining * 1000.0)] as [Any])) {
+        let millis = timeRemaining * 1000.0
+        // Guard against NaN, infinity, and out-of-range finite values (Double(Int.max) rounds up to 2^63)
+        let timeRemainingMillis = millis >= Double(Int.min) && millis < Double(Int.max) ? Int(millis) : -1000
+        let storeProgressLocally = {
             // store update locally as a merged task/progress JSON string
-            guard let jsonData = try? JSONEncoder().encode(TaskProgressUpdate(task: task, progress: progress, expectedFileSize: expectedFileSize))
-            else {
+            guard let jsonData = try? JSONEncoder().encode(TaskProgressUpdate(task: task, progress: progress, expectedFileSize: expectedFileSize)) else {
                 os_log("Could not store progress update locally", log: log, type: .info)
-                return }
+                return
+            }
             storeLocally(prefsKey: BDPlugin.keyProgressUpdateMap, taskId: task.taskId, item: jsonData)
+        }
+        if !postOnBackgroundChannel(
+            method: "progressUpdate",
+            task: task,
+            arg: [progress, expectedFileSize, networkSpeed, timeRemainingMillis] as [Any],
+            onMainThreadFailure: storeProgressLocally
+        ) {
+            storeProgressLocally()
         }
     }
 }
@@ -499,12 +684,27 @@ func processResumeData(task: Task, resumeData: Data) -> Bool {
     BDPlugin.propertyLock.withLock {
         BDPlugin.localResumeData[task.taskId] = resumeDataAsBase64String
     }
-    if !postOnBackgroundChannel(method: "resumeData", task: task, arg: resumeDataAsBase64String) {
-        // store resume data locally
-        guard let jsonData = try? JSONEncoder().encode(ResumeData(task: task, data: resumeDataAsBase64String))
-        else {
+    let encodeResumeData = { () -> Data? in
+        guard let jsonData = try? JSONEncoder().encode(ResumeData(task: task, data: resumeDataAsBase64String)) else {
             os_log("Could not store resume data locally", log: log, type: .info)
-            return false}
+            return nil
+        }
+        return jsonData
+    }
+    if !postOnBackgroundChannel(
+        method: "resumeData",
+        task: task,
+        arg: resumeDataAsBase64String,
+        onMainThreadFailure: {
+            if let jsonData = encodeResumeData() {
+                storeLocally(prefsKey: BDPlugin.keyResumeDataMap, taskId: task.taskId, item: jsonData)
+            }
+        }
+    ) {
+        // store resume data locally
+        guard let jsonData = encodeResumeData() else {
+            return false
+        }
         storeLocally(prefsKey: BDPlugin.keyResumeDataMap, taskId: task.taskId, item: jsonData)
     }
     return true
@@ -522,7 +722,12 @@ func getBackgroundChannel() -> FlutterMethodChannel? {
 /// Post method message on backgroundChannel with arguments and return true if this was successful
 ///
 /// [arg] can be a list or a single variable
-func postOnBackgroundChannel(method: String, task:Task, arg: Any) -> Bool {
+func postOnBackgroundChannel(
+    method: String,
+    task: Task,
+    arg: Any,
+    onMainThreadFailure: (() -> Void)? = nil
+) -> Bool {
     guard let channel = BDPlugin.backgroundChannel else {
         os_log("Could not find background channel", log: log, type: .error)
         return false
@@ -531,6 +736,7 @@ func postOnBackgroundChannel(method: String, task:Task, arg: Any) -> Bool {
         os_log("Could not convert task to JSON", log: log, type: .error)
         return false
     }
+    let forceFail = BDPlugin.forceFailPostOnBackgroundChannel
     var argsList: [Any?] = [jsonString]
     if arg is [Any?] {
         argsList.append(contentsOf: arg as! [Any?])
@@ -539,26 +745,32 @@ func postOnBackgroundChannel(method: String, task:Task, arg: Any) -> Bool {
     }
     if Thread.isMainThread {
         DispatchQueue.main.async {
-            channel.invokeMethod(method, arguments: argsList)
+            channel.invokeMethod(method, arguments: argsList, result: { r in
+                if forceFail || !((r as? Bool) == true) || BDPlugin.forceFailPostOnBackgroundChannel {
+                    onMainThreadFailure?()
+                }
+            })
         }
         return true
     }
+    let resultLock = NSLock()
     var success = false
     updatesQueue.sync {
-        let dispatchGroup = DispatchGroup()
-        dispatchGroup.enter()
+        let semaphore = DispatchSemaphore(value: 0)
         DispatchQueue.main.async {
-            channel.invokeMethod(method, arguments: argsList, result: {(r: Any?) -> () in
-                success = !(r is FlutterError)
-                if BDPlugin.forceFailPostOnBackgroundChannel {
-                    success = false
+            channel.invokeMethod(method, arguments: argsList, result: { (r: Any?) -> Void in
+                let ok = !forceFail && !BDPlugin.forceFailPostOnBackgroundChannel && (r as? Bool) == true
+                resultLock.withLock {
+                    success = ok
                 }
-                dispatchGroup.leave()
+                semaphore.signal()
             })
         }
-        dispatchGroup.wait()
+        if semaphore.wait(timeout: .now() + .seconds(5)) == .timedOut {
+            os_log("Timed out posting %{public}@ on background channel for taskId %@", log: log, type: .info, method, task.taskId)
+        }
     }
-    return success
+    return resultLock.withLock { success }
 }
 
 /// Store the [item] in preferences under [prefsKey], keyed by [taskId]
@@ -566,10 +778,12 @@ func postOnBackgroundChannel(method: String, task:Task, arg: Any) -> Bool {
 /// [item] is a JsonEncoded Data object
 func storeLocally(prefsKey: String, taskId: String,
                   item: Data) {
-    let defaults = UserDefaults.standard
-    var map = defaults.dictionary(forKey: prefsKey) ?? [:]
-    map[taskId] = String(data: item, encoding: .utf8)
-    defaults.set(map, forKey: prefsKey)
+    BDPlugin.localStorageLock.withLock {
+        let defaults = UserDefaults.standard
+        var map = defaults.dictionary(forKey: prefsKey) ?? [:]
+        map[taskId] = String(data: item, encoding: .utf8)
+        defaults.set(map, forKey: prefsKey)
+    }
 }
 
 /// Returns a JSON string for this Task, or nil
@@ -686,10 +900,33 @@ func directoryForTask(task: Task) throws ->  URL {
     } else {
         documentsURL = URL(fileURLWithPath: "/")
     }
-    return task.directory.isEmpty
-    ? documentsURL
-    : documentsURL.appendingPath(task.directory, isDirectory: true)
-    
+    let cleanDirectory = task.directory.replacingOccurrences(
+        of: #"^[/\\]+"#,
+        with: "",
+        options: .regularExpression
+    )
+    if cleanDirectory.isEmpty {
+        return documentsURL
+    }
+    if task.baseDirectory != BaseDirectory.root.rawValue {
+        let segments = cleanDirectory.components(separatedBy: CharacterSet(charactersIn: "/\\"))
+        if segments.contains("..") {
+            throw NSError(
+                domain: "BackgroundDownloader",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Directory traversal rejected: \(task.directory)"]
+            )
+        }
+    }
+    let resolvedURL = documentsURL.appendingPath(cleanDirectory, isDirectory: true)
+    if task.baseDirectory != BaseDirectory.root.rawValue && !isDirectoryURL(resolvedURL, withinOrEqual: documentsURL) {
+        throw NSError(
+            domain: "BackgroundDownloader",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "Task directory escapes baseDirectory: \(task.directory)"]
+        )
+    }
+    return resolvedURL
 }
 
 /// True if task requires WiFi, based on global and task-specific setting

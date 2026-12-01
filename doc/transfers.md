@@ -11,7 +11,7 @@ Instead of manually managing raw streams, callbacks, or task IDs, starting a tra
 On app startup (e.g. in `main()` or your top-level `initState()`), call `FileDownloader().start(autoCleanDatabase: true)`. 
 
 > [!TIP]
-> **Always use `autoCleanDatabase: true`**: While `autoCleanDatabase` defaults to `false` solely to preserve backward compatibility for legacy implementations, calling `FileDownloader().start(autoCleanDatabase: true)` is typically recommended. It automatically removes old, finished task records from the database and prevents it from growing indefinitely over time.
+> **Always use `autoCleanDatabase: true`**: While `autoCleanDatabase` defaults to `false` solely to preserve backward compatibility for legacy implementations, calling `FileDownloader().start(autoCleanDatabase: true)` is typically recommended. It automatically removes old or excess task records from the database (by `creationTime` / record count) and prevents it from growing indefinitely over time.
 
 Then simply create a `DownloadTask` (or `UploadTask` / `DataTask`) and call `FileDownloader().transfers.start`:
 
@@ -212,9 +212,9 @@ Under Android 14+ (API 34+) system requirements, **User-Initiated Data Transfer 
      url: 'https://example.com/large_video.mp4',
      filename: 'video.mp4',
      transferHints: {TransferHint.userInitiated, TransferHint.largeFile},
-     notificationConfig: const TaskNotificationConfig(
-       running: TaskNotification('Downloading', '{filename}'),
-       complete: TaskNotification('Complete', '{filename}'),
+     notificationConfig: TaskNotificationConfig(
+       running: const TaskNotification('Downloading', '{filename}'),
+       complete: const TaskNotification('Complete', '{filename}'),
        progressBar: true,
      ),
    );

@@ -15,11 +15,11 @@ import 'transfer_hint.dart';
 /// to start, batch start, reconnect to, and query background transfers.
 ///
 /// Accessed via [FileDownloader.transfers].
-class Transfers {
+class Transfers(
   /// The parent [FileDownloader] coordinating this transfer manager.
-  final FileDownloader downloader;
-  final BaseDownloader _downloader;
-
+  final FileDownloader downloader,
+  final BaseDownloader _downloader,
+) {
   final Map<String, Transfer> _transfers = {};
   final Set<String> _registeredTransferGroups = {};
 
@@ -31,7 +31,7 @@ class Transfers {
   static bool _transferAutoCleanTriggered = false;
   StreamSubscription<TaskRecord>? _databaseSubscription;
 
-  Transfers(this.downloader, this._downloader) {
+  this {
     _ensureDatabaseSubscription();
   }
 
@@ -115,7 +115,16 @@ class Transfers {
     transfer.updateStatus(TaskStatusUpdate(cleanTask, TaskStatus.enqueued));
     _notifyTransfersChanged();
 
-    await downloader.enqueue(namespacedTask);
+    final enqueued = await downloader.enqueue(namespacedTask);
+    if (!enqueued) {
+      transfer.updateStatus(
+        TaskStatusUpdate(
+          cleanTask,
+          TaskStatus.failed,
+          TaskException('Failed to enqueue task'),
+        ),
+      );
+    }
     return transfer;
   }
 
@@ -439,7 +448,6 @@ class Transfers {
     if (transfer != null) {
       transfer.updateProgress(update);
     }
-    _notifyTransfersChanged();
   }
 
   void _onTransferNotificationTap(
@@ -487,6 +495,10 @@ class Transfers {
     return transfer;
   }
 
+  bool _matchesNamespace(Task recordTask) =>
+      !downloader.hasNamespace ||
+      recordTask.group.startsWith('${downloader.namespace}.');
+
   Future<Transfer?> _findExistingInDatabase(
     Task task, {
     bool Function(Task existingTask)? matchBy,
@@ -496,7 +508,7 @@ class Transfers {
       final record = await downloader.database.recordForId(
         namespacedTask.taskId,
       );
-      if (record != null) {
+      if (record != null && _matchesNamespace(record.task)) {
         return _createTransferFromRecord(record);
       }
     }
@@ -505,6 +517,7 @@ class Transfers {
     );
     final allRecords = await downloader.database.allRecords();
     for (final record in allRecords) {
+      if (!_matchesNamespace(record.task)) continue;
       final cleanRecordTask = downloader.withoutNamespacedGroup(record.task);
       if (cleanRecordTask.group != cleanGroup) continue;
       if (matchBy != null) {
@@ -529,12 +542,20 @@ class Transfers {
         !record.task.group.startsWith('${downloader.namespace}.')) {
       return;
     }
+    if (_registeredTransferGroups.contains(record.task.group)) {
+      return;
+    }
     final cleanTask = downloader.withoutNamespacedGroup(record.task);
     final transfer = _transfers[cleanTask.taskId];
     if (transfer != null) {
-      transfer.updateStatus(
-        TaskStatusUpdate(cleanTask, record.status, record.exception),
-      );
+      if (transfer.status.isFinalState) {
+        return;
+      }
+      if (record.status != transfer.status) {
+        transfer.updateStatus(
+          TaskStatusUpdate(cleanTask, record.status, record.exception),
+        );
+      }
       if (record.progress >= 0.0 && record.progress <= 1.0) {
         transfer.updateProgress(
           TaskProgressUpdate(

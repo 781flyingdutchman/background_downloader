@@ -26,7 +26,7 @@ By using `BaseDirectory` (e.g., `.applicationDocuments`), the downloader always 
 
 ### Using Absolute Paths
 
-If you must use absolute paths, you can set `baseDirectory` to `BaseDirectory.root`. However, you are responsible for ensuring the path is valid. To help with this, you can use `Task.split(absolutePath)` which attempts to split an absolute path into the best matching `BaseDirectory`, `directory`, and `filename`.
+If you must use absolute paths, you can set `baseDirectory` to `BaseDirectory.root`. However, you are responsible for ensuring the path is valid. To help with this, you can use `await Task.split(filePath: absolutePath)` (or `Task.split(file: myFile)`) which attempts to split an absolute path into the best matching `BaseDirectory`, `directory`, and `filename`.
 
 ```dart
 // Recommended: let the downloader handle the path
@@ -48,7 +48,7 @@ final task = DownloadTask(
 
 The download directories specified in the `BaseDirectory` enum are all local to the app. To make downloaded files available to the user outside of the app, or to other apps, they need to be moved to shared or scoped storage, and this is platform dependent behavior. For example, to move the downloaded file associated with a `DownloadTask` to a shared 'Downloads' storage destination, execute the following _after_ the download has completed:
 ```dart
-final newFilepath = await FileDownloader().moveToSharedStorage(task, SharedStorage.downloads);
+final newFilePath = await FileDownloader().moveToSharedStorage(task, SharedStorage.downloads);
 if (newFilePath == null) {
   // handle error
 } else {

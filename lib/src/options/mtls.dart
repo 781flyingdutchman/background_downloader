@@ -15,70 +15,71 @@ import 'dart:io';
 ///
 /// To reset/clear mTLS for a host or globally, pass an [MTLSConfig] instance with no credentials
 /// (or `null`/`false` in configuration).
-final class MTLSConfig {
+///
+/// Asserts that parameters are legally combined (e.g. not providing both file path
+/// and raw bytes for the same asset, and ensuring both certificate and key are provided
+/// when configuring credentials).
+final class const MTLSConfig({
   /// Optional host (domain or IP) to which this mTLS configuration applies.
   /// If null, applies to all hosts / default.
-  final String? host;
+  final String? host,
 
   /// Path to client certificate / chain file (PEM or DER format).
-  final String? certificatePath;
+  final String? certificatePath,
 
   /// Bytes of client certificate / chain file (PEM or DER format).
-  final List<int>? certificateBytes;
+  final List<int>? certificateBytes,
 
   /// Path to private key file (PEM format).
-  final String? privateKeyPath;
+  final String? privateKeyPath,
 
   /// Bytes of private key file (PEM format).
-  final List<int>? privateKeyBytes;
+  final List<int>? privateKeyBytes,
 
   /// Optional password for decrypting the private key or certificate.
-  final String? password;
+  final String? password,
 
   /// Optional path to trusted server / CA certificate file.
-  final String? serverCertificatePath;
+  final String? serverCertificatePath,
 
   /// Optional bytes of trusted server / CA certificate file.
-  final List<int>? serverCertificateBytes;
+  final List<int>? serverCertificateBytes,
 
-  /// Creates an [MTLSConfig] instance.
+  /// Whether to trust system root CA certificates in addition to any configured
+  /// [serverCertificatePath] or [serverCertificateBytes].
   ///
-  /// Asserts that parameters are legally combined (e.g. not providing both file path
-  /// and raw bytes for the same asset, and ensuring both certificate and key are provided
-  /// when configuring credentials).
-  const MTLSConfig({
-    this.host,
-    this.certificatePath,
-    this.certificateBytes,
-    this.privateKeyPath,
-    this.privateKeyBytes,
-    this.password,
-    this.serverCertificatePath,
-    this.serverCertificateBytes,
-  }) : assert(
-         !(certificatePath != null && certificateBytes != null),
-         'Cannot provide both certificatePath and certificateBytes',
-       ),
-       assert(
-         !(privateKeyPath != null && privateKeyBytes != null),
-         'Cannot provide both privateKeyPath and privateKeyBytes',
-       ),
-       assert(
-         !(serverCertificatePath != null && serverCertificateBytes != null),
-         'Cannot provide both serverCertificatePath and serverCertificateBytes',
-       ),
-       assert(
-         ((certificatePath != null || certificateBytes != null) &&
-                 (privateKeyPath != null || privateKeyBytes != null)) ||
-             ((certificatePath == null && certificateBytes == null) &&
-                 (privateKeyPath == null && privateKeyBytes == null)),
-         'Both certificate and privateKey must be provided together, or both omitted for reset',
-       );
+  /// Defaults to `true`. Set to `false` when supplying a custom server/CA
+  /// certificate to enforce strict server certificate pinning.
+  final bool withTrustedRoots = true,
+}) {
+  this
+    : assert(
+        !(certificatePath != null && certificateBytes != null),
+        'Cannot provide both certificatePath and certificateBytes',
+      ),
+      assert(
+        !(privateKeyPath != null && privateKeyBytes != null),
+        'Cannot provide both privateKeyPath and privateKeyBytes',
+      ),
+      assert(
+        !(serverCertificatePath != null && serverCertificateBytes != null),
+        'Cannot provide both serverCertificatePath and serverCertificateBytes',
+      ),
+      assert(
+        ((certificatePath != null || certificateBytes != null) &&
+                (privateKeyPath != null || privateKeyBytes != null)) ||
+            ((certificatePath == null && certificateBytes == null) &&
+                (privateKeyPath == null && privateKeyBytes == null)),
+        'Both certificate and privateKey must be provided together, or both omitted for reset',
+      );
 
-  /// Returns true if client certificate and key credentials are specified.
+  /// Returns true if client certificate/key credentials or custom server CA
+  /// certificates are specified.
   bool get hasCredentials =>
-      (certificatePath != null || certificateBytes != null) &&
-      (privateKeyPath != null || privateKeyBytes != null);
+      ((certificatePath != null || certificateBytes != null) &&
+          (privateKeyPath != null || privateKeyBytes != null)) ||
+      serverCertificatePath != null ||
+      serverCertificateBytes != null;
 
   /// Returns true if this configuration is a reset configuration (no credentials).
   bool get isReset => !hasCredentials;
@@ -98,15 +99,9 @@ final class MTLSConfig {
     }
 
     if (serverCertificatePath != null) {
-      context.setTrustedCertificates(
-        serverCertificatePath!,
-        password: password,
-      );
+      context.setTrustedCertificates(serverCertificatePath!);
     } else if (serverCertificateBytes != null) {
-      context.setTrustedCertificatesBytes(
-        serverCertificateBytes!,
-        password: password,
-      );
+      context.setTrustedCertificatesBytes(serverCertificateBytes!);
     }
   }
 
@@ -122,7 +117,8 @@ final class MTLSConfig {
           _listEquals(privateKeyBytes, other.privateKeyBytes) &&
           password == other.password &&
           serverCertificatePath == other.serverCertificatePath &&
-          _listEquals(serverCertificateBytes, other.serverCertificateBytes);
+          _listEquals(serverCertificateBytes, other.serverCertificateBytes) &&
+          withTrustedRoots == other.withTrustedRoots;
 
   @override
   int get hashCode =>
@@ -133,7 +129,8 @@ final class MTLSConfig {
       Object.hashAll(privateKeyBytes ?? []) ^
       password.hashCode ^
       serverCertificatePath.hashCode ^
-      Object.hashAll(serverCertificateBytes ?? []);
+      Object.hashAll(serverCertificateBytes ?? []) ^
+      withTrustedRoots.hashCode;
 }
 
 bool _listEquals(List<int>? a, List<int>? b) {

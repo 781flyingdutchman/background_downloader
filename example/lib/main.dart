@@ -3,9 +3,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:background_downloader/background_downloader.dart';
-// Keep the Flutter SDK export for compatibility with older SDKs.
-// ignore: deprecated_member_use
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:logging/logging.dart';
 
 void main() {
@@ -18,9 +16,7 @@ void main() {
   runApp(const MyApp());
 }
 
-class MyApp extends StatefulWidget {
-  const MyApp({super.key});
-
+class const MyApp({super.key}) extends StatefulWidget {
   @override
   State<MyApp> createState() => _MyAppState();
 }
@@ -824,9 +820,7 @@ class _MyAppState extends State<MyApp> {
 }
 
 /// Segmented button for WiFi requirement configuration
-class RequireWiFiChoice extends StatefulWidget {
-  const RequireWiFiChoice({super.key});
-
+class const RequireWiFiChoice({super.key}) extends StatefulWidget {
   @override
   State<RequireWiFiChoice> createState() => _RequireWiFiChoiceState();
 }

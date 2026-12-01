@@ -7,43 +7,28 @@ import 'models.dart';
 import 'task.dart';
 
 /// Commands to be executed by the background isolate
-sealed class JsonCommand {
-  final int id;
-  const JsonCommand(this.id);
-}
+sealed class const JsonCommand(final int id);
 
-class _TaskFromJson extends JsonCommand {
-  final String jsonString;
-  const _TaskFromJson(super.id, this.jsonString);
-}
+class const _TaskFromJson(super.id, final String jsonString)
+    extends JsonCommand;
 
-class _DownloadTaskListFromJson extends JsonCommand {
-  final String jsonString;
-  const _DownloadTaskListFromJson(super.id, this.jsonString);
-}
+class const _DownloadTaskListFromJson(super.id, final String jsonString)
+    extends JsonCommand;
 
-class _TaskListFromListStrings extends JsonCommand {
-  final List<dynamic> jsonStrings;
-  const _TaskListFromListStrings(super.id, this.jsonStrings);
-}
+class const _TaskListFromListStrings(super.id, final List<dynamic> jsonStrings)
+    extends JsonCommand;
 
-class _TaskAndNotificationConfigJsonStrings extends JsonCommand {
-  final List<Task> tasks;
-  final Set<TaskNotificationConfig> notificationConfigs;
-  const _TaskAndNotificationConfigJsonStrings(
-    super.id,
-    this.tasks,
-    this.notificationConfigs,
-  );
-}
+class const _TaskAndNotificationConfigJsonStrings(
+  super.id,
+  final List<Task> tasks,
+  final Set<TaskNotificationConfig> notificationConfigs,
+) extends JsonCommand;
 
 /// Singleton object that manages a background isolate for JSON encoding/decoding
-class JsonProcessor {
+class JsonProcessor._internal() {
   static final JsonProcessor _instance = JsonProcessor._internal();
 
   factory JsonProcessor() => _instance;
-
-  JsonProcessor._internal();
 
   Isolate? _isolate;
   SendPort? _sendPort;
@@ -179,13 +164,7 @@ class JsonProcessor {
   }
 }
 
-class _JsonResponse {
-  final int id;
-  final dynamic result;
-  final Object? error;
-
-  _JsonResponse(this.id, this.result, this.error);
-}
+class _JsonResponse(final int id, final dynamic result, final Object? error);
 
 void _isolateMain(SendPort mainSendPort) {
   final receivePort = ReceivePort();

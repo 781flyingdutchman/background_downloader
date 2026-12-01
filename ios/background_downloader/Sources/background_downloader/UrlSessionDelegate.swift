@@ -12,6 +12,7 @@ import os.log
 public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownloadDelegate, URLSessionDataDelegate {
     
     static let instance = UrlSessionDelegate()
+    private static let sessionLock = NSLock()
     static var urlSession: URLSession?
     public static var sessionIdentifier = "com.bbflight.background_downloader.Downloader"
     public static var backgroundCompletionHandler: (() -> Void)?
@@ -40,8 +41,8 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                 return (.cancel, nil)
             }
         }
-        // check & process onStartCalback and onAuthCallback
-        guard bgdTask.options?.hasOnStartCallback() == true || bgdTask.options?.auth?.hasOnAuthCallback() == true
+        // check & process onStartCallback and Auth options
+        guard bgdTask.options?.hasOnStartCallback() == true || bgdTask.options?.auth != nil
         else {
             return (.continueLoading, nil)
         }
@@ -70,6 +71,43 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         newRequest.allowsCellularAccess = request.allowsCellularAccess
         return (URLSession.DelayedRequestDisposition.useNewRequest, newRequest)
     }
+
+    /// Intercepts HTTP redirects to block non-HTTP(S) schemes, refuse HTTPS -> HTTP downgrades,
+    /// and strip custom authentication headers on cross-origin redirects.
+    public func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let nextUrl = request.url,
+              let nextScheme = nextUrl.scheme?.lowercased(),
+              (nextScheme == "http" || nextScheme == "https"),
+              let nextHost = nextUrl.host,
+              !nextHost.isEmpty
+        else {
+            os_log("Blocking redirect to invalid or non-HTTP(S) URL", log: log, type: .info)
+            completionHandler(nil)
+            return
+        }
+        let previousUrl = response.url ?? task.originalRequest?.url
+        if let prevScheme = previousUrl?.scheme?.lowercased(),
+           prevScheme == "https" && nextScheme == "http" {
+            os_log("Blocking HTTPS to HTTP downgrade redirect", log: log, type: .info)
+            completionHandler(nil)
+            return
+        }
+        var sanitizedRequest = request
+        if let prevUrl = previousUrl, !isSameOrigin(prevUrl, nextUrl) {
+            if let allHeaders = sanitizedRequest.allHTTPHeaderFields {
+                for key in allHeaders.keys where !isRedirectSafeHeader(key) {
+                    sanitizedRequest.setValue(nil, forHTTPHeaderField: key)
+                }
+            }
+        }
+        completionHandler(sanitizedRequest)
+    }
     
     /// Handle task completion
     ///
@@ -85,31 +123,34 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
             os_log("Could not find task related to urlSessionTask %d", log: log, type: .error, task.taskIdentifier)
             return
         }
-        if BDPlugin.propertyLock.withLock( {
-            BDPlugin.taskIdsProgrammaticallyCanceledBeforeStart.remove(bgdTask.taskId) != nil
-        }) {
-            // task was canceled before start and the
-            // status update already generated, so simply return without any further processing
-            return
-        }
         let multipartUploader = BDPlugin.propertyLock.withLock {
             BDPlugin.uploaderForUrlSessionTaskIdentifier.removeValue(forKey: task.taskIdentifier)
         }
         if let uploader = multipartUploader {
             try? FileManager.default.removeItem(at: uploader.outputFileUrl())
         }
+        BDPlugin.removeTempUploadFile(taskId: bgdTask.taskId)
+        if let hq = BDPlugin.currentHoldingQueue() {
+            _Concurrency.Task {
+                await hq.taskFinished(bgdTask)
+            }
+        }
+        if BDPlugin.propertyLock.withLock({
+            BDPlugin.taskIdsProgrammaticallyCanceledBeforeStart.remove(bgdTask.taskId) != nil
+        }) {
+            // task was canceled before start and the
+            // status update already generated, so clean up remaining per-task state and return
+            BDPlugin.propertyLock.withLock {
+                BDPlugin.initialResponseDataProcessed.remove(bgdTask.taskId)
+                BDPlugin.responseBodyData.removeValue(forKey: bgdTask.taskId)
+                BDPlugin.remainingBytesToDownload.removeValue(forKey: bgdTask.taskId)
+            }
+            return
+        }
         let responseStatusCode = (task.response as? HTTPURLResponse)?.statusCode ?? 0
         let responseStatusDescription = HTTPURLResponse.localizedString(forStatusCode: responseStatusCode)
         let responseHeaders = (task.response as? HTTPURLResponse)?.allHeaderFields
         let notificationConfig = getNotificationConfigFrom(urlSessionTask: task)
-        if let tempUploadUrl = BDPlugin.propertyLock.withLock({ BDPlugin.tasksWithTempUploadFile.removeValue(forKey: bgdTask.taskId) }) {
-            try? FileManager.default.removeItem(at: tempUploadUrl)
-        }
-        if BDPlugin.holdingQueue != nil {
-            _Concurrency.Task {
-                await BDPlugin.holdingQueue?.taskFinished(bgdTask)
-            }
-        }
         let responseBody = getResponseBody(taskId: bgdTask.taskId)
         let taskWasProgramaticallyCanceledAfterStart = BDPlugin.propertyLock.withLock( {
             BDPlugin.taskIdsProgrammaticallyCanceledAfterStart.remove(bgdTask.taskId) != nil
@@ -157,9 +198,11 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                 else {
                     os_log("Error for taskId %@: %@", log: log, type: .error, bgdTask.taskId, error!.localizedDescription)
                     processStatusUpdate(task: bgdTask, status: .failed, taskException: TaskException(type: .general, httpResponseCode: -1, description: error!.localizedDescription))
+                    // replace the 'running' notification, unless the task will be retried
+                    notificationType = bgdTask.retriesRemaining > 0 ? nil : .error
                 }
             }
-            if isDownloadTask(task: bgdTask) && notificationType != nil {
+            if (isDownloadTask(task: bgdTask) || isUploadTask(task: bgdTask)) && notificationType != nil {
                 updateNotification(task: bgdTask, notificationType: notificationType!, notificationConfig: notificationConfig)
             }
             return
@@ -175,8 +218,10 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
             : responseStatusCode == 404
             ? TaskStatus.notFound
             : TaskStatus.failed
-            let notificationType = finalStatus == .complete ? NotificationType.complete : NotificationType.error 
-            updateNotification(task: bgdTask, notificationType: notificationType, notificationConfig: notificationConfig)
+            if finalStatus != .failed || bgdTask.retriesRemaining == 0 {
+                let notificationType = finalStatus == .complete ? NotificationType.complete : NotificationType.error
+                updateNotification(task: bgdTask, notificationType: notificationType, notificationConfig: notificationConfig)
+            }
             processStatusUpdate(task: bgdTask, status: finalStatus, taskException: taskException, responseBody: responseBody, responseHeaders: responseHeaders, responseStatusCode: responseStatusCode)
         }
     }
@@ -215,7 +260,9 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                     BDPlugin.initialResponseDataProcessed.insert(task.taskId)
                 })
                 // get suggested filename if needed
-                let (filename, uri) = unpack(packedString: task.filename)
+                let (filename, uri) = isUriTask(task: task)
+                    ? unpack(packedString: task.filename)
+                    : (filename: task.filename, uri: nil)
                 if filename == "?" {
                     if (uri == nil) {
                         let newTask = taskWithSuggestedFilenameFromResponseHeaders(task: task, responseHeaders: response.allHeaderFields)
@@ -225,7 +272,8 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                         }
                     } else {
                         let suggestedFilename = suggestFilename(responseHeaders: response.allHeaderFields, urlString: task.url)
-                        let packed = pack(filename: suggestedFilename.isEmpty ? "unknown" : suggestedFilename, uri: uri!)
+                        let safeSuggested = suggestedFilename.isEmpty ? String(UInt32.random(in: 1...UInt32.max)) : suggestedFilename
+                        let packed = pack(filename: safeSuggested, uri: uri!)
                         let newTask = task.copyWith(filename: packed)
                         storeModifiedTask(task: newTask)
                         task = newTask
@@ -233,16 +281,18 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                 }
                 extractContentType(responseHeaders: response.allHeaderFields, task: task)
                 // obtain content length override, if needed and available
-                if totalBytesExpectedToWrite == -1 {
+                var resolvedContentLength = totalBytesExpectedToWrite
+                if resolvedContentLength == -1 {
                     let contentLength = getContentLength(responseHeaders: response.allHeaderFields, task: task)
                     if contentLength != -1 {
+                        resolvedContentLength = contentLength
                         BDPlugin.propertyLock.withLock({
                             BDPlugin.tasksWithContentLengthOverride[task.taskId] = contentLength
                         })
                     }
                 }
                 // Check if there is enough space
-                if insufficientSpace(contentLength: totalBytesExpectedToWrite) {
+                if insufficientSpace(contentLength: resolvedContentLength) {
                     let notProgrammaticallyCancelled = BDPlugin.propertyLock.withLock({
                         !BDPlugin.taskIdsProgrammaticallyCanceledAfterStart.contains(task.taskId)
                     })
@@ -274,7 +324,11 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         }
         let contentLength = BDPlugin.propertyLock.withLock({
             let l = totalBytesExpectedToWrite != -1 ? totalBytesExpectedToWrite : BDPlugin.tasksWithContentLengthOverride[task.taskId] ?? -1
-            BDPlugin.remainingBytesToDownload[task.taskId] = l - totalBytesWritten
+            if l > 0 {
+                BDPlugin.remainingBytesToDownload[task.taskId] = max(0, l - totalBytesWritten)
+            } else {
+                BDPlugin.remainingBytesToDownload.removeValue(forKey: task.taskId)
+            }
             return l
         })
         updateProgress(task: task, totalBytesExpected: contentLength, totalBytesDone: totalBytesWritten)
@@ -320,7 +374,7 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
             return}
         let responseHeaders = response.allHeaderFields
         let taskId = task.taskId
-        let (mimeType, charSet) = BDPlugin.propertyLock.withLock({
+        var (mimeType, charSet) = BDPlugin.propertyLock.withLock({
             let mimeType = BDPlugin.mimeTypes.removeValue(forKey: taskId)
             let charSet = BDPlugin.charSets.removeValue(forKey: taskId)
             BDPlugin.tasksWithModifications.removeValue(forKey: taskId)
@@ -328,16 +382,22 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
             BDPlugin.initialResponseDataProcessed.remove(taskId)
             return (mimeType, charSet)
         })
+        if mimeType == nil && charSet == nil {
+            extractContentType(responseHeaders: responseHeaders, task: task)
+            (mimeType, charSet) = BDPlugin.propertyLock.withLock({
+                (BDPlugin.mimeTypes.removeValue(forKey: taskId), BDPlugin.charSets.removeValue(forKey: taskId))
+            })
+        }
         let notificationConfig = getNotificationConfigFrom(urlSessionTask: downloadTask)
         if response.statusCode == 404 {
-            let responseBody = readFile(url: location)
+            let responseBody = readFile(url: location, maxBytes: UrlSessionDelegate.maxErrorBodyBytes)
             processStatusUpdate(task: task, status: TaskStatus.notFound, responseBody: responseBody, responseHeaders: responseHeaders, responseStatusCode: response.statusCode)
             updateNotification(task: task, notificationType: .error, notificationConfig: notificationConfig)
             return
         }
         if !(200...206).contains(response.statusCode)   {
             os_log("TaskId %@ returned response code %d", log: log,  type: .info, task.taskId, response.statusCode)
-            let responseBody = readFile(url: location)
+            let responseBody = readFile(url: location, maxBytes: UrlSessionDelegate.maxErrorBodyBytes)
             processStatusUpdate(task: task, status: TaskStatus.failed, taskException: TaskException(type: .httpResponse, httpResponseCode: response.statusCode, description: responseBody?.isEmpty == false ? responseBody! : HTTPURLResponse.localizedString(forStatusCode: response.statusCode)))
             if task.retriesRemaining == 0 {
                 // update notification only if no retries remaining
@@ -369,8 +429,26 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                 var fileUrl: URL?
                 
                 // filename field can contain filename and/or a file url (if already started)
-                let unpackedFilename = unpack(packedString: task.filename)
-                let filename = unpackedFilename.filename ?? "unknown"
+                let unpackedFilename = isUriTask(task: task)
+                    ? unpack(packedString: task.filename)
+                    : (filename: task.filename, uri: nil)
+                var resolvedFilename = unpackedFilename.filename ?? ""
+                if resolvedFilename == "?" {
+                    if isUriTask(task: task) {
+                        resolvedFilename = suggestFilename(responseHeaders: responseHeaders, urlString: task.url)
+                    } else {
+                        let newTask = taskWithSuggestedFilenameFromResponseHeaders(task: task, responseHeaders: responseHeaders)
+                        if newTask.filename != task.filename {
+                            task = newTask
+                            resolvedFilename = newTask.filename
+                        }
+                    }
+                }
+                let sanitized = sanitizeFilename(resolvedFilename)
+                let filename = sanitized.isEmpty ? String(UInt32.random(in: 1...UInt32.max)) : sanitized
+                if !isUriTask(task: task) && task.filename == "?" {
+                    task = task.copyWith(filename: filename)
+                }
                 fileUrl = unpackedFilename.uri
                 // directory may contain a path or a Uri representing the full destination directory
                 if let directoryUri = uriFromStringValue(maybePacked: task.directory) {
@@ -406,26 +484,41 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                                                   description: "Could not determine directory or file Uri")
                     return
                 }
+
+                // Verify resolved destination file stays strictly within target directory
+                if task.baseDirectory != BaseDirectory.root.rawValue || uriFromStringValue(maybePacked: task.directory) != nil {
+                    guard isFileURL(fileUrl, within: directoryUri) else {
+                        os_log("Destination file escapes target directory: %@", log: log, type: .error, fileUrl.path)
+                        taskException = TaskException(
+                            type: .fileSystem,
+                            httpResponseCode: -1,
+                            description: "Destination file escapes target directory"
+                        )
+                        return
+                    }
+                }
                 
                 do {
-                    if !FileManager.default.fileExists(atPath: directoryUri.path) {
-                        try FileManager.default.createDirectory(at: directoryUri, withIntermediateDirectories: true)
-                    }
-                    
-                    if FileManager.default.fileExists(atPath: fileUrl.path) {
-                        try FileManager.default.removeItem(at: fileUrl)
-                    }
-                    
-                    try FileManager.default.moveItem(at: location, to: fileUrl)
-                    
-                    do {
-                        if UserDefaults.standard.bool(forKey: BDPlugin.keyConfigExcludeFromCloudBackup)
-                        {
-                            try fileUrl.setCloudBackup(exclude: true)
-                            os_log("Excluded from iCloud backup: %@", log: log, type: .info, fileUrl.path)
+                    try withSecurityScopedAccess(to: directoryUri) {
+                        if !FileManager.default.fileExists(atPath: directoryUri.path) {
+                            try FileManager.default.createDirectory(at: directoryUri, withIntermediateDirectories: true)
                         }
-                    } catch {
-                        os_log("Could not exclude from iCloud backup: %@ - %@", log: log, type: .info, fileUrl.path, error.localizedDescription)
+                        
+                        if FileManager.default.fileExists(atPath: fileUrl.path) {
+                            try FileManager.default.removeItem(at: fileUrl)
+                        }
+                        
+                        try FileManager.default.moveItem(at: location, to: fileUrl)
+                        
+                        do {
+                            if UserDefaults.standard.bool(forKey: BDPlugin.keyConfigExcludeFromCloudBackup)
+                            {
+                                try fileUrl.setCloudBackup(exclude: true)
+                                os_log("Excluded from iCloud backup: %@", log: log, type: .info, fileUrl.path)
+                            }
+                        } catch {
+                            os_log("Could not exclude from iCloud backup: %@ - %@", log: log, type: .info, fileUrl.path, error.localizedDescription)
+                        }
                     }
                     finalStatus = TaskStatus.complete
                     
@@ -436,7 +529,7 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                 }
             } else {
                 // this is a DataTask, so we read the file as the responseBody
-                responseBody = readFile(url: location)
+                responseBody = readFile(url: location, maxBytes: UrlSessionDelegate.maxResponseBodyBytes)
                 try? FileManager.default.removeItem(at: location);
                 finalStatus = .complete
             }
@@ -447,6 +540,9 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
     
     //MARK: URLSessionDataDelegate
     
+    static let maxErrorBodyBytes = 256 * 1024 // 256 KB
+    static let maxResponseBodyBytes = 10 * 1024 * 1024 // 10 MB
+
     /// Collects incoming data following a file upload, by appending the data block to a static dictionary keyed by taskId
     public func urlSession(
         _ session: URLSession,
@@ -461,8 +557,16 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         }
         BDPlugin.propertyLock.withLock({
             var dataList = BDPlugin.responseBodyData[task.taskId] ?? []
-            dataList.append(data)
-            BDPlugin.responseBodyData[task.taskId] = dataList
+            let currentSize = dataList.reduce(0) { $0 + $1.count }
+            let remaining = UrlSessionDelegate.maxResponseBodyBytes - currentSize
+            if remaining > 0 {
+                if data.count <= remaining {
+                    dataList.append(data)
+                } else {
+                    dataList.append(data.prefix(remaining))
+                }
+                BDPlugin.responseBodyData[task.taskId] = dataList
+            }
         })
     }
     
@@ -478,18 +582,22 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                 os_log("No handler or no identifier match in urlSessionDidFinishEvents", log: log, type: .info)
                 return
             }
+            UrlSessionDelegate.backgroundCompletionHandler = nil
             handler()
         }
     }
     
     //MARK: Helpers
     
-    /// Read the contents of a file to a String, or nil if unable
-    private func readFile(url: URL) -> String? {
+    /// Read up to `maxBytes` of a file to a UTF-8 String (lossily decoding invalid bytes), or nil if unable
+    private func readFile(url: URL, maxBytes: Int = maxResponseBodyBytes) -> String? {
         do {
-            let data = try Data(contentsOf: url)
-            let string = String(data: data, encoding: .utf8)
-            return string
+            let handle = try FileHandle(forReadingFrom: url)
+            defer {
+                try? handle.close()
+            }
+            let data = try handle.read(upToCount: maxBytes) ?? Data()
+            return String(decoding: data, as: UTF8.self)
         } catch {
             return nil
         }
@@ -497,59 +605,73 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
     
     /// Get response body for upload task with this [taskId]
     private func getResponseBody(taskId: String) -> String? {
-        guard let dataList = BDPlugin.propertyLock.withLock( { BDPlugin.responseBodyData[taskId] }) else {
+        guard let dataList = BDPlugin.propertyLock.withLock( { BDPlugin.responseBodyData[taskId] }),
+              !dataList.isEmpty else {
             return nil
         }
-        var allData: Data? = nil
+        var allData = Data()
         dataList.forEach { data in
-            if allData == nil {
-                allData = data
-            } else {
-                allData?.append(data)
-            }
+            allData.append(data)
         }
-        if (allData == nil) {
-            return nil
-        }
-        return String(data: allData!, encoding: .utf8)!
+        return String(decoding: allData, as: UTF8.self)
     }
     
     //MARK: UrlSession and related Task helpers
     
+    /// Applies shared timeout and proxy configuration to `config`.
+    private static func applyConfiguredSessionSettings(to config: URLSessionConfiguration, logSettings: Bool) {
+        let defaults = UserDefaults.standard
+        let storedTimeoutIntervalForResource = defaults.double(forKey: BDPlugin.keyConfigResourceTimeout) // seconds
+        let timeOutIntervalForResource = storedTimeoutIntervalForResource > 0 ? storedTimeoutIntervalForResource : BDPlugin.defaultResourceTimeout
+        config.timeoutIntervalForResource = timeOutIntervalForResource
+        let storedTimeoutIntervalForRequest = defaults.double(forKey: BDPlugin.keyConfigRequestTimeout) // seconds
+        let timeoutIntervalForRequest = storedTimeoutIntervalForRequest > 0 ? storedTimeoutIntervalForRequest : BDPlugin.defaultRequestTimeout
+        config.timeoutIntervalForRequest = timeoutIntervalForRequest
+        let proxyAddress = defaults.string(forKey: BDPlugin.keyConfigProxyAdress)
+        let proxyPort = defaults.integer(forKey: BDPlugin.keyConfigProxyPort)
+        if let address = proxyAddress, !address.isEmpty, (1...65535).contains(proxyPort) {
+            config.connectionProxyDictionary = [
+                kCFNetworkProxiesHTTPEnable: true,
+                kCFNetworkProxiesHTTPProxy: address,
+                kCFNetworkProxiesHTTPPort: proxyPort,
+                "HTTPSEnable": true,
+                "HTTPSProxy": address,
+                "HTTPSPort": proxyPort
+            ]
+            if logSettings {
+                os_log("Using proxy %@:%d for all tasks", log: log, type: .info, address, proxyPort)
+            }
+        } else if logSettings {
+            os_log("Not using proxy for any task", log: log, type: .info)
+        }
+        if logSettings {
+            os_log("timeoutIntervalForResource = %d seconds", log: log, type: .info, Int(timeOutIntervalForResource))
+            os_log("timeoutIntervalForRequest = %d seconds", log: log, type: .info, Int(timeoutIntervalForRequest))
+        }
+    }
+
     /// Creates a urlSession
     ///
     /// Configures defaultResourceTimeout, defaultRequestTimeout and proxy based on configuration parameters,
     /// or defaults
     static func createUrlSession() -> Void {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
         if UrlSessionDelegate.urlSession != nil {
             return
         }
         let config = URLSessionConfiguration.background(withIdentifier: UrlSessionDelegate.sessionIdentifier)
-        let defaults = UserDefaults.standard
-        let storedTimeoutIntervalForResource = defaults.double(forKey: BDPlugin.keyConfigResourceTimeout) // seconds
-        let timeOutIntervalForResource = storedTimeoutIntervalForResource > 0 ? storedTimeoutIntervalForResource : BDPlugin.defaultResourceTimeout
-        os_log("timeoutIntervalForResource = %d seconds", log: log, type: .info, Int(timeOutIntervalForResource))
-        config.timeoutIntervalForResource = timeOutIntervalForResource
-        let storedTimeoutIntervalForRequest = defaults.double(forKey: BDPlugin.keyConfigRequestTimeout) // seconds
-        let timeoutIntervalForRequest = storedTimeoutIntervalForRequest > 0 ? storedTimeoutIntervalForRequest : BDPlugin.defaultRequestTimeout
-        os_log("timeoutIntervalForRequest = %d seconds", log: log, type: .info, Int(timeoutIntervalForRequest))
-        config.timeoutIntervalForRequest = timeoutIntervalForRequest
-        let proxyAddress = defaults.string(forKey: BDPlugin.keyConfigProxyAdress)
-        let proxyPort = defaults.integer(forKey: BDPlugin.keyConfigProxyPort)
-        if (proxyAddress != nil && proxyPort != 0) {
-            config.connectionProxyDictionary = [
-                kCFNetworkProxiesHTTPEnable: true,
-                kCFNetworkProxiesHTTPProxy: proxyAddress!,
-                kCFNetworkProxiesHTTPPort: proxyPort,
-                "HTTPSEnable": true,
-                "HTTPSProxy": proxyAddress!,
-                "HTTPSPort": proxyPort
-            ]
-            os_log("Using proxy %@:%d for all tasks", log: log, type: .info, proxyAddress!, proxyPort)
-        } else {
-            os_log("Not using proxy for any task", log: log, type: .info)
-        }
+        applyConfiguredSessionSettings(to: config, logSettings: true)
         UrlSessionDelegate.urlSession = URLSession(configuration: config, delegate: UrlSessionDelegate.instance, delegateQueue: nil)
+    }
+
+    /// Creates a foreground ephemeral `URLSession` sharing the plugin's timeout, proxy, and redirect delegate
+    /// settings (used for HEAD probes in `ParallelDownloader`, since background `URLSession` forbids
+    /// completion-handler data tasks).
+    static func createConfiguredForegroundSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        applyConfiguredSessionSettings(to: config, logSettings: false)
+        return URLSession(configuration: config, delegate: UrlSessionDelegate.instance, delegateQueue: nil)
     }
     
     /// Return all tasks in this urlSession
@@ -610,13 +732,17 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
             guard let newAuth = authTask?.options?.auth else { return (authTask ?? task, taskWasModified) }
             // Insert query parameters and headers
             taskWasModified = true
+            let queryParams = newAuth.getExpandedAccessQueryParams()
             let uri = newAuth.addOrUpdateQueryParams(
                 url: authTask!.url,
-                queryParams: newAuth.getExpandedAccessQueryParams()
+                queryParams: queryParams
             )
+            let updatedUrls = authTask!.urls?.map { chunkUrl in
+                newAuth.addOrUpdateQueryParams(url: chunkUrl, queryParams: queryParams)?.absoluteString ?? chunkUrl
+            }
             var headers = authTask!.headers
             headers.merge(newAuth.getExpandedAccessHeaders()) { (_, new) in new }
-            authTask = authTask!.copyWith(url: uri.absoluteString, headers: headers)
+            authTask = authTask!.copyWith(url: uri?.absoluteString ?? authTask!.url, urls: updatedUrls, headers: headers)
         }
         authTask = authTask ?? task
         guard task.options?.hasOnStartCallback() == true else { return (authTask!, taskWasModified) }

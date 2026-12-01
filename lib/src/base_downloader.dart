@@ -108,6 +108,15 @@ abstract base class BaseDownloader {
   /// Groups tracked in persistent database
   final trackedGroups = <String?>{};
 
+  /// Group prefixes tracked in persistent database (e.g. for scoped instances)
+  final trackedGroupPrefixes = <String>{};
+
+  /// Returns true if [group] is currently tracked in the database
+  bool isGroupTracked(String group) =>
+      trackedGroups.contains(null) ||
+      trackedGroups.contains(group) ||
+      trackedGroupPrefixes.any(group.startsWith);
+
   /// Map of tasks and completer to indicate whether task can be resumed
   final canResumeTask = <Task, Completer<bool>>{};
 
@@ -353,6 +362,7 @@ abstract base class BaseDownloader {
   /// Enqueue the task
   @mustCallSuper
   Future<bool> enqueue(Task task) async {
+    tasksWaitingToRetry.remove(task);
     registerTaskNotificationConfig(task);
     if (task.allowPause) {
       canResumeTask[task] = Completer();
@@ -422,20 +432,16 @@ abstract base class BaseDownloader {
     awaitTasks[taskToEnqueue] = taskCompleter;
     final enqueueSuccess = await enqueue(taskToEnqueue);
     if (!enqueueSuccess) {
-      log.warning('Could not enqueue task $taskToEnqueue');
+      log.warning('Could not enqueue taskId ${taskToEnqueue.taskId}');
       timer?.cancel();
-      awaitTasks.remove(taskToEnqueue);
-      _shortTaskStatusCallbacks.remove(task.taskId);
-      _shortTaskProgressCallbacks.remove(task.taskId);
-      _taskStatusCallbacks.remove(task.taskId);
-      _taskProgressCallbacks.remove(task.taskId);
-      return Future.value(
-        TaskStatusUpdate(
-          taskToEnqueue,
-          TaskStatus.failed,
-          TaskException('Could not enqueue task $taskToEnqueue'),
-        ),
+      clearCanResumeTask(taskToEnqueue);
+      final failedUpdate = TaskStatusUpdate(
+        taskToEnqueue,
+        TaskStatus.failed,
+        TaskException('Could not enqueue taskId ${taskToEnqueue.taskId}'),
       );
+      _awaitTaskStatusCallback(failedUpdate);
+      return taskCompleter.future;
     }
     if (timer != null) {
       taskCompleter.future.then((_) => timer?.cancel());
@@ -510,9 +516,28 @@ abstract base class BaseDownloader {
         .where((task) => task.group == group)
         .toList();
     for (final task in awaitTasksToRemove) {
-      awaitTasks.remove(task);
+      _awaitTaskStatusCallback(TaskStatusUpdate(task, TaskStatus.canceled));
     }
+    canResumeTask.removeWhere((task, completer) {
+      if (task.group == group) {
+        if (!completer.isCompleted) {
+          completer.complete(false);
+        }
+        return true;
+      }
+      return false;
+    });
     return retryCount + pausedCount + awaitTasksToRemove.length;
+  }
+
+  /// Removes any tracked [canResumeTask] entry for [task], completing an
+  /// incomplete completer with `false` so callers never hang.
+  @protected
+  void clearCanResumeTask(Task task) {
+    final completer = canResumeTask.remove(task);
+    if (completer != null && !completer.isCompleted) {
+      completer.complete(false);
+    }
   }
 
   /// Returns a list of all tasks in progress, filtered by [group] unless
@@ -675,6 +700,15 @@ abstract base class BaseDownloader {
 
     await addDirectory(getTemporaryDirectory());
 
+    if (defaultTargetPlatform == TargetPlatform.linux) {
+      // Desktop downloads on Linux stage in a private folder under support.
+      await addDirectory(
+        getApplicationSupportDirectory().then(
+          (directory) => Directory(p.join(directory.path, 'tmp')),
+        ),
+      );
+    }
+
     if (defaultTargetPlatform == TargetPlatform.android) {
       // Android has historically staged regular downloads in cache or support
       // and native parallel chunks in application documents.
@@ -717,7 +751,7 @@ abstract base class BaseDownloader {
       tasksWaitingToRetry.remove(task);
       processStatusUpdate(TaskStatusUpdate(task, TaskStatus.canceled));
       processProgressUpdate(TaskProgressUpdate(task, progressCanceled));
-      updateNotification(task, null); // remove notification
+      updateNotification(task, TaskStatus.canceled);
     }
     final remainingTaskIds = taskIds.where(
       (taskId) => !matchingTaskIdsWaitingToRetry.contains(taskId),
@@ -747,7 +781,7 @@ abstract base class BaseDownloader {
       (null, final String group) => await FileDownloader().allTasks(
         group: group,
       ),
-      (null, null) => await FileDownloader().allTasks(),
+      (null, null) => await FileDownloader().allTasks(allGroups: true),
       _ => throw AssertionError(
         "Either 'tasks' or 'group' must be provided, or neither, but not both.",
       ),
@@ -836,11 +870,23 @@ abstract base class BaseDownloader {
   ///
   /// NOTE: on Android, when using [UriDownloadTask] the temp file is skipped
   /// and therefore the presence of the destination file is not marked as complete.
-  Future<void> trackTasks(String? group, bool markDownloadedComplete) async {
+  Future<void> trackTasks(
+    String? group,
+    bool markDownloadedComplete, {
+    bool isPrefix = false,
+  }) async {
     await ready; // no database operations until ready
-    trackedGroups.add(group);
+    if (isPrefix && group != null) {
+      trackedGroupPrefixes.add(group);
+    } else {
+      trackedGroups.add(group);
+    }
     if (markDownloadedComplete) {
-      final records = await database.allRecords(group: group);
+      final records = isPrefix && group != null
+          ? (await database.allRecords()).where(
+              (record) => record.task.group.startsWith(group),
+            )
+          : await database.allRecords(group: group);
       var startTime = DateTime.now();
       for (final record in records.where(
         (record) =>
@@ -868,7 +914,8 @@ abstract base class BaseDownloader {
   }
 
   /// Return true if we are tracking tasks
-  bool get isTrackingTasks => trackedGroups.isNotEmpty;
+  bool get isTrackingTasks =>
+      trackedGroups.isNotEmpty || trackedGroupPrefixes.isNotEmpty;
 
   /// Attempt to pause this [task]
   ///
@@ -888,8 +935,9 @@ abstract base class BaseDownloader {
               (null, final String group) => (await FileDownloader().allTasks(
                 group: group,
               )) as Iterable<Task>,
-              (null, null) =>
-                (await FileDownloader().allTasks()) as Iterable<Task>,
+              (null, null) => (await FileDownloader().allTasks(
+                allGroups: true,
+              )) as Iterable<Task>,
               _ => throw AssertionError(
                 "Either 'tasks' or 'group' must be provided, or neither, but not both.",
               ),
@@ -917,6 +965,7 @@ abstract base class BaseDownloader {
   /// Returns true if successful
   @mustCallSuper
   Future<bool> resume(Task task) async {
+    tasksWaitingToRetry.remove(task);
     await removePausedTask(task.taskId);
     if (await getResumeData(task.taskId) != null) {
       final currentCompleter = canResumeTask[task];
@@ -1351,13 +1400,18 @@ abstract base class BaseDownloader {
     int expectedFileSize,
     TaskException? taskException,
   ) async {
-    if (trackedGroups.contains(null) || trackedGroups.contains(task.group)) {
+    if (isGroupTracked(task.group)) {
       if (status == null && progress != null) {
         // update existing record with progress only (provided it's not 'paused')
         final existingRecord = await database.recordForId(task.taskId);
         if (existingRecord != null && progress != progressPaused) {
           await database.updateRecord(
-            existingRecord.copyWith(progress: progress),
+            existingRecord.copyWith(
+              progress: progress,
+              expectedFileSize: expectedFileSize > 0
+                  ? expectedFileSize
+                  : existingRecord.expectedFileSize,
+            ),
           );
         }
         return;
@@ -1374,23 +1428,24 @@ abstract base class BaseDownloader {
           .paused => progressPaused,
         };
       }
-      if (status != TaskStatus.paused) {
-        await database.updateRecord(
-          TaskRecord(task, status!, progress!, expectedFileSize, taskException),
-        );
-      } else {
-        // if paused, don't modify the stored progress
-        final existingRecord = await database.recordForId(task.taskId);
-        await database.updateRecord(
-          TaskRecord(
-            task,
-            status!,
-            existingRecord?.progress ?? 0,
-            expectedFileSize,
-            taskException,
-          ),
-        );
-      }
+      final existingRecord =
+          status == TaskStatus.paused || expectedFileSize <= 0
+          ? await database.recordForId(task.taskId)
+          : null;
+      final resolvedExpectedFileSize = expectedFileSize > 0
+          ? expectedFileSize
+          : existingRecord?.expectedFileSize ?? expectedFileSize;
+      await database.updateRecord(
+        TaskRecord(
+          task,
+          status!,
+          status == TaskStatus.paused
+              ? (existingRecord?.progress ?? 0)
+              : progress!,
+          resolvedExpectedFileSize,
+          taskException,
+        ),
+      );
     }
   }
 
@@ -1415,6 +1470,7 @@ abstract base class BaseDownloader {
     groupTransferNotificationTapCallbacks.clear();
     notificationConfigs.clear();
     trackedGroups.clear();
+    trackedGroupPrefixes.clear();
     canResumeTask.clear();
     unawaited(
       removeResumeData().catchError((e) {
@@ -1426,6 +1482,14 @@ abstract base class BaseDownloader {
         log.fine('Error removing paused task in destroy: $e');
       }),
     );
+    if (_storage case final LocalStorePersistentStorage localStorage
+        when localStorage.isInitialized) {
+      unawaited(
+        localStorage.clearCache().catchError((e) {
+          log.fine('Error clearing localstore cache in destroy: $e');
+        }),
+      );
+    }
     resetUpdatesStreamController();
   }
 }

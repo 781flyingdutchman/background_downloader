@@ -10,13 +10,16 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlin.coroutines.coroutineContext
 
 class UIDTJobService : JobService() {
 
-    val jobs = java.util.concurrent.ConcurrentHashMap<Int, Job>()
-    val jobContexts = java.util.concurrent.ConcurrentHashMap<Int, UIDTJobContext>()
+    internal val jobs = java.util.concurrent.ConcurrentHashMap<Int, Job>()
+    internal val jobContexts = java.util.concurrent.ConcurrentHashMap<Int, UIDTJobContext>()
 
     override fun onStartJob(params: JobParameters?): Boolean {
         Log.d(TaskRunner.TAG, "Starting UIDT JobService")
@@ -57,14 +60,24 @@ class UIDTJobService : JobService() {
         }
 
         jobContexts[params.jobId] = jobContext
+        BDPlugin.activeUidtJobTaskIds.add(jobContext.task.taskId)
         val job = CoroutineScope(Dispatchers.IO).launch {
             try {
                 runner.run()
                 Log.d(TaskRunner.TAG, "UIDT JobService finished for taskId ${jobContext.task.taskId}")
             } finally {
-                jobs.remove(params.jobId)
-                jobContexts.remove(params.jobId)
-                jobFinished(params, false) // retries managed internally
+                withContext(NonCancellable) {
+                    NotificationService.beforeUIDTJobFinished(jobContext)
+                }
+                val currentJob = coroutineContext[Job]
+                if (currentJob != null) {
+                    jobs.remove(params.jobId, currentJob)
+                }
+                jobContexts.remove(params.jobId, jobContext)
+                BDPlugin.activeUidtJobTaskIds.remove(jobContext.task.taskId)
+                if (!jobContext.isStopped) {
+                    jobFinished(params, false) // retries managed internally
+                }
                 NotificationService.onUIDTJobFinished(jobContext)
             }
         }
@@ -86,7 +99,7 @@ class UIDTJobService : JobService() {
     /**
      * Context for a single job execution, holding the state for that specific task/job
      */
-    class UIDTJobContext(val service: JobService, val params: JobParameters) : TaskJobContext {
+    internal class UIDTJobContext(val service: JobService, val params: JobParameters) : UIDTNotificationTarget {
         // TaskJobContext Properties
         override lateinit var task: Task
         override var notificationConfig: NotificationConfig? = null
@@ -103,6 +116,20 @@ class UIDTJobService : JobService() {
         @Volatile
         var isStopped: Boolean = false
 
+        @Volatile
+        override var isFinishing: Boolean = false
+
+        @Volatile
+        override var pendingTerminalNotification: PendingTerminalNotification? = null
+
+        private val notificationLock = Any()
+
+        @Volatile
+        private var foregroundNotificationId: Int = 0
+
+        @Volatile
+        private var foregroundNotification: Notification? = null
+
         override val appContext: Context
             get() = service.applicationContext
 
@@ -110,7 +137,7 @@ class UIDTJobService : JobService() {
             get() = isStopped || !isActive
 
         override val isActive: Boolean
-            get() = !isStopped && ((service as? UIDTJobService)?.jobs?.get(params.jobId)?.isActive ?: true)
+            get() = !isStopped && !isFinishing && ((service as? UIDTJobService)?.jobs?.get(params.jobId)?.isActive ?: true)
 
 
         override fun getInputLong(key: String, defaultValue: Long): Long {
@@ -126,17 +153,69 @@ class UIDTJobService : JobService() {
             notification: Notification,
             notificationType: Int
         ) {
-            if (Build.VERSION.SDK_INT >= 34) {
-                service.setNotification(
-                    params,
-                    notificationId,
-                    notification,
-                    JobService.JOB_END_NOTIFICATION_POLICY_DETACH
-                )
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                service.startForeground(notificationId, notification, notificationType)
-            } else {
-                service.startForeground(notificationId, notification)
+            synchronized(notificationLock) {
+                if (isStopped || isFinishing) return
+                if (Build.VERSION.SDK_INT >= 34) {
+                    service.setNotification(
+                        params,
+                        notificationId,
+                        notification,
+                        JobService.JOB_END_NOTIFICATION_POLICY_DETACH
+                    )
+                    foregroundNotificationId = notificationId
+                    foregroundNotification = notification
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    service.startForeground(notificationId, notification, notificationType)
+                } else {
+                    service.startForeground(notificationId, notification)
+                }
+            }
+        }
+
+        override fun markNotificationForRemovalOnJobEnd(notificationId: Int): Boolean {
+            if (Build.VERSION.SDK_INT < 34) return false
+            synchronized(notificationLock) {
+                if (isStopped) return false
+                val notification = foregroundNotification ?: return false
+                if (foregroundNotificationId != notificationId) return false
+                return try {
+                    notification.flags = notification.flags or Notification.FLAG_ONLY_ALERT_ONCE
+                    service.setNotification(
+                        params,
+                        notificationId,
+                        notification,
+                        JobService.JOB_END_NOTIFICATION_POLICY_REMOVE
+                    )
+                    true
+                } catch (e: Exception) {
+                    Log.w(TaskRunner.TAG, "Could not mark UIDT notification for removal: ${e.message}")
+                    false
+                }
+            }
+        }
+
+        override fun setFinalNotification(
+            notificationId: Int,
+            notification: Notification,
+            jobEndNotificationPolicy: Int
+        ): Boolean {
+            if (Build.VERSION.SDK_INT < 34) return false
+            synchronized(notificationLock) {
+                if (isStopped) return false
+                return try {
+                    service.setNotification(
+                        params,
+                        notificationId,
+                        notification,
+                        jobEndNotificationPolicy
+                    )
+                    foregroundNotificationId = notificationId
+                    foregroundNotification = notification
+                    true
+                } catch (e: Exception) {
+                    Log.w(TaskRunner.TAG, "Could not set final UIDT notification: ${e.message}")
+                    false
+                }
             }
         }
 
@@ -150,8 +229,12 @@ class UIDTJobService : JobService() {
         }
 
         override fun updateEstimatedNetworkBytes(downloadBytes: Long, uploadBytes: Long) {
-            if (Build.VERSION.SDK_INT >= 34) {
-                service.updateEstimatedNetworkBytes(params, downloadBytes, uploadBytes)
+            if (Build.VERSION.SDK_INT >= 34 && !isStopped && !isFinishing) {
+                try {
+                    service.updateEstimatedNetworkBytes(params, downloadBytes, uploadBytes)
+                } catch (e: Exception) {
+                    Log.w(TaskRunner.TAG, "Could not update estimated network bytes: ${e.message}")
+                }
             }
         }
     }

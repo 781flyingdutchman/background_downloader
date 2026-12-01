@@ -67,10 +67,7 @@ private func moveToPhotoLibrary(filePath: String, destination: SharedStorage) as
 #if BYPASS_PERMISSION_IOSADDTOPHOTOLIBRARY
     return nil
 #else
-    guard let fileURL = URL(string: filePath) else {
-        os_log("filePath invalid: %@", log: log, type: .info, filePath)
-        return nil
-    }
+    let fileURL = URL(fileURLWithPath: filePath)
     let result = await withCheckedContinuation { continuation in
         PHPhotoLibrary.shared().performChanges({
             let assetChangeRequest = destination == .video ? PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileURL) :
@@ -167,9 +164,25 @@ public func directoryForSharedStorage(destination: SharedStorage, directory: Str
                                  in: .userDomainMask,
                                  appropriateFor: nil,
                                  create: true)
-    return directory.isEmpty
-    ? documentsURL?.appendingPath(dir, isDirectory: true)
-    : documentsURL?.appendingPath(dir, isDirectory: true).appendingPath(directory, isDirectory: true)
+    guard let baseDir = documentsURL?.appendingPath(dir, isDirectory: true) else {
+        return nil
+    }
+    let cleanDirectory = directory
+        .replacingOccurrences(of: #"^[/\\]+"#, with: "", options: .regularExpression)
+        .replacingOccurrences(of: #"[/\\]+$"#, with: "", options: .regularExpression)
+    if cleanDirectory.isEmpty {
+        return baseDir
+    }
+    if cleanDirectory.components(separatedBy: CharacterSet(charactersIn: "/\\")).contains("..") {
+        os_log("Rejected parent traversal in shared storage directory: %@", log: log, type: .error, directory)
+        return nil
+    }
+    let resolved = baseDir.appendingPath(cleanDirectory, isDirectory: true)
+    guard isDirectoryURL(resolved, withinOrEqual: baseDir) else {
+        os_log("Shared storage directory escapes base directory: %@", log: log, type: .error, directory)
+        return nil
+    }
+    return resolved
 }
 
 private func moveToFakeSharedStorage(filePath: String, destination: SharedStorage, directory: String, asUriString: Bool) -> String? {

@@ -57,11 +57,9 @@ void main() {
         final enqueueResult = await FileDownloader().enqueueAll(tasks);
         final expectedResult = Platform.isAndroid
             ? [true, false, false]
-            : Platform.isIOS
-            // iOS does not catch lack of host until start of download
-            ? [true, false, true]
-            // Desktop does not catch any of these until download
-            : [true, true, true];
+            // iOS and Desktop reject invalid URL at enqueue, while only Android
+            // rejects oversized WorkManager DataTask post payloads at enqueue
+            : [true, false, true];
         expect(enqueueResult, equals(expectedResult));
       },
     );

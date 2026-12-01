@@ -43,8 +43,10 @@ interface class FileDownloader {
   /// database via this [database] object.
   late final Database database;
 
+  Transfers? _transfers;
+
   /// Transfer management and reactive collections service
-  late final Transfers transfers;
+  Transfers get transfers => _transfers ??= Transfers(this, _downloader);
 
   /// Permissions authorization interface
   ///
@@ -110,12 +112,9 @@ interface class FileDownloader {
   ) {
     database = Database(persistentStorage);
     _downloader = BaseDownloader.instance(persistentStorage, database);
-    transfers = Transfers(this, _downloader);
   }
 
-  FileDownloader._scoped(this.database, this._downloader, this.namespace) {
-    transfers = Transfers(this, _downloader);
-  }
+  FileDownloader._scoped(this.database, this._downloader, this.namespace);
 
   /// True when initialization is complete and downloader ready for use
   Future<bool> get ready => _downloader.ready;
@@ -165,7 +164,7 @@ interface class FileDownloader {
   /// which is empty if OK, 'not implemented' if the item could not be recognized and
   /// processed, or may contain other error/warning information
   ///
-  /// Please see [CONFIG.md](https://github.com/781flyingdutchman/background_downloader/blob/main/CONFIG.md)
+  /// Please see [CONFIG.md](https://github.com/781flyingdutchman/background_downloader/blob/main/doc/CONFIG.md)
   /// for more information
   Future<List<(String, String)>> configure({
     dynamic globalConfig,
@@ -212,6 +211,11 @@ interface class FileDownloader {
     return task.copyWith(group: originalGroup(task.group));
   }
 
+  static final _registeredStatusCallbacks = <String, TaskStatusCallback>{};
+  static final _registeredProgressCallbacks = <String, TaskProgressCallback>{};
+  static final _registeredNotificationTapCallbacks =
+      <String, TaskNotificationTapCallback>{};
+
   /// Register status or progress callbacks to monitor download progress, and
   /// [TaskNotificationTapCallback] to respond to user tapping a notification.
   ///
@@ -239,11 +243,6 @@ interface class FileDownloader {
   /// This makes [registerCallbacks] the preferred way for packages to monitor
   /// their own tasks, as it avoids interfering with the main application's
   /// single-subscription listener on the [updates] stream.
-  static final _registeredStatusCallbacks = <String, TaskStatusCallback>{};
-  static final _registeredProgressCallbacks = <String, TaskProgressCallback>{};
-  static final _registeredNotificationTapCallbacks =
-      <String, TaskNotificationTapCallback>{};
-
   ///
   /// The call returns the [FileDownloader] to make chaining easier
   FileDownloader registerCallbacks({
@@ -686,7 +685,7 @@ interface class FileDownloader {
 
   /// Returns a list of taskIds of all tasks currently active in this [group]
   ///
-  /// Active means enqueued or running, and if [includeTasksWaitingToRetry] is
+  /// Active means enqueued, running, or paused, and if [includeTasksWaitingToRetry] is
   /// true also tasks that are waiting to be retried.
   ///
   /// This method acts on a [group] of tasks. If omitted, the [defaultGroup]
@@ -705,7 +704,7 @@ interface class FileDownloader {
 
   /// Returns a list of all tasks currently active in this [group]
   ///
-  /// Active means enqueued or running, and if [includeTasksWaitingToRetry] is
+  /// Active means enqueued, running, or paused, and if [includeTasksWaitingToRetry] is
   /// true also tasks that are waiting to be retried.
   ///
   /// This method acts on a [group] of tasks. If omitted, the [defaultGroup]
@@ -900,8 +899,9 @@ interface class FileDownloader {
   }) async {
     if (hasNamespace) {
       await _downloader.trackTasks(
-        namespacedGroup(null),
+        '$namespace.',
         markDownloadedComplete,
+        isPrefix: true,
       );
     } else {
       await _downloader.trackTasks(null, markDownloadedComplete);
@@ -947,7 +947,12 @@ interface class FileDownloader {
     );
     await _downloader.flushDatabaseUpdates();
     final missingTasks = <Task>{};
-    final databaseTasks = await database.allRecords();
+    final allDatabaseTasks = await database.allRecords();
+    final databaseTasks = hasNamespace
+        ? allDatabaseTasks
+              .where((record) => record.task.group.startsWith('$namespace.'))
+              .toList(growable: false)
+        : allDatabaseTasks;
     // find missing enqueued/running tasks
     final enqueuedOrRunningDatabaseTasks = databaseTasks
         .where(
@@ -956,7 +961,7 @@ interface class FileDownloader {
             TaskStatus.running,
           ].contains(record.status),
         )
-        .map((record) => record.task)
+        .map((record) => withoutNamespacedGroup(record.task))
         .toSet();
     final nativeTasks = Set<Task>.from(await allTasks(allGroups: true));
     missingTasks.addAll(enqueuedOrRunningDatabaseTasks.difference(nativeTasks));
@@ -968,7 +973,7 @@ interface class FileDownloader {
                 record.status == TaskStatus.waitingToRetry &&
                 !_downloader.tasksWaitingToRetry.contains(record.task),
           )
-          .map((record) => record.task),
+          .map((record) => withoutNamespacedGroup(record.task)),
     );
     final successfullyEnqueued = <Task>[];
     final failedToEnqueue = <Task>[];
@@ -1017,15 +1022,44 @@ interface class FileDownloader {
   Future<List<DownloadTask>> pauseAll({
     Iterable<DownloadTask>? tasks,
     String? group,
-  }) {
-    final nGroup = group != null
-        ? namespacedGroup(group)
-        : (hasNamespace ? namespacedGroup(null) : null);
-    final nTasks = tasks?.map((t) => withNamespacedGroup(t) as DownloadTask);
-    for (final taskQueue in _downloader.taskQueues) {
-      taskQueue.pauseAll(tasks: nTasks, group: nGroup);
+  }) async {
+    if (hasNamespace) {
+      if (tasks != null) {
+        final nTasks = tasks.map((t) => withNamespacedGroup(t) as DownloadTask);
+        for (final taskQueue in _downloader.taskQueues) {
+          taskQueue.pauseAll(tasks: nTasks);
+        }
+        final paused = await _downloader.pauseAll(tasks: nTasks);
+        return paused
+            .map((t) => withoutNamespacedGroup(t) as DownloadTask)
+            .toList(growable: false);
+      }
+      if (group != null) {
+        final nGroup = namespacedGroup(group);
+        for (final taskQueue in _downloader.taskQueues) {
+          taskQueue.pauseAll(group: nGroup);
+        }
+        final paused = await _downloader.pauseAll(group: nGroup);
+        return paused
+            .map((t) => withoutNamespacedGroup(t) as DownloadTask)
+            .toList(growable: false);
+      }
+      final scopedTasks = (await allTasks(allGroups: true))
+          .whereType<DownloadTask>()
+          .map((t) => withNamespacedGroup(t) as DownloadTask)
+          .toList(growable: false);
+      for (final taskQueue in _downloader.taskQueues) {
+        taskQueue.pauseAll(tasks: scopedTasks);
+      }
+      final paused = await _downloader.pauseAll(tasks: scopedTasks);
+      return paused
+          .map((t) => withoutNamespacedGroup(t) as DownloadTask)
+          .toList(growable: false);
     }
-    return _downloader.pauseAll(tasks: nTasks, group: nGroup);
+    for (final taskQueue in _downloader.taskQueues) {
+      taskQueue.pauseAll(tasks: tasks, group: group);
+    }
+    return _downloader.pauseAll(tasks: tasks, group: group);
   }
 
   /// Resume the task
@@ -1049,31 +1083,41 @@ interface class FileDownloader {
     String? group,
     Duration interval = const Duration(milliseconds: 50),
   }) async {
-    final nGroup = group != null
+    final nGroup = tasks == null && group != null
         ? namespacedGroup(group)
-        : (hasNamespace ? namespacedGroup(null) : null);
-    final nTasks = tasks?.map((t) => withNamespacedGroup(t) as DownloadTask);
-    final results = <Task>[];
+        : null;
+    final nTasks = tasks
+        ?.map((t) => withNamespacedGroup(t) as DownloadTask)
+        .toList(growable: false);
     final tasksToResume = switch ((nTasks, nGroup)) {
-      (final Iterable<DownloadTask> tasks, null) => tasks,
-      (null, final String group) =>
+      (final Iterable<DownloadTask> t, null) => t,
+      (null, final String g) =>
         (await _downloader.getPausedTasks()).whereType<DownloadTask>().where(
-          (task) => task.group == group,
+          (task) => task.group == g,
         ),
       (null, null) =>
-        (await _downloader.getPausedTasks()).whereType<DownloadTask>(),
+        hasNamespace
+            ? (await _downloader.getPausedTasks())
+                  .whereType<DownloadTask>()
+                  .where((task) => task.group.startsWith('$namespace.'))
+            : (await _downloader.getPausedTasks()).whereType<DownloadTask>(),
       _ => throw AssertionError(
         "Either 'tasks' or 'group' must be provided, or neither, but not both.",
       ),
-    };
+    }.toList(growable: false);
+    final results = <Task>[];
     for (final task in tasksToResume) {
-      if (await resume(task)) {
+      if (await _downloader.resume(task)) {
         results.add(withoutNamespacedGroup(task));
       }
       await Future.delayed(interval);
     }
     for (final taskQueue in _downloader.taskQueues) {
-      taskQueue.resumeAll(tasks: nTasks, group: nGroup);
+      if (hasNamespace && tasks == null && group == null) {
+        taskQueue.resumeAll(tasks: tasksToResume);
+      } else {
+        taskQueue.resumeAll(tasks: nTasks, group: nGroup);
+      }
     }
     return results;
   }
@@ -1338,7 +1382,7 @@ interface class FileDownloader {
 
   /// Returns the [TaskNotificationConfig] configured for [task], if any
   TaskNotificationConfig? notificationConfigForTask(Task task) =>
-      _downloader.notificationConfigForTask(task);
+      _downloader.notificationConfigForTask(withNamespacedGroup(task));
 
   /// Perform a server request for this [request]
   ///
@@ -1358,13 +1402,22 @@ interface class FileDownloader {
   /// the downloader. If not set, the default [http.Client] will be used.
   /// The request is executed on an Isolate, to ensure minimal interference
   /// with the main Isolate
-  Future<http.Response> request(Request request) => compute(_doRequest, (
-    request,
-    DesktopDownloader.requestTimeout,
-    DesktopDownloader.proxy,
-    DesktopDownloader.bypassTLSCertificateValidation,
-    DesktopDownloader.mtlsConfigs,
-  ));
+  Future<http.Response> request(Request request) async {
+    final (response, warnings) = await compute(_doRequest, (
+      request,
+      DesktopDownloader.requestTimeout,
+      DesktopDownloader.proxy,
+      DesktopDownloader.bypassTLSCertificateValidation,
+      DesktopDownloader.mtlsConfigs,
+    ));
+    if (warnings.isNotEmpty) {
+      final log = Logger('FileDownloader.request');
+      for (final warning in warnings) {
+        log.warning(warning);
+      }
+    }
+    return response;
+  }
 
   /// Move the file represented by the [task] to a shared storage
   /// [destination] and potentially a [directory] within that destination. If
@@ -1475,8 +1528,14 @@ interface class FileDownloader {
 
   /// Destroy the [FileDownloader]. Subsequent use requires initialization
   void destroy() {
-    transfers.clear();
-    transfers.dispose();
+    _transfers?.clear();
+    _transfers?.dispose();
+    _transfers = null;
+    for (final scoped in _scopedInstances.values) {
+      scoped._transfers?.clear();
+      scoped._transfers?.dispose();
+      scoped._transfers = null;
+    }
     _registeredStatusCallbacks.clear();
     _registeredProgressCallbacks.clear();
     _registeredNotificationTapCallbacks.clear();
@@ -1492,7 +1551,7 @@ interface class FileDownloader {
 ///
 /// This function is run on an Isolate to ensure performance on the main
 /// Isolate is not affected
-Future<http.Response> _doRequest(
+Future<(http.Response, List<String>)> _doRequest(
   (Request, Duration?, Map<String, dynamic>, bool, List<MTLSConfig>) params,
 ) async {
   final (
@@ -1502,13 +1561,7 @@ Future<http.Response> _doRequest(
     bypassTLSCertificateValidation,
     mtlsConfigs,
   ) = params;
-  Logger.root.level = Level.ALL;
-  Logger.root.onRecord.listen((LogRecord rec) {
-    if (kDebugMode) {
-      print('${rec.loggerName}>${rec.level.name}: ${rec.time}: ${rec.message}');
-    }
-  });
-  final log = Logger('FileDownloader.request');
+  final warnings = <String>[];
   DesktopDownloader.setHttpClient(
     requestTimeout,
     proxy,
@@ -1558,16 +1611,16 @@ Future<http.Response> _doRequest(
         206,
         404,
       ].contains(response.statusCode)) {
-        return response;
+        return (response, warnings);
       }
     } catch (e) {
-      log.warning(e);
+      warnings.add(e.toString());
       response = http.Response('', 499, reasonPhrase: e.toString());
     }
     // error, retry if allowed
     request.decreaseRetriesRemaining();
     if (request.retriesRemaining < 0) {
-      return response; // final response with error
+      return (response, warnings); // final response with error
     }
     final waitTime = Duration(
       seconds: pow(2, (request.retries - request.retriesRemaining)).toInt(),

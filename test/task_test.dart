@@ -135,13 +135,13 @@ void main() {
         filename: defaultFilename,
         urlQueryParameters: {'param1': '1', 'param2': 'with space'},
       );
-      expect(task1.url, equals('url?param1=1&param2=with space'));
+      expect(task1.url, equals('url?param1=1&param2=with%20space'));
       final task2 = DownloadTask(
         url: 'url?param0=0',
         filename: defaultFilename,
         urlQueryParameters: {'param1': '1', 'param2': 'with space'},
       );
-      expect(task2.url, equals('url?param0=0&param1=1&param2=with space'));
+      expect(task2.url, equals('url?param0=0&param1=1&param2=with%20space'));
       final task4 = DownloadTask(
         url: urlWithContentLength,
         filename: defaultFilename,
@@ -435,6 +435,41 @@ void main() {
       final updatedTask2 = task2.copyWith(filename: 'new_filename.txt');
       expect(updatedTask2.filename, 'new_filename.txt');
       expect(updatedTask2.directoryUri, testUriWithFileScheme);
+    });
+
+    test('H6: UriDownloadTask decodes percent-encoded file:// directoryUri and honors TransferHint.useSuggestedFilename', () {
+      final spacedDir = Uri.file('/tmp/my spaced dir/');
+      final task = UriDownloadTask(
+        url: workingUrl,
+        directoryUri: spacedDir,
+        filename: 'report 1.pdf',
+      );
+      expect(task.filename, equals('report 1.pdf'));
+      expect(
+        task.fileUri?.toFilePath(windows: Platform.isWindows),
+        equals(
+          Uri.file('/tmp/my spaced dir/report 1.pdf')
+              .toFilePath(windows: Platform.isWindows),
+        ),
+      );
+      final copied = task.copyWith(
+        directoryUri: Uri.file('/tmp/another dir/sub'),
+      );
+      expect(
+        copied.fileUri?.toFilePath(windows: Platform.isWindows),
+        equals(
+          Uri.file('/tmp/another dir/sub/report 1.pdf')
+              .toFilePath(windows: Platform.isWindows),
+        ),
+      );
+
+      final suggestedTask = UriDownloadTask(
+        url: workingUrl,
+        directoryUri: spacedDir,
+        transferHints: const {TransferHint.useSuggestedFilename},
+      );
+      expect(suggestedTask.filename, equals(DownloadTask.suggestedFilename));
+      expect(suggestedTask.fileUri, isNull);
     });
   });
 

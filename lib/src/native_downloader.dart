@@ -257,9 +257,10 @@ abstract base class NativeDownloader extends BaseDownloader {
 
   @override
   Future<bool> enqueue(Task task) async {
-    super.enqueue(task);
+    await super.enqueue(task);
     final notificationConfig = notificationConfigForTask(task);
-    return await methodChannel.invokeMethod<bool>('enqueue', [
+    final success =
+        await methodChannel.invokeMethod<bool>('enqueue', [
           jsonEncode(task.toJson()),
           if (notificationConfig != null)
             jsonEncode(notificationConfig.toJson())
@@ -267,19 +268,24 @@ abstract base class NativeDownloader extends BaseDownloader {
             null,
         ]) ??
         false;
+    if (!success) {
+      clearCanResumeTask(task);
+    }
+    return success;
   }
 
   @override
   Future<List<bool>> enqueueAll(Iterable<Task> tasks) async {
-    for (final task in tasks.where((task) => task.allowPause)) {
+    final taskList = tasks.toList(growable: false);
+    for (final task in taskList.where((task) => task.allowPause)) {
       canResumeTask[task] = Completer();
     }
-    tasks.forEach(registerTaskNotificationConfig);
+    taskList.forEach(registerTaskNotificationConfig);
     final (
       String tasksJsonString,
       String notificationConfigsJsonString,
     ) = await JsonProcessor().encodeTaskAndNotificationConfig(
-      tasks,
+      taskList,
       notificationConfigs,
     );
     final result =
@@ -288,7 +294,16 @@ abstract base class NativeDownloader extends BaseDownloader {
           notificationConfigsJsonString,
         ]) ??
         [];
-    return result.map((item) => item is bool ? item : false).toList();
+    final results = List<bool>.generate(
+      taskList.length,
+      (i) => i < result.length && result[i] is bool ? result[i] as bool : false,
+    );
+    for (var i = 0; i < taskList.length; i++) {
+      if (!results[i]) {
+        clearCanResumeTask(taskList[i]);
+      }
+    }
+    return results;
   }
 
   @override
@@ -606,13 +621,11 @@ abstract base class NativeDownloader extends BaseDownloader {
 }
 
 /// Android native downloader
-final class AndroidDownloader extends NativeDownloader {
+final class AndroidDownloader._internal() extends NativeDownloader {
   static final AndroidDownloader _singleton = AndroidDownloader._internal();
   static int? _callbackDispatcherRawHandle;
 
   factory AndroidDownloader() => _singleton;
-
-  AndroidDownloader._internal();
 
   @override
   Future<bool> enqueue(Task task) async {
@@ -761,12 +774,10 @@ final class AndroidDownloader extends NativeDownloader {
 }
 
 /// iOS native downloader
-final class IOSDownloader extends NativeDownloader {
+final class IOSDownloader._internal() extends NativeDownloader {
   static final IOSDownloader _singleton = IOSDownloader._internal();
 
   factory IOSDownloader() => _singleton;
-
-  IOSDownloader._internal();
 
   /// On iOS we immediately initialize the callback dispatcher and start
   /// listening for callback messages from the native side

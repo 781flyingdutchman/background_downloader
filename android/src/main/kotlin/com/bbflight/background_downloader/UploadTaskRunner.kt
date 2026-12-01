@@ -11,6 +11,7 @@ import kotlinx.coroutines.withContext
 import java.io.DataOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
 import android.database.Cursor
@@ -21,7 +22,6 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
         private val asciiOnlyRegEx = Regex("^[\\x00-\\x7F]+$")
         private val jsonStringRegEx = Regex("^\\s*(\\{.*\\}|\\[.*\\])\\s*$")
         private val newlineRegEx = Regex("\r\n|\r|\n")
-        const val boundary = "-----background_downloader-akjhfw281onqciyhnIk"
         const val lineFeed = "\r\n"
     }
 
@@ -106,14 +106,20 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
     private suspend fun processBinaryUpload(
         connection: HttpURLConnection
     ): TaskStatus {
-        val (filename, fileUri) = UriUtils.unpack(task.filename)
+        val (filename, fileUri) = if (task.isUriTask()) {
+            UriUtils.unpack(task.filename)
+        } else {
+            Pair(task.filename, null)
+        }
         var resolvedMimeType = task.mimeType
         val (fileSize, inputStream) = withContext(Dispatchers.IO) { // Use Dispatchers.IO for file operations
             if (fileUri != null) {
                 try {
                     if (filename == null) {
                         // attempt to set a filename for the uploaded file in the task object
-                        val derivedFilename = getFileNameFromUri(fileUri)
+                        val rawDerived = getFileNameFromUri(fileUri)
+                        val derivedFilename =
+                            if (rawDerived != null) sanitizeFilename(rawDerived).ifEmpty { null } else null
                         if (derivedFilename != null) {
                             task = task.copyWith(filename = UriUtils.pack(derivedFilename, fileUri))
                         }
@@ -124,24 +130,19 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                         // a content:// URI scheme is resolved via the contentResolver
                         val contentResolver = context.appContext.contentResolver
                         // Get file size from URI
-                        val fileSize =
-                            contentResolver.query(fileUri, null, null, null, null)?.use { cursor ->
-                                val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
-                                cursor.moveToFirst()
-                                if (sizeIndex != -1) cursor.getLong(sizeIndex) else null
-                            } ?: run {
-                                val message =
-                                    "Could not open file or determine file size for URI: $fileUri"
-                                Log.w(TAG, message)
-                                taskException = TaskException(
-                                    ExceptionType.fileSystem,
-                                    description = message
-                                )
-                                return@withContext Pair(
-                                    null,
-                                    null
-                                ) // Return nulls to indicate failure
-                            }
+                        val fileSize = queryUriFileSize(contentResolver, fileUri) ?: run {
+                            val message =
+                                "Could not open file or determine file size for URI: $fileUri"
+                            Log.w(TAG, message)
+                            taskException = TaskException(
+                                ExceptionType.fileSystem,
+                                description = message
+                            )
+                            return@withContext Pair(
+                                null,
+                                null
+                            ) // Return nulls to indicate failure
+                        }
                         if (resolvedMimeType.isEmpty()) resolvedMimeType =
                             getMimeType(contentResolver, fileUri)
                         // Get InputStream from URI
@@ -216,6 +217,15 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                     if (match.groupValues.size > 2 && match.groupValues[2].isNotEmpty()) {
                         end = match.groupValues[2].toLong()
                     }
+                    if (start < 0 || start > end || end >= fileSize) {
+                        val message = "Range header $rangeHeader out of bounds for fileSize $fileSize"
+                        Log.w(TAG, message)
+                        taskException = TaskException(
+                            ExceptionType.general,
+                            description = message
+                        )
+                        return TaskStatus.failed
+                    }
                 } else {
                     val message = "Invalid Range header $rangeHeader"
                     Log.w(TAG, message)
@@ -230,22 +240,32 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
             determineRunInForeground(task, contentLength)
             context.updateEstimatedNetworkBytes(0L, contentLength)
             Log.d(TAG, "Binary upload for taskId ${task.taskId}")
-            connection.setRequestProperty("Content-Type", resolvedMimeType)
+            val safeBinaryMimeType = sanitizeHeaderValue(resolvedMimeType).ifEmpty {
+                "application/octet-stream"
+            }
+            connection.setRequestProperty("Content-Type", safeBinaryMimeType)
             val taskContentDisposition =
                 task.headers["Content-Disposition"] ?: task.headers["content-disposition"]
             if (taskContentDisposition != "") {
+                val unpackedFilename = if (task.isUriTask()) {
+                    UriUtils.unpack(task.filename).first
+                        ?: fileUri?.let { getFileNameFromUri(it) }
+                        ?: "upload"
+                } else {
+                    task.filename
+                }
                 connection.setRequestProperty(
                     "Content-Disposition",
-                    taskContentDisposition
-                        ?: ("attachment; filename=\"" + Uri.encode(task.filename) + "\"")
+                    if (taskContentDisposition != null) sanitizeHeaderValue(taskContentDisposition)
+                    else ("attachment; filename=\"" + Uri.encode(unpackedFilename) + "\"")
                 )
             }
             connection.setRequestProperty("Content-Length", contentLength.toString())
             connection.setFixedLengthStreamingMode(contentLength)
             withContext(Dispatchers.IO) {
-                if (rangeHeader != null) {
+                if (rangeHeader != null && start > 0) {
                     // Special treatment for partial uploads
-                    fis.skip(start)
+                    skipFully(fis, start)
                 }
                 LimitedInputStream(fis, contentLength).use { limitedInputStream ->
                     DataOutputStream(connection.outputStream.buffered()).use { outputStream ->
@@ -284,6 +304,7 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
     private suspend fun processMultipartUpload(
         connection: HttpURLConnection,
     ): TaskStatus {
+        val boundary = generateMultipartBoundary()
         // field portion of the multipart, all in one string
         // multiple values should be encoded as '"value1", "value2", ...'
         val multiValueRegEx = Regex("""^(?:"[^"]+"\s*,\s*)+"[^"]+"$""")
@@ -294,11 +315,11 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                 // Extract multiple values from entry.value
                 val valueMatches = Regex(""""([^"]+)"""").findAll(entry.value)
                 for (match in valueMatches) {
-                    fieldsString += fieldEntry(entry.key, match.groupValues[1])
+                    fieldsString += fieldEntry(entry.key, match.groupValues[1], boundary)
                 }
             } else {
                 // Handle single value for key
-                fieldsString += fieldEntry(entry.key, entry.value)
+                fieldsString += fieldEntry(entry.key, entry.value, boundary)
             }
         }
         // File portion of the multi-part
@@ -308,15 +329,16 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
         // upload or use chunked encoding.
         val separator = "$lineFeed--$boundary$lineFeed" // between files
         val terminator = "$lineFeed--$boundary--$lineFeed" // after last file
-        val fileUri = UriUtils.uriFromStringValue(task.filename)
-        val filePath = task.filePath(context.appContext)
+        val topLevelFileUri =
+            if (task.isUriTask()) UriUtils.uriFromStringValue(task.filename) else null
         // fileData's second field contains either a file path or a Uri string
-        val filesData = if (filePath.isNotEmpty()) {
-            listOf(
-                Triple(task.fileField, fileUri?.toString() ?: filePath, task.mimeType)
-            )
-        } else {
+        val filesData = if (task.taskType == "MultiUploadTask") {
             task.extractFilesData(context.appContext)
+        } else {
+            val target = topLevelFileUri?.toString() ?: task.filePath(context.appContext)
+            listOf(
+                Triple(task.fileField, target, task.mimeType)
+            )
         }
         val contentDispositionStrings = ArrayList<String>()
         val contentTypeStrings = ArrayList<String>()
@@ -325,6 +347,7 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
             var useChunkedEncoding = false
             for ((fileField, pathOrUriString, mimeType) in filesData) {
                 var resolvedMimeType = mimeType // we need to change it if it is empty
+                var openedStream: InputStream? = null
                 try {
                     val fileUri = UriUtils.uriFromStringValue(pathOrUriString)
                     val (fileSize, inputStream) = if (fileUri != null) {
@@ -332,13 +355,7 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                             // a content:// URI scheme is resolved via the contentResolver
                             val contentResolver = context.appContext.contentResolver
                             // Get file size from URI, or set to null
-                            val fileSize =
-                                contentResolver.query(fileUri, null, null, null, null)?.use { cursor ->
-                                    val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
-                                    if (sizeIndex != -1 && cursor.moveToFirst()) cursor.getLong(
-                                        sizeIndex
-                                    ) else null
-                                }
+                            val fileSize = queryUriFileSize(contentResolver, fileUri)
                             useChunkedEncoding = useChunkedEncoding ||
                                     fileSize == null // Use chunked encoding if file size is unknown
                             if (mimeType.isEmpty()) {
@@ -382,6 +399,7 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                         }
                         Pair(file.length(), FileInputStream(file))
                     }
+                    openedStream = inputStream
                     // we now have a possible content length and InputStream for this file
                     if (!useChunkedEncoding && fileSize == null) {
                         val message = "Could not determine file size for $pathOrUriString"
@@ -394,7 +412,7 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                     }
                     // determine the file name
                     val name = if (fileUri != null) {
-                        getFileNameFromUri(fileUri) ?: "unknown"
+                        sanitizeFilename(getFileNameFromUri(fileUri) ?: "unknown").ifEmpty { "unknown" }
                     } else {
                         File(pathOrUriString).name
                     }
@@ -411,8 +429,12 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                             ) else name
                         )
                     }
-                    contentTypeStrings.add("Content-Type: $resolvedMimeType$lineFeed$lineFeed")
+                    val safeMimeType = sanitizeHeaderValue(resolvedMimeType).ifEmpty {
+                        "application/octet-stream"
+                    }
+                    contentTypeStrings.add("Content-Type: $safeMimeType$lineFeed$lineFeed")
                     fileLengthsOrStreams.add(Pair(fileSize, inputStream))
+                    openedStream = null
                 } catch (_: Exception) {
                     val message =
                         "Could not open file or determine file size for $pathOrUriString"
@@ -422,6 +444,10 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                         description = message
                     )
                     return TaskStatus.failed
+                } finally {
+                    try {
+                        openedStream?.close()
+                    } catch (_: Exception) {}
                 }
             }
 
@@ -432,16 +458,21 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
             connection.setRequestProperty(
                 "Content-Type", "multipart/form-data; boundary=$boundary"
             )
+            val totalFileSize = if (fileLengthsOrStreams.any { it.first == null }) {
+                0L
+            } else {
+                fileLengthsOrStreams.sumOf { it.first ?: 0L }
+            }
             if (!useChunkedEncoding) {
                 // Calculate total content length only if not using chunked encoding
                 val fileDataLength =
                     contentDispositionStrings.sumOf { string: String -> lengthInBytes(string) } +
-                            contentTypeStrings.sumOf { string: String -> string.length } +
+                            contentTypeStrings.sumOf { string: String -> lengthInBytes(string) } +
                             fileLengthsOrStreams.sumOf { pair ->
                                 pair.first ?: 0
-                            } + separator.length * contentDispositionStrings.size + 2
+                            } + lengthInBytes(separator) * contentDispositionStrings.size + 2
                 val contentLength =
-                    lengthInBytes(fieldsString) + "--$boundary$lineFeed".length + fileDataLength
+                    lengthInBytes(fieldsString) + lengthInBytes("--$boundary$lineFeed") + fileDataLength
                 determineRunInForeground(task, contentLength)
                 context.updateEstimatedNetworkBytes(0L, contentLength)
                 connection.setRequestProperty("Content-Length", contentLength.toString())
@@ -467,7 +498,7 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                                     transferBytes(
                                         inputStream,
                                         outputStream,
-                                        fileLengthsOrStreams[i].first ?: 0,
+                                        if (totalFileSize > 0) totalFileSize else (fileLengthsOrStreams[i].first ?: 0),
                                         task
                                     )
                                 if (transferBytesResult == TaskStatus.complete) {
@@ -498,6 +529,32 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                 try {
                     pair.second?.close()
                 } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun queryUriFileSize(contentResolver: ContentResolver, uri: Uri): Long? {
+        return contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+            if (sizeIndex != -1 && cursor.moveToFirst() && !cursor.isNull(sizeIndex)) {
+                cursor.getLong(sizeIndex)
+            } else {
+                null
+            }
+        }
+    }
+
+    private fun skipFully(stream: InputStream, bytesToSkip: Long) {
+        var remaining = bytesToSkip
+        while (remaining > 0) {
+            val skipped = stream.skip(remaining)
+            if (skipped > 0) {
+                remaining -= skipped
+            } else {
+                if (stream.read() == -1) {
+                    throw IOException("Unexpected EOF while skipping $bytesToSkip bytes")
+                }
+                remaining--
             }
         }
     }
@@ -551,7 +608,7 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
      */
     private fun extractResponseBody(connection: HttpURLConnection) {
         try {
-            responseBody = connection.inputStream.bufferedReader().readText()
+            responseBody = readBoundedUtf8String(connection.inputStream, maxResponseBodyBytes)
             return
         } catch (e: Exception) {
             Log.i(
@@ -565,7 +622,7 @@ class UploadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
     /**
      * Returns the multipart entry for one field name/value pair
      */
-    private fun fieldEntry(name: String, value: String): String {
+    private fun fieldEntry(name: String, value: String, boundary: String): String {
         return "--$boundary$lineFeed${headerForField(name, value)}$value$lineFeed"
     }
 

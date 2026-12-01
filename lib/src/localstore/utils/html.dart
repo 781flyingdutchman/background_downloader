@@ -3,9 +3,7 @@ import 'dart:async';
 import 'utils_impl.dart';
 
 /// Utils class
-class Utils implements UtilsImpl {
-  Utils._();
-
+class Utils._() implements UtilsImpl {
   static final Utils _utils = Utils._();
 
   static Utils get instance => _utils;
@@ -30,7 +28,7 @@ class Utils implements UtilsImpl {
   }
 
   @override
-  Future delete(String path) async {
+  Future delete(String path, {bool isCollection = false}) async {
     throw UnimplementedError('Web is not supported');
   }
 
