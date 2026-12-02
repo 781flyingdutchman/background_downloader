@@ -175,11 +175,20 @@ head -n 40 CHANGELOG.md
    git log --oneline origin/main..dev
    ```
 3. Confirm that all notable changes, fixes, and enhancements are captured under `## <version>`.
-4. Follow existing project conventions for changelog entries:
-   - Prefix platform-specific changes with `[Android]`, `[iOS]`, `[macOS]`, `[Windows]`, `[Linux]`, or `[Documentation]`.
+4. Follow the project's **Option 1 (Change-Type First + Platform Tags)** changelog format using **pure Markdown only** (no `<details>` or collapsible HTML sections):
+   - Organize entries under `## <version>` using only these `###` subsections in this exact order (omit any empty subsection):
+     1. `### Breaking Changes` *(actual breaking public API removals/changes only)*
+     2. `### Security`
+     3. `### Added`
+     4. `### Changed`
+     5. `### Fixed`
+     6. `### Docs`
+   - Always use `*` for top-level bullets and 2-space indented `*` for sub-bullets (no `-` bullets).
+   - Under `### Breaking Changes`, `### Security`, `### Added`, `### Changed`, and `### Fixed`, prefix each top-level bullet with a bold scope label and colon: `**All:**`, `**Android:**`, `**iOS:**`, `**Desktop:**` (for macOS/Windows/Linux; use a specific OS only if single-OS), `**Android, iOS:**`, `**Android, Desktop:**`, `**Example:**`, `**CI:**`, or `**Tests:**`.
+   - Under `### Docs`, include a platform prefix (`**Android:**`, `**iOS:**`, `**Desktop:**`) only when platform-specific; omit the prefix for general documentation changes.
    - Include issue or PR references in parentheses, e.g. `(fixes #717)`, `(#724)`.
-   - Bold major feature titles if applicable.
-5. If changes are missing or if the header does not match the target version, edit `CHANGELOG.md` before proceeding.
+5. **Major-version archiving:** `CHANGELOG.md` tracks only the current major version (`9.x`). When cutting a new major version (e.g. `10.0.0`), move the previous major version's entries verbatim into `doc/CHANGELOG_ARCHIVE.md` and update the archive header and `CHANGELOG.md` footer link.
+6. If changes are missing or if the header does not match the target version, edit `CHANGELOG.md` before proceeding.
 
 ---
 
@@ -220,7 +229,7 @@ Or execute directly:
    git status
    git diff
    ```
-3. Stage and commit:
+3. Stage and commit (include `doc/CHANGELOG_ARCHIVE.md` if modified):
    ```bash
    git add pubspec.yaml CHANGELOG.md
    git commit -m "Release <version>"
