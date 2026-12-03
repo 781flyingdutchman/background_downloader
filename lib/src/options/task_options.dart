@@ -12,6 +12,40 @@ typedef OnTaskFinishedCallback = Future<void> Function(
   TaskStatusUpdate taskStatusUpdate,
 );
 
+/// Internal options attached to a sub-task spawned by a [LogicalTask]
+final class const SubTaskOptions(
+  final String parentTaskId, [
+  final double? progressWeight,
+]) {
+  /// Create object from JSON
+  SubTaskOptions.fromJson(Map<String, dynamic> json)
+    : this(
+        json['parentTaskId'] as String,
+        (json['progressWeight'] as num?)?.toDouble(),
+      );
+
+  /// Creates JSON map of this object
+  Map<String, dynamic> toJson() => {
+    'parentTaskId': parentTaskId,
+    if (progressWeight != null) 'progressWeight': progressWeight,
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SubTaskOptions &&
+          runtimeType == other.runtimeType &&
+          parentTaskId == other.parentTaskId &&
+          progressWeight == other.progressWeight;
+
+  @override
+  int get hashCode => Object.hash(parentTaskId, progressWeight);
+
+  @override
+  String toString() =>
+      'SubTaskOptions{parentTaskId: $parentTaskId, progressWeight: $progressWeight}';
+}
+
 /// Holds various options related to the task that are not included in the
 /// task's properties, as they are rare
 class TaskOptions {
@@ -21,6 +55,9 @@ class TaskOptions {
 
   /// The [Auth] object associated with this task
   final Auth? auth;
+
+  /// Internal options for sub-tasks belonging to a [LogicalTask]
+  final SubTaskOptions? subTaskOptions;
 
   /// Constructor for [TaskOptions], containing "native" callbacks:
   ///
@@ -42,6 +79,7 @@ class TaskOptions {
     OnTaskStartCallback? onTaskStart,
     OnTaskFinishedCallback? onTaskFinished,
     this.auth,
+    this.subTaskOptions,
   }) : _beforeTaskStartRawHandle = beforeTaskStart != null
            ? PluginUtilities.getCallbackHandle(beforeTaskStart)?.toRawHandle()
            : null,
@@ -65,6 +103,14 @@ class TaskOptions {
     );
   }
 
+  TaskOptions._raw(
+    this._beforeTaskStartRawHandle,
+    this._onTaskStartRawHandle,
+    this._onTaskFinishedRawHandle, {
+    required this.auth,
+    required this.subTaskOptions,
+  });
+
   static String _notTopLevel(String callbackName) =>
       '$callbackName callback must be a top level or static function, '
       'and marked with @pragma("vm:entry-point")';
@@ -74,7 +120,27 @@ class TaskOptions {
     : _beforeTaskStartRawHandle = json['beforeTaskStartRawHandle'] as int?,
       _onTaskStartRawHandle = json['onTaskStartRawHandle'] as int?,
       _onTaskFinishedRawHandle = json['onTaskFinishedRawHandle'] as int?,
-      auth = json['auth'] != null ? Auth.fromJson(json['auth']) : null;
+      auth = json['auth'] != null ? Auth.fromJson(json['auth']) : null,
+      subTaskOptions = json['subTaskOptions'] != null
+          ? SubTaskOptions.fromJson(
+              Map<String, dynamic>.from(json['subTaskOptions'] as Map),
+            )
+          : null;
+
+  /// Returns a copy of this [TaskOptions] with optional overrides
+  TaskOptions copyWith({
+    Auth? auth,
+    SubTaskOptions? subTaskOptions,
+    bool clearSubTaskOptions = false,
+  }) => TaskOptions._raw(
+    _beforeTaskStartRawHandle,
+    _onTaskStartRawHandle,
+    _onTaskFinishedRawHandle,
+    auth: auth ?? this.auth,
+    subTaskOptions: clearSubTaskOptions
+        ? null
+        : (subTaskOptions ?? this.subTaskOptions),
+  );
 
   /// Returns the [BeforeTaskStartCallback] registered with this [TaskOptions], or null
   BeforeTaskStartCallback? get beforeTaskStartCallBack =>
@@ -112,5 +178,6 @@ class TaskOptions {
     'onTaskStartRawHandle': _onTaskStartRawHandle,
     'onTaskFinishedRawHandle': _onTaskFinishedRawHandle,
     'auth': auth?.toJson(),
+    if (subTaskOptions != null) 'subTaskOptions': subTaskOptions!.toJson(),
   };
 }

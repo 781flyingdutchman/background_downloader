@@ -220,10 +220,75 @@ open class TaskRunner(
             val modifiedStatus =
                 if (BDPlugin.canceledTaskIds.contains(task.taskId)) TaskStatus.canceled else status
 
+            val retryNeeded = modifiedStatus == TaskStatus.failed && task.retriesRemaining > 0
+
+            // Intercept updates for child sub-tasks of a LogicalTask before posting to Dart
+            if (task.logicalParentId() != null) {
+                val subTaskStatusUpdate =
+                    if (modifiedStatus.isFinalState()) {
+                        TaskStatusUpdate(
+                            task = task,
+                            taskStatus = modifiedStatus,
+                            exception = if (modifiedStatus == TaskStatus.failed) taskException
+                                ?: TaskException(ExceptionType.general) else null,
+                            responseBody = responseBody,
+                            responseStatusCode = if (modifiedStatus == TaskStatus.complete || modifiedStatus == TaskStatus.notFound) responseStatusCode else null,
+                            responseHeaders = responseHeaders?.filterNotNull()
+                                ?.mapKeys { it.key.lowercase() },
+                            mimeType = mimeType,
+                            charSet = charSet
+                        )
+                    } else {
+                        TaskStatusUpdate(
+                            task = task,
+                            taskStatus = modifiedStatus,
+                            exception = null,
+                            responseBody = null,
+                            responseStatusCode = null,
+                            responseHeaders = null,
+                            mimeType = null,
+                            charSet = null
+                        )
+                    }
+                if (modifiedStatus.isFinalState()) {
+                    if (modifiedStatus == TaskStatus.failed) {
+                        val workManager = WorkManager.getInstance(context)
+                        val operation = workManager.cancelAllWorkByTag("taskId=${task.taskId}")
+                        try {
+                            withContext(Dispatchers.IO) {
+                                operation.result.get()
+                            }
+                        } catch (_: Throwable) {
+                            Log.w(
+                                BDPlugin.TAG,
+                                "Could not kill task wih id ${task.taskId} in operation: $operation"
+                            )
+                        }
+                    }
+                    BDPlugin.prefsLock.write {
+                        val tasksMap = getTaskMap(prefs)
+                        tasksMap.remove(task.taskId)
+                        prefs.edit {
+                            putString(
+                                BDPlugin.keyTasksMap,
+                                bdJson.encodeToString<MutableMap<String, Task>>(tasksMap)
+                            )
+                        }
+                    }
+                    QueueService.cleanupTaskId(task.taskId)
+                    if (task.options?.hasOnFinishCallback() == true && !retryNeeded) {
+                        Callbacks.invokeOnTaskFinishedCallback(context, subTaskStatusUpdate)
+                    }
+                }
+                if (modifiedStatus.isFinalState() || modifiedStatus == TaskStatus.paused) {
+                    LogicalTaskManager.onSubTaskStatusUpdate(context, subTaskStatusUpdate)
+                }
+                return
+            }
+
             // A 'failed' progress update is only provided if
             // a retry is not needed: if it is needed, a `waitingToRetry` progress update
             // will be generated on the Dart side
-            val retryNeeded = modifiedStatus == TaskStatus.failed && task.retriesRemaining > 0
             var canSendStatusUpdate = true  // may become false for cancellations
             // if task is in final state, process a final progressUpdate
             when (modifiedStatus) {
@@ -381,8 +446,21 @@ open class TaskRunner(
          */
         suspend fun processProgressUpdate(
             task: Task, progress: Double, prefs: SharedPreferences, expectedFileSize: Long = -1,
-            downloadSpeed: Double = -1.0, timeRemaining: Long = -1000
+            downloadSpeed: Double = -1.0, timeRemaining: Long = -1000, context: Context? = null
         ) {
+            if (task.logicalParentId() != null) {
+                if (context != null) {
+                    LogicalTaskManager.onSubTaskProgressUpdate(
+                        context,
+                        task,
+                        progress,
+                        expectedFileSize,
+                        downloadSpeed,
+                        timeRemaining
+                    )
+                }
+                return
+            }
             if (task.providesProgressUpdates()) {
                 postOnBackgroundChannel(
                     "progressUpdate", task,
@@ -411,6 +489,7 @@ open class TaskRunner(
          * Send 'canResume' message via the background channel to Flutter
          */
         suspend fun processCanResume(task: Task, canResume: Boolean) {
+            if (task.logicalParentId() != null) return
             postOnBackgroundChannel("canResume", task, canResume)
         }
 
@@ -423,7 +502,17 @@ open class TaskRunner(
          *
          * Also stores a copy in memory locally, to allow notifications to resume a task
          */
-        suspend fun processResumeData(resumeData: ResumeData, prefs: SharedPreferences) {
+        suspend fun processResumeData(
+            resumeData: ResumeData,
+            prefs: SharedPreferences,
+            context: Context? = null
+        ) {
+            if (resumeData.task.logicalParentId() != null) {
+                if (context != null) {
+                    LogicalTaskManager.onSubTaskResumeData(context, resumeData)
+                }
+                return
+            }
             BDPlugin.localResumeData[resumeData.task.taskId] = resumeData
             postOnBackgroundChannel(
                 "resumeData", resumeData.task, mutableListOf(
@@ -610,7 +699,7 @@ open class TaskRunner(
                 )
                 processStatusUpdate(task, TaskStatus.running, prefs, context = context.appContext)
                 if (!isResume) {
-                    processProgressUpdate(task, 0.0, prefs)
+                    processProgressUpdate(task, 0.0, prefs, context = context.appContext)
                 }
                 context.updateNotification(task, TaskStatus.running)
                 status = doTask()
@@ -1206,7 +1295,8 @@ open class TaskRunner(
             prefs,
             expectedFileSize,
             networkSpeed,
-            timeRemaining
+            timeRemaining,
+            context = context.appContext
         )
         context.updateNotification(
             task,

@@ -9,6 +9,9 @@ import background_downloader
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
     ) -> Bool {
         UNUserNotificationCenter.current().delegate = self as UNUserNotificationCenterDelegate
+        BDPlugin.setPluginRegistrantCallback { registry in
+            GeneratedPluginRegistrant.register(with: registry)
+        }
         return super.application(application, didFinishLaunchingWithOptions: launchOptions)
     }
 

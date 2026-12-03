@@ -28,19 +28,12 @@ import java.util.concurrent.atomic.AtomicInteger
 
 
 class Callbacks {
-    companion object {
-        const val TAG = "Callbacks"
-        private const val DISPATCHER_INIT_TIMEOUT_MS = 15_000L
-        private const val CALLBACK_TIMEOUT_MS = 60_000L
-        private const val FINISHED_CALLBACK_TIMEOUT_MS = 30_000L
-        private const val ENGINE_IDLE_DESTROY_DELAY_MS = 30_000L
-
+    private class EngineSlot(private val registerPlugins: Boolean) {
         private val engineMutex = Mutex()
         private var callbackFlutterEngine: FlutterEngine? = null
         private var callbackMethodChannel: MethodChannel? = null
         private val activeCallbackCount = AtomicInteger(0)
         private var idleDestroyJob: Job? = null
-        private val callbackScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
         private fun destroyEngineOnMainThread(engine: FlutterEngine?, channel: MethodChannel?) {
             if (engine == null && channel == null) return
@@ -66,14 +59,14 @@ class Callbacks {
                         val channelToClear = callbackMethodChannel
                         callbackFlutterEngine = null
                         callbackMethodChannel = null
-                        Log.d(TAG, "Destroying idle callback FlutterEngine")
+                        Log.d(TAG, "Destroying idle callback FlutterEngine (registerPlugins=$registerPlugins)")
                         destroyEngineOnMainThread(engineToDestroy, channelToClear)
                     }
                 }
             }
         }
 
-        private suspend fun releaseMethodChannel() {
+        suspend fun releaseMethodChannel() {
             val remaining = activeCallbackCount.decrementAndGet()
             if (remaining <= 0) {
                 activeCallbackCount.compareAndSet(remaining, 0)
@@ -85,14 +78,7 @@ class Callbacks {
             }
         }
 
-        /**
-         * Retrieves the [MethodChannel] used for communication with the Flutter background isolate,
-         * initializing a headless [FlutterEngine] and waiting for the Dart callback dispatcher
-         * readiness handshake if needed.
-         *
-         * Callers must pair a non-null return value with [releaseMethodChannel].
-         */
-        private suspend fun acquireMethodChannel(context: Context): MethodChannel? {
+        suspend fun acquireMethodChannel(context: Context): MethodChannel? {
             val appContext = context.applicationContext ?: context
             val rawHandle = withContext(Dispatchers.IO) {
                 PreferenceManager.getDefaultSharedPreferences(appContext)
@@ -116,7 +102,12 @@ class Callbacks {
                     var engine: FlutterEngine? = null
                     var channel: MethodChannel? = null
                     try {
-                        engine = FlutterEngine(appContext, null, false)
+                        BDPlugin.isCreatingHeadlessCallbackEngine.set(true)
+                        try {
+                            engine = FlutterEngine(appContext, null, registerPlugins)
+                        } finally {
+                            BDPlugin.isCreatingHeadlessCallbackEngine.set(false)
+                        }
                         val callbackDispatcherCallback =
                             FlutterCallbackInformation.lookupCallbackInformation(rawHandle)
                         if (callbackDispatcherCallback == null) {
@@ -197,6 +188,21 @@ class Callbacks {
                 }
             }
         }
+    }
+
+    companion object {
+        const val TAG = "Callbacks"
+        private const val DISPATCHER_INIT_TIMEOUT_MS = 15_000L
+        private const val CALLBACK_TIMEOUT_MS = 60_000L
+        private const val FINISHED_CALLBACK_TIMEOUT_MS = 30_000L
+        private const val ENGINE_IDLE_DESTROY_DELAY_MS = 30_000L
+
+        private val callbackScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        private val lightweightSlot = EngineSlot(registerPlugins = false)
+        private val pluginsSlot = EngineSlot(registerPlugins = true)
+
+        private fun slotFor(registerPlugins: Boolean): EngineSlot =
+            if (registerPlugins) pluginsSlot else lightweightSlot
 
         /**
          * Invokes a callback method on the Flutter side using the specified method channel.
@@ -208,7 +214,8 @@ class Callbacks {
             statusUpdate: TaskStatusUpdate? = null,
             timeoutMs: Long = CALLBACK_TIMEOUT_MS,
         ): Any? {
-            val methodChannel = acquireMethodChannel(context) ?: return null
+            val slot = slotFor(registerPlugins = false)
+            val methodChannel = slot.acquireMethodChannel(context) ?: return null
             try {
                 val arg = if (task != null) {
                     bdJson.encodeToString(task)
@@ -247,7 +254,45 @@ class Callbacks {
                     else -> bdJson.decodeFromString<Task>(objectAsJsonString)
                 }
             } finally {
-                releaseMethodChannel()
+                slot.releaseMethodChannel()
+            }
+        }
+
+        /**
+         * Invokes `onLogicalTaskEvent` on the Dart callback dispatcher and returns the raw
+         * JSON response string, or null on timeout/failure.
+         */
+        suspend fun invokeLogicalTaskEvent(
+            context: Context,
+            eventJson: String,
+            registerPlugins: Boolean = false,
+            timeoutMs: Long = CALLBACK_TIMEOUT_MS
+        ): String? {
+            val slot = slotFor(registerPlugins = registerPlugins)
+            val methodChannel = slot.acquireMethodChannel(context) ?: return null
+            try {
+                val responseCompleter = CompletableDeferred<String?>()
+                Handler(Looper.getMainLooper()).post {
+                    try {
+                        methodChannel.invokeMethod(
+                            "onLogicalTaskEvent",
+                            eventJson,
+                            FlutterResultHandler(responseCompleter)
+                        )
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Error posting onLogicalTaskEvent to MethodChannel", e)
+                        responseCompleter.complete(null)
+                    }
+                }
+                val responseJson = withTimeoutOrNull(timeoutMs) {
+                    responseCompleter.await()
+                }
+                if (responseJson == null && !responseCompleter.isCompleted) {
+                    Log.w(TAG, "Timed out waiting for onLogicalTaskEvent")
+                }
+                return responseJson
+            } finally {
+                slot.releaseMethodChannel()
             }
         }
 

@@ -10,8 +10,10 @@ import 'base_downloader.dart';
 import 'chunk.dart';
 import 'exceptions.dart';
 import 'file_downloader.dart';
-import 'models.dart';
 import 'json_processor.dart';
+import 'logical_task/logical_task_handler.dart';
+import 'logical_task/logical_task_models.dart';
+import 'models.dart';
 import 'permissions.dart';
 import 'queue/serial_job_queue.dart';
 import 'task.dart';
@@ -33,9 +35,12 @@ abstract base class NativeDownloader extends BaseDownloader {
   late final SerialJobQueue<MethodCall, dynamic> _jobQueue;
 
   /// Register [_callbackDispatcherRawHandle] with native storage upon first
-  /// encounter of a task with callbacks
-  Future<void> _registerCallbackDispatcher(Task task) async {
-    if (task.options?.hasCallback == true &&
+  /// encounter of a task with callbacks or a [LogicalTask] handler
+  Future<void> _registerCallbackDispatcher(
+    Task? task, {
+    bool force = false,
+  }) async {
+    if ((force || task?.options?.hasCallback == true || task is LogicalTask) &&
         _callbackDispatcherRawHandle == null) {
       await (_registerCallbackDispatcherFuture ??= () async {
         try {
@@ -61,6 +66,38 @@ abstract base class NativeDownloader extends BaseDownloader {
         }
       }());
     }
+  }
+
+  @override
+  Future<bool> registerLogicalTaskHandler({
+    required String protocol,
+    required LogicalTaskHandlerFactory factory,
+    bool registerPlugins = false,
+  }) async {
+    if (protocol.isEmpty) {
+      throw ArgumentError('protocol cannot be empty');
+    }
+    final handle = PluginUtilities.getCallbackHandle(factory);
+    if (handle == null) {
+      throw ArgumentError(
+        'LogicalTaskHandlerFactory must be a top-level or static function '
+        'annotated with @pragma("vm:entry-point")',
+      );
+    }
+    await _registerCallbackDispatcher(null, force: true);
+    return await methodChannel.invokeMethod<bool>(
+          'registerLogicalTaskHandler',
+          [protocol, handle.toRawHandle(), registerPlugins],
+        ) ??
+        false;
+  }
+
+  @override
+  Future<void> unregisterLogicalTaskHandler(String protocol) async {
+    await methodChannel.invokeMethod<void>(
+      'unregisterLogicalTaskHandler',
+      protocol,
+    );
   }
 
   /// Initializes the background channel and starts listening for messages from
@@ -313,7 +350,7 @@ abstract base class NativeDownloader extends BaseDownloader {
   Future<List<bool>> enqueueAll(Iterable<Task> tasks) async {
     final taskList = tasks.toList(growable: false);
     for (final task in taskList) {
-      if (task.options?.hasCallback == true) {
+      if (task.options?.hasCallback == true || task is LogicalTask) {
         await _registerCallbackDispatcher(task);
         if (_callbackDispatcherRawHandle != null) {
           break;
@@ -423,6 +460,18 @@ abstract base class NativeDownloader extends BaseDownloader {
               (awaitTask) => awaitTask.taskId == task.taskId,
             )
           : task;
+      if (task is LogicalTask) {
+        await _registerCallbackDispatcher(task);
+        final notificationConfig = notificationConfigForTask(task);
+        return await methodChannel.invokeMethod<bool>('resumeLogicalTask', [
+              jsonEncode(task.toJson()),
+              if (notificationConfig != null)
+                jsonEncode(notificationConfig.toJson())
+              else
+                null,
+            ]) ??
+            false;
+      }
       final taskResumeData = await getResumeData(task.taskId);
       if (taskResumeData != null) {
         await _registerCallbackDispatcher(task);
@@ -887,6 +936,14 @@ void initCallbackDispatcher() {
         final callBack = taskStatusUpdate.task.options?.onTaskFinishedCallBack;
         await callBack?.call(taskStatusUpdate);
         return null;
+
+      case 'onLogicalTaskEvent':
+        final eventJsonString = call.arguments as String;
+        final event = LogicalTaskEvent.fromJson(
+          Map<String, dynamic>.from(jsonDecode(eventJsonString) as Map),
+        );
+        final response = await dispatchLogicalTaskEvent(event);
+        return jsonEncode(response.toJson());
     }
     return null;
   });

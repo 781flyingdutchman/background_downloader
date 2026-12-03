@@ -27,6 +27,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     public static var keyRequireWiFi = "com.bbflight.background_downloader.requireWiFi"
     public static var keyTempUploadFilesMap = "com.bbflight.background_downloader.tempUploadFilesMap"
     public static var keyCallbackDispatcherRawHandle = "com.bbflight.background_downloader.callbackDispatcherRawHandle"
+    public static var keyLogicalTaskHandlers = "com.bbflight.background_downloader.logicalTaskHandlers"
     public static var forceFailPostOnBackgroundChannel = false
     
     static var progressInfo = [String: (lastProgressUpdateTime: TimeInterval,
@@ -98,6 +99,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     public static var callbackChannel: FlutterMethodChannel? // for native to trigger task callbacks
     private static var primaryMessengerId: ObjectIdentifier?
     public static var flutterPluginRegistrantCallback: FlutterPluginRegistrantCallback?
+    static var isRegisteringHeadlessCallbackEngine = false
 
     /// Optional closure called on task status changes.
     /// Set in native iOS code (e.g. AppDelegate) for advanced use cases like Live Activities or Widgets.
@@ -108,6 +110,10 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     public static var onNativeTaskProgressChange: ((Task, Double) -> Void)?
     
     public static func register(with registrar: FlutterPluginRegistrar) {
+        if isRegisteringHeadlessCallbackEngine {
+            os_log("Skipping BDPlugin.register for headless callback engine", log: log, type: .debug)
+            return
+        }
         let channel = FlutterMethodChannel(name: "com.bbflight.background_downloader", binaryMessenger: registrar.messenger())
         registrar.addMethodCallDelegate(instance, channel: channel)
         let callbackChannel = FlutterMethodChannel(name: "com.bbflight.background_downloader.callbacks", binaryMessenger: registrar.messenger())
@@ -219,6 +225,12 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 methodPopProgressUpdates(result: result)
             case "registerCallbackDispatcher":
                 methodRegisterCallbackDispatcher(call: call, result: result)
+            case "registerLogicalTaskHandler":
+                methodRegisterLogicalTaskHandler(call: call, result: result)
+            case "unregisterLogicalTaskHandler":
+                methodUnregisterLogicalTaskHandler(call: call, result: result)
+            case "resumeLogicalTask":
+                await methodResumeLogicalTask(call: call, result: result)
                 /// Permissions
             case "permissionStatus":
                 await methodPermissionStatus(call: call, result: result)
@@ -267,6 +279,13 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         let resumeDataAsBase64String = isResume
         ? args[2] as? String ?? ""
         : ""
+        if let decodedTask = taskFrom(jsonString: taskJsonString), isLogicalTask(task: decodedTask) {
+            let success = isResume
+                ? await LogicalTaskManager.shared.resume(taskJsonString: taskJsonString, notificationConfigJsonString: notificationConfigJsonString)
+                : await LogicalTaskManager.shared.enqueue(taskJsonString: taskJsonString, notificationConfigJsonString: notificationConfigJsonString)
+            postResult(result: result, value: success)
+            return
+        }
         let hq = BDPlugin.currentHoldingQueue()
         if hq == nil {
             postResult(result: result, value: await doEnqueue(taskJsonString: taskJsonString, notificationConfigJsonString: notificationConfigJsonString, resumeDataAsBase64String: resumeDataAsBase64String))
@@ -304,11 +323,30 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 postResult(result: result, value: [])
                 return
             }
+            let rawTaskDicts = (try? JSONSerialization.jsonObject(with: taskListJsonString.data(using: .utf8)!)) as? [[String: Any]]
             _Concurrency.Task.detached { // Run the loop off the main thread
                 var results: [Bool] = []
                 for (index, task) in tasks.enumerated() {
                     let notificationConfig = notificationConfigs.indices.contains(index) ? notificationConfigs[index] : nil
                     let notificationConfigJsonString = notificationConfig != nil ? try? String(data: JSONEncoder().encode(notificationConfig), encoding: .utf8) : nil
+                    if isLogicalTask(task: task) {
+                        let rawJson: String?
+                        if let rawTaskDicts,
+                           rawTaskDicts.indices.contains(index),
+                           let data = try? JSONSerialization.data(withJSONObject: rawTaskDicts[index]),
+                           let str = String(data: data, encoding: .utf8) {
+                            rawJson = str
+                        } else {
+                            rawJson = jsonStringFor(task: task)
+                        }
+                        if let rawJson {
+                            let success = await LogicalTaskManager.shared.enqueue(taskJsonString: rawJson, notificationConfigJsonString: notificationConfigJsonString)
+                            results.append(success)
+                        } else {
+                            results.append(false)
+                        }
+                        continue
+                    }
                     guard let taskJsonString = jsonStringFor(task: task) else {
                         os_log("Failed to serialize taskId %@", log: log, task.taskId)
                         results.append(false)
@@ -341,7 +379,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     
     
     /// Do the actual enqueue as a URLSessionTask
-    public func doEnqueue(taskJsonString: String, notificationConfigJsonString: String?, resumeDataAsBase64String: String) async -> Bool {
+    public func doEnqueue(taskJsonString: String, notificationConfigJsonString: String?, resumeDataAsBase64String: String, earliestBeginDate: Date? = nil) async -> Bool {
         let taskDescription = notificationConfigJsonString == nil ? taskJsonString : taskJsonString + separatorString + notificationConfigJsonString!
         var isResume = !resumeDataAsBase64String.isEmpty
         let resumeData = isResume ? Data(base64Encoded: resumeDataAsBase64String) : nil
@@ -349,6 +387,9 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         else {
             os_log("Could not decode %@ to Task", log: log, taskJsonString)
             return false
+        }
+        if isLogicalTask(task: task) {
+            return await LogicalTaskManager.shared.enqueue(taskJsonString: taskJsonString, notificationConfigJsonString: notificationConfigJsonString)
         }
         // Check if the file should be skipped (only for downloads, as an
         // upload's file always exists)
@@ -409,16 +450,16 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             return await scheduleParallelDownload(task: task, taskDescription: taskDescription, baseRequest: baseRequest, resumeData: resumeDataAsBase64String)
         } else if isDownloadTask(task: task) || isDataTask(task: task)
         {
-            return await scheduleDownload(task: task, taskDescription: taskDescription, baseRequest: baseRequest, resumeData: resumeData, notificationConfigJsonString: notificationConfigJsonString)
+            return await scheduleDownload(task: task, taskDescription: taskDescription, baseRequest: baseRequest, resumeData: resumeData, notificationConfigJsonString: notificationConfigJsonString, earliestBeginDate: earliestBeginDate)
         } else
         {
-            return await scheduleUpload(task: task, taskDescription: taskDescription, baseRequest: baseRequest, notificationConfigJsonString: notificationConfigJsonString)
+            return await scheduleUpload(task: task, taskDescription: taskDescription, baseRequest: baseRequest, notificationConfigJsonString: notificationConfigJsonString, earliestBeginDate: earliestBeginDate)
         }
     }
     
     
     /// Schedule a download task
-    private func scheduleDownload(task: Task, taskDescription: String, baseRequest: URLRequest, resumeData: Data?, notificationConfigJsonString: String?) async -> Bool {
+    private func scheduleDownload(task: Task, taskDescription: String, baseRequest: URLRequest, resumeData: Data?, notificationConfigJsonString: String?, earliestBeginDate: Date? = nil) async -> Bool {
         var request = baseRequest
         if task.post != nil {
             // binary post holds one byte per character, so encode as Latin-1
@@ -427,7 +468,9 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         let urlSessionDownloadTask = resumeData == nil ? UrlSessionDelegate.urlSession!.downloadTask(with: request) : UrlSessionDelegate.urlSession!.downloadTask(withResumeData: resumeData!)
         urlSessionDownloadTask.taskDescription = taskDescription
         urlSessionDownloadTask.priority = 1 - Float(task.priority) / 10
-        if task.options?.hasBeforeStartCallback() == true ||
+        if let earliestBeginDate {
+            urlSessionDownloadTask.earliestBeginDate = earliestBeginDate
+        } else if task.options?.hasBeforeStartCallback() == true ||
             task.options?.hasOnStartCallback() == true ||
             task.options?.auth != nil {
             urlSessionDownloadTask.earliestBeginDate = Date()
@@ -445,7 +488,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     /// - not set at all (i.e. omitted) if the task.headers field contains an entry
     ///   for 'Content-Disposition' with the value '' (an empty string)
     /// - set to the value of task.headers['Content-Disposition'] in all other cases
-    private func scheduleUpload(task: Task, taskDescription: String, baseRequest: URLRequest, notificationConfigJsonString: String?) async -> Bool  {
+    private func scheduleUpload(task: Task, taskDescription: String, baseRequest: URLRequest, notificationConfigJsonString: String?, earliestBeginDate: Date? = nil) async -> Bool  {
         var request = baseRequest
         if isBinaryUploadTask(task: task) {
             // binary post can use uploadTask fromFile method
@@ -567,7 +610,9 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             let urlSessionUploadTask = UrlSessionDelegate.urlSession!.uploadTask(with: request, fromFile: uploadFileUrl)
             urlSessionUploadTask.taskDescription = taskDescription
             urlSessionUploadTask.priority = 1 - Float(task.priority) / 10
-            if task.options?.hasBeforeStartCallback() == true ||
+            if let earliestBeginDate {
+                urlSessionUploadTask.earliestBeginDate = earliestBeginDate
+            } else if task.options?.hasBeforeStartCallback() == true ||
                 task.options?.hasOnStartCallback() == true ||
                 task.options?.auth != nil {
                 urlSessionUploadTask.earliestBeginDate = Date()
@@ -588,7 +633,9 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             let urlSessionUploadTask = UrlSessionDelegate.urlSession!.uploadTask(with: request, fromFile: uploader.outputFileUrl())
             urlSessionUploadTask.taskDescription = taskDescription
             urlSessionUploadTask.priority = 1 - Float(task.priority) / 10
-            if task.options?.hasBeforeStartCallback() == true ||
+            if let earliestBeginDate {
+                urlSessionUploadTask.earliestBeginDate = earliestBeginDate
+            } else if task.options?.hasBeforeStartCallback() == true ||
                 task.options?.hasOnStartCallback() == true ||
                 task.options?.auth != nil {
                 urlSessionUploadTask.earliestBeginDate = Date()
@@ -618,21 +665,28 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     /// Returns the number of tasks canceled
     private func methodReset(call: FlutterMethodCall, result: @escaping FlutterResult) async {
         let group = call.arguments as! String
+        var counter = await LogicalTaskManager.shared.reset(group: group)
         let hq = BDPlugin.currentHoldingQueue()
-        var counter = await hq?.cancelAllTasks(group: group) ?? 0
+        counter += await hq?.cancelAllTasks(group: group) ?? 0
         let tasksToCancel = await UrlSessionDelegate.getAllUrlSessionTasks(group: group)
         for urlSessionTask in tasksToCancel {
             if let task = getTaskFrom(urlSessionTask: urlSessionTask) {
                 BDPlugin.removeTempUploadFile(taskId: task.taskId)
+                if logicalParentId(task: task) == nil {
+                    counter += 1
+                }
+            } else {
+                counter += 1
             }
             urlSessionTask.cancel()
         }
-        counter += tasksToCancel.count
         let parallelDownloads = ParallelDownloader.allDownloads(group: group)
         for download in parallelDownloads {
             download.cancelTask()
+            if logicalParentId(task: download.parentTask) == nil {
+                counter += 1
+            }
         }
-        counter += parallelDownloads.count
         os_log("reset removed %d unfinished tasks", log: log, type: .debug, counter)
         result(counter)
     }
@@ -642,9 +696,15 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         let group = call.arguments as? String
         var seenTaskIds = Set<String>()
         var tasksAsListOfJsonStrings = [String]()
+        for logicalJson in LogicalTaskManager.shared.allTasksJsonStrings(group: group) {
+            if let task = taskFrom(jsonString: logicalJson),
+               seenTaskIds.insert(task.taskId).inserted {
+                tasksAsListOfJsonStrings.append(logicalJson)
+            }
+        }
         let hq = BDPlugin.currentHoldingQueue()
         if let heldTasks = await hq?.allTasks(group: group) {
-            for task in heldTasks {
+            for task in heldTasks where logicalParentId(task: task) == nil {
                 if seenTaskIds.insert(task.taskId).inserted, let json = jsonStringFor(task: task) {
                     tasksAsListOfJsonStrings.append(json)
                 }
@@ -654,6 +714,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         if let urlSessionTasks = await UrlSessionDelegate.urlSession?.allTasks {
             for urlSessionTask in urlSessionTasks where urlSessionTask.state == .running || urlSessionTask.state == .suspended {
                 if let task = getTaskFrom(urlSessionTask: urlSessionTask),
+                   logicalParentId(task: task) == nil,
                    group == nil || task.group == group,
                    seenTaskIds.insert(task.taskId).inserted,
                    let json = jsonStringFor(task: task) {
@@ -661,7 +722,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 }
             }
         }
-        for task in ParallelDownloader.allTasks(group: group) {
+        for task in ParallelDownloader.allTasks(group: group) where logicalParentId(task: task) == nil {
             if seenTaskIds.insert(task.taskId).inserted, let json = jsonStringFor(task: task) {
                 tasksAsListOfJsonStrings.append(json)
             }
@@ -677,16 +738,25 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     private func methodCancelTasksWithIds(call: FlutterMethodCall, result: @escaping FlutterResult) async {
         let taskIds = call.arguments as! [String]
         os_log("Canceling taskIds %@", log: log, type: .info, taskIds)
-        let hq = BDPlugin.currentHoldingQueue()
-        let taskIdsRemovedFromHoldingQueue = await hq?.cancelTasksWithIds(taskIds) ?? []
-        let taskIdsRemaining = taskIds.filter({ !taskIdsRemovedFromHoldingQueue.contains($0) })
-        let tasksToCancel = await UrlSessionDelegate.getAllUrlSessionTasks().filter({
-            guard let task = getTaskFrom(urlSessionTask: $0) else { return false }
-            return taskIdsRemaining.contains(task.taskId)
-        })
-        tasksToCancel.forEach({$0.cancel()})
-        // cancel all ParallelDownloadTasks (they would not have shown up in tasksToCancel)
-        taskIdsRemaining.forEach { ParallelDownloader.getDownload(for: $0)?.cancelTask() }
+        var nonLogicalIds = [String]()
+        for id in taskIds {
+            if await LogicalTaskManager.shared.cancel(taskId: id) {
+                continue
+            }
+            nonLogicalIds.append(id)
+        }
+        if !nonLogicalIds.isEmpty {
+            let hq = BDPlugin.currentHoldingQueue()
+            let taskIdsRemovedFromHoldingQueue = await hq?.cancelTasksWithIds(nonLogicalIds) ?? []
+            let taskIdsRemaining = nonLogicalIds.filter({ !taskIdsRemovedFromHoldingQueue.contains($0) })
+            let tasksToCancel = await UrlSessionDelegate.getAllUrlSessionTasks().filter({
+                guard let task = getTaskFrom(urlSessionTask: $0) else { return false }
+                return taskIdsRemaining.contains(task.taskId)
+            })
+            tasksToCancel.forEach({$0.cancel()})
+            // cancel all ParallelDownloadTasks (they would not have shown up in tasksToCancel)
+            taskIdsRemaining.forEach { ParallelDownloader.getDownload(for: $0)?.cancelTask() }
+        }
         result(true)
     }
     
@@ -695,6 +765,10 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     /// Returns Task for this taskId, or nil
     private func methodTaskForId(call: FlutterMethodCall, result: @escaping FlutterResult) async {
         let taskId = call.arguments as! String
+        if let logicalJson = LogicalTaskManager.shared.taskJsonString(forId: taskId) {
+            result(logicalJson)
+            return
+        }
         let hq = BDPlugin.currentHoldingQueue()
         var foundTask = await hq?.taskForId(taskId)
         if foundTask == nil {
@@ -702,6 +776,10 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         }
         if foundTask == nil {
             foundTask = ParallelDownloader.getDownload(for: taskId)?.parentTask
+        }
+        if let task = foundTask, logicalParentId(task: task) != nil {
+            result(nil)
+            return
         }
         result(foundTask == nil ? nil : jsonStringFor(task: foundTask!))
     }
@@ -745,7 +823,10 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     ///
     /// - Parameter taskId: The ID of the task to pause.
     /// - Returns: `true` if the pause was likely successful, `false` otherwise.
-    private func pauseSingleTask(taskId: String) async -> Bool {
+    func pauseSingleTask(taskId: String) async -> Bool {
+        if LogicalTaskManager.shared.hasTask(taskId: taskId) {
+            return await LogicalTaskManager.shared.pause(taskId: taskId)
+        }
         UrlSessionDelegate.createUrlSession()
         BDPlugin.propertyLock.withLock({
             _ = BDPlugin.taskIdsProgrammaticallyCanceledAfterStart.insert(taskId)
@@ -774,7 +855,9 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         
         guard let resumeData = await urlSessionTask.cancelByProducingResumeData() else {
             os_log("Could not pause task %@ (cannot produce resume data)", log: log, type: .info, taskId)
-            processStatusUpdate(task: task, status: .failed, taskException: TaskException(type: .resume, description: "Task was paused but cannot resume"))
+            if logicalParentId(task: task) == nil {
+                processStatusUpdate(task: task, status: .failed, taskException: TaskException(type: .resume, description: "Task was paused but cannot resume"))
+            }
             return false
         }
         
@@ -1124,6 +1207,47 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         }
     }
 
+    /// Register a LogicalTaskHandler for [protocol]
+    private func methodRegisterLogicalTaskHandler(call: FlutterMethodCall, result: @escaping FlutterResult) {
+        guard let args = call.arguments as? [Any],
+              args.count >= 3,
+              let protocolName = args[0] as? String,
+              let rawHandle = (args[1] as? NSNumber)?.int64Value,
+              let registerPlugins = args[2] as? Bool else {
+            postResult(result: result, value: false)
+            return
+        }
+        let ok = LogicalTaskManager.shared.registerHandler(
+            protocolName: protocolName,
+            rawHandle: rawHandle,
+            registerPlugins: registerPlugins
+        )
+        postResult(result: result, value: ok)
+    }
+
+    /// Unregister a LogicalTaskHandler for [protocol]
+    private func methodUnregisterLogicalTaskHandler(call: FlutterMethodCall, result: @escaping FlutterResult) {
+        if let protocolName = call.arguments as? String {
+            LogicalTaskManager.shared.unregisterHandler(protocolName: protocolName)
+        }
+        result(nil)
+    }
+
+    /// Resume a paused LogicalTask
+    private func methodResumeLogicalTask(call: FlutterMethodCall, result: @escaping FlutterResult) async {
+        guard let args = call.arguments as? [Any],
+              let taskJsonString = args.first as? String else {
+            postResult(result: result, value: false)
+            return
+        }
+        let notificationConfigJsonString = args.count > 1 ? args[1] as? String : nil
+        let ok = await LogicalTaskManager.shared.resume(
+            taskJsonString: taskJsonString,
+            notificationConfigJsonString: notificationConfigJsonString
+        )
+        postResult(result: result, value: ok)
+    }
+
     //MARK: UIApplicationDelegate
 
     /// Reconnects the background URLSession when the app is woken up by iOS, including from
@@ -1195,6 +1319,10 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 }
                 
             case "cancel_action":
+                if isLogicalTask(task: task) {
+                    _ = await LogicalTaskManager.shared.cancel(taskId: task.taskId)
+                    break
+                }
                 let urlSessionTaskToCancel = await UrlSessionDelegate.getAllUrlSessionTasks().first(where: {
                     guard let taskInUrlSessionTask = getTaskFrom(urlSessionTask: $0) else { return false }
                     return taskInUrlSessionTask.taskId == task.taskId
@@ -1203,9 +1331,20 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 ParallelDownloader.getDownload(for: task.taskId)?.cancelTask()
                 
             case "cancel_inactive_action":
+                if isLogicalTask(task: task) {
+                    _ = await LogicalTaskManager.shared.cancel(taskId: task.taskId)
+                    break
+                }
                 processStatusUpdate(task: task, status: .canceled)
                 
             case "resume_action":
+                if isLogicalTask(task: task) {
+                    _ = await LogicalTaskManager.shared.resume(
+                        taskJsonString: taskAsJsonString,
+                        notificationConfigJsonString: userInfo["notificationConfig"] as? String
+                    )
+                    break
+                }
                 var resumeDataAsBase64String = ""
                 BDPlugin.propertyLock.withLock {
                     resumeDataAsBase64String = BDPlugin.localResumeData[task.taskId] ?? ""

@@ -1459,7 +1459,10 @@ void main() {
           equals(TaskStatus.complete),
         ); // should download again
         expect(result.responseStatusCode, equals(200));
-        expect(File(path).readAsStringSync(), isNot(equals(dummyContent)));
+        expect(
+          File(path).readAsBytesSync(),
+          isNot(equals(dummyContent.codeUnits)),
+        );
 
         await File(path).writeAsString(dummyContent);
         await FileDownloader().configure(
@@ -1471,7 +1474,10 @@ void main() {
           equals(TaskStatus.complete),
         ); // should download again
         expect(result.responseStatusCode, equals(200));
-        expect(File(path).readAsStringSync(), isNot(equals(dummyContent)));
+        expect(
+          File(path).readAsBytesSync(),
+          isNot(equals(dummyContent.codeUnits)),
+        );
 
         await File(path).delete();
       },

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:http/http.dart' as http;
 
 import 'base_downloader.dart';
+import 'logical_task/logical_task_models.dart';
 import 'models.dart';
 import 'task.dart';
 
@@ -43,15 +44,26 @@ final class DesktopDownloader extends BaseDownloader {
   static http.Client httpClientForHost(String? host) => httpClient;
 
   @override
+  Future<bool> registerLogicalTaskHandler({
+    required String protocol,
+    required LogicalTaskHandlerFactory factory,
+    bool registerPlugins = false,
+  }) {
+    throw UnimplementedError();
+  }
+
+  @override
+  Future<void> unregisterLogicalTaskHandler(String protocol) {
+    throw UnimplementedError();
+  }
+
+  @override
   Future<bool> cancelPlatformTasksWithIds(List<String> taskIds) {
     throw UnimplementedError();
   }
 
   @override
-  Future<List<DownloadTask>> pauseAll({
-    Iterable<DownloadTask>? tasks,
-    String? group,
-  }) {
+  Future<List<Task>> pauseAll({Iterable<Task>? tasks, String? group}) {
     throw UnimplementedError();
   }
 

@@ -352,8 +352,9 @@ Future<void> processStatusUpdateInIsolate(
     status.isFinalState ? mimeType : null,
     status.isFinalState ? charSet : null,
   );
-  // Post update if task expects one, or if failed and retry is needed
-  if (task.providesStatusUpdates || retryNeeded) {
+  final isSubTask = task.options?.subTaskOptions != null;
+  // Post update if task expects one, or if failed and retry is needed, or if sub-task
+  if (task.providesStatusUpdates || retryNeeded || isSubTask) {
     sendPort.send((
       'statusUpdate',
       statusUpdate.task,
@@ -383,7 +384,8 @@ void processProgressUpdateInIsolate(
   SendPort sendPort, [
   int expectedFileSize = -1,
 ]) {
-  if (task.providesProgressUpdates) {
+  if (task.providesProgressUpdates ||
+      task.options?.subTaskOptions?.progressWeight != null) {
     if (progress > 0 && progress < 1) {
       // calculate download speed and time remaining
       final now = DateTime.now();

@@ -572,6 +572,338 @@ def clear_callback_events():
         callback_events.clear()
     return jsonify({'cleared': True}), 200
 
+
+hls_lock = threading.Lock()
+hls_seen_fail_once = set()
+
+
+@app.route('/hls/reset', methods=['POST'])
+def hls_reset():
+    """Clears transient fail_once state for HLS tests."""
+    with hls_lock:
+        hls_seen_fail_once.clear()
+    return jsonify({'reset': True}), 200
+
+
+@app.route('/hls/master.m3u8', methods=['GET'])
+def hls_master_playlist():
+    """Serves a two-variant HLS master playlist."""
+    forward_keys = ('segments', 'delay', 'fail_once', 'encrypted', 'init_map', 'live', 'size')
+    forwarded = {k: request.args[k] for k in forward_keys if k in request.args}
+
+    def variant_url(variant_name):
+        params = dict(forwarded)
+        params['variant'] = variant_name
+        query = '&'.join(f'{k}={v}' for k, v in params.items())
+        return f'playlist.m3u8?{query}'
+
+    content = (
+        '#EXTM3U\n'
+        '#EXT-X-VERSION:3\n'
+        '#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS="avc1.4d401e,mp4a.40.2"\n'
+        f'{variant_url("low")}\n'
+        '#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2"\n'
+        f'{variant_url("high")}\n'
+    )
+    return Response(content, status=200, mimetype='application/vnd.apple.mpegurl')
+
+
+@app.route('/hls/playlist.m3u8', methods=['GET'])
+def hls_media_playlist():
+    """Serves a deterministic HLS media playlist with configurable options."""
+    variant = request.args.get('variant', 'high')
+    num_segments = int(request.args.get('segments', '4'))
+    delay = request.args.get('delay')
+    fail_once = request.args.get('fail_once')
+    encrypted = request.args.get('encrypted') == 'true'
+    init_map = request.args.get('init_map') == 'true'
+    live = request.args.get('live') == 'true'
+    size = request.args.get('size')
+
+    durations = [2.0, 3.0, 2.0, 3.0]
+    lines = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:7' if init_map else '#EXT-X-VERSION:3',
+        '#EXT-X-TARGETDURATION:4',
+        '#EXT-X-MEDIA-SEQUENCE:0',
+    ]
+    if not live:
+        lines.append('#EXT-X-PLAYLIST-TYPE:VOD')
+    if encrypted:
+        lines.append('#EXT-X-KEY:METHOD=AES-128,URI="key.bin"')
+    if init_map:
+        lines.append('#EXT-X-MAP:URI="init.mp4"')
+
+    for idx in range(num_segments):
+        dur = durations[idx % len(durations)]
+        lines.append(f'#EXTINF:{dur:.1f},segment {idx}')
+        params = [f'variant={variant}']
+        if delay is not None:
+            params.append(f'delay={delay}')
+        if size is not None:
+            params.append(f'size={size}')
+        if idx == 0 and fail_once:
+            params.append(f'fail_once={fail_once}')
+        query = '&'.join(params)
+        lines.append(f'segment_{idx}.ts?{query}')
+
+    if not live:
+        lines.append('#EXT-X-ENDLIST')
+
+    return Response('\n'.join(lines) + '\n', status=200, mimetype='application/vnd.apple.mpegurl')
+
+
+@app.route('/hls/segment_<int:idx>.ts', methods=['GET'])
+def hls_segment(idx):
+    """Serves a deterministic HLS segment with optional Range, delay, and fail_once."""
+    fail_key = request.args.get('fail_once')
+    if fail_key:
+        with hls_lock:
+            first_failure = fail_key not in hls_seen_fail_once
+            if first_failure:
+                hls_seen_fail_once.add(fail_key)
+        if first_failure:
+            return Response(f'Transient failure for {fail_key}', status=500, mimetype='text/plain')
+
+    variant = request.args.get('variant', 'high')
+    size = int(request.args.get('size', '4096'))
+    delay = float(request.args.get('delay', '0'))
+
+    prefix = f'SEG-{idx:04d}-{variant}:'.encode('ascii')
+    fill_len = max(0, size - len(prefix))
+    payload = prefix + bytes([(idx % 251)] * fill_len)
+    total_size = len(payload)
+
+    range_header = request.headers.get('Range')
+    status_code = 200
+    start_byte = 0
+    end_byte = total_size - 1
+    if range_header:
+        match = re.search(r'bytes=(\d+)-(\d*)', range_header)
+        if match:
+            start_byte = int(match.group(1))
+            if match.group(2):
+                end_byte = min(int(match.group(2)), total_size - 1)
+            if start_byte > end_byte or start_byte >= total_size:
+                return Response('Requested Range Not Satisfiable', status=416)
+            status_code = 206
+
+    sliced = payload[start_byte:end_byte + 1]
+    headers = {
+        'Accept-Ranges': 'bytes',
+        'Content-Length': str(len(sliced)),
+    }
+    if status_code == 206:
+        headers['Content-Range'] = f'bytes {start_byte}-{end_byte}/{total_size}'
+
+    def generate():
+        chunk_count = 4
+        if delay <= 0 or len(sliced) < chunk_count:
+            if delay > 0:
+                time.sleep(delay)
+            yield sliced
+            return
+        step = max(1, len(sliced) // chunk_count)
+        per_chunk_delay = delay / chunk_count
+        for offset in range(0, len(sliced), step):
+            time.sleep(per_chunk_delay)
+            yield sliced[offset:offset + step]
+
+    return Response(stream_with_context(generate()), status=status_code, headers=headers, mimetype='video/mp2t')
+
+
+@app.route('/hls/key.bin', methods=['GET'])
+def hls_key():
+    """Serves a deterministic 16-byte encryption key."""
+    return Response(bytes(range(16)), status=200, mimetype='application/octet-stream')
+
+
+@app.route('/hls/init.mp4', methods=['GET'])
+def hls_init_map():
+    """Serves a deterministic fMP4 init segment header."""
+    return Response(b'FTYP-INIT-HEADER', status=200, mimetype='video/mp4')
+
+
+dash_lock = threading.Lock()
+dash_seen_fail_once = set()
+
+
+@app.route('/dash/reset', methods=['POST'])
+def dash_reset():
+    """Clears transient fail_once state for DASH tests."""
+    with dash_lock:
+        dash_seen_fail_once.clear()
+    return jsonify({'reset': True}), 200
+
+
+@app.route('/dash/manifest.mpd', methods=['GET'])
+def dash_manifest():
+    """Serves a configurable static or dynamic MPEG-DASH MPD manifest."""
+    from xml.sax.saxutils import escape as xml_escape
+
+    mode = request.args.get('mode', 'template')
+    num_segments = int(request.args.get('segments', '4'))
+    include_audio = request.args.get('audio', 'true') == 'true'
+    dynamic = request.args.get('dynamic') == 'true'
+    encrypted = request.args.get('encrypted') == 'true'
+    delay = request.args.get('delay')
+    fail_once = request.args.get('fail_once')
+    size = request.args.get('size')
+
+    params = []
+    if delay is not None:
+        params.append(f'delay={delay}')
+    if size is not None:
+        params.append(f'size={size}')
+    if fail_once:
+        params.append(f'fail_once={fail_once}')
+    query = ('?' + '&'.join(params)) if params else ''
+    escaped_query = xml_escape(query, {'"': '&quot;', "'": '&apos;'})
+
+    mpd_type = 'dynamic' if dynamic else 'static'
+    total_seconds = num_segments * 2
+    protection_xml = (
+        '      <ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" '
+        'value="cenc" default_KID="12345678-1234-1234-1234-123456789012"/>\n'
+        if encrypted
+        else ''
+    )
+
+    def rep_media_xml(rep_id):
+        if mode == 'list':
+            seg_lines = [
+                '        <SegmentList timescale="1000" duration="2000">',
+                f'          <Initialization sourceURL="init_{rep_id}.mp4"/>',
+            ]
+            for idx in range(num_segments):
+                seg_lines.append(
+                    f'          <SegmentURL media="seg_{rep_id}_{idx:04d}.m4s{escaped_query}"/>'
+                )
+            seg_lines.append('        </SegmentList>')
+            return '\n'.join(seg_lines)
+        if mode == 'timeline':
+            return (
+                f'        <SegmentTemplate timescale="1000" startNumber="0" '
+                f'initialization="init_{rep_id}.mp4" '
+                f'media="seg_$RepresentationID$_$Number%04d$.m4s{escaped_query}">\n'
+                f'          <SegmentTimeline>\n'
+                f'            <S t="0" d="2000" r="{max(0, num_segments - 1)}"/>\n'
+                f'          </SegmentTimeline>\n'
+                f'        </SegmentTemplate>'
+            )
+        return (
+            f'        <SegmentTemplate timescale="1000" duration="2000" startNumber="0" '
+            f'initialization="init_$RepresentationID$.mp4" '
+            f'media="seg_$RepresentationID$_$Number%04d$.m4s{escaped_query}"/>'
+        )
+
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        f'<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="{mpd_type}" '
+        f'mediaPresentationDuration="PT{total_seconds}S" minBufferTime="PT2S" '
+        f'profiles="urn:mpeg:dash:profile:isoff-live:2011">',
+        f'  <Period id="0" duration="PT{total_seconds}S">',
+        '    <AdaptationSet id="0" contentType="video" mimeType="video/mp4" codecs="avc1.4d401f">',
+    ]
+    if protection_xml:
+        lines.append(protection_xml.rstrip('\n'))
+    lines.extend([
+        '      <Representation id="v_low" bandwidth="800000" width="640" height="360">',
+        rep_media_xml('v_low'),
+        '      </Representation>',
+        '      <Representation id="v_high" bandwidth="2400000" width="1280" height="720">',
+        rep_media_xml('v_high'),
+        '      </Representation>',
+        '    </AdaptationSet>',
+    ])
+
+    if include_audio:
+        for as_id, rep_id, lang in (('1', 'a_en', 'en'), ('2', 'a_es', 'es')):
+            lines.append(
+                f'    <AdaptationSet id="{as_id}" contentType="audio" '
+                f'mimeType="audio/mp4" codecs="mp4a.40.2" lang="{lang}">'
+            )
+            if protection_xml:
+                lines.append(protection_xml.rstrip('\n'))
+            lines.extend([
+                f'      <Representation id="{rep_id}" bandwidth="128000" audioSamplingRate="48000">',
+                rep_media_xml(rep_id),
+                '      </Representation>',
+                '    </AdaptationSet>',
+            ])
+
+    lines.extend([
+        '  </Period>',
+        '</MPD>',
+    ])
+    return Response('\n'.join(lines) + '\n', status=200, mimetype='application/dash+xml')
+
+
+@app.route('/dash/init_<track>.mp4', methods=['GET'])
+def dash_init(track):
+    """Serves a deterministic fMP4 initialization segment for a DASH track."""
+    payload = f'DASH-INIT-{track}:'.encode('ascii')
+    return Response(payload, status=200, mimetype='video/mp4')
+
+
+@app.route('/dash/seg_<track>_<int:idx>.m4s', methods=['GET'])
+def dash_segment(track, idx):
+    """Serves a deterministic DASH media segment with Range, delay, and fail_once."""
+    fail_key = request.args.get('fail_once')
+    if fail_key:
+        with dash_lock:
+            first_failure = fail_key not in dash_seen_fail_once
+            if first_failure:
+                dash_seen_fail_once.add(fail_key)
+        if first_failure:
+            return Response(f'Transient DASH failure for {fail_key}', status=500, mimetype='text/plain')
+
+    size = int(request.args.get('size', '4096'))
+    delay = float(request.args.get('delay', '0'))
+
+    prefix = f'DASH-SEG-{track}-{idx:04d}:'.encode('ascii')
+    fill_len = max(0, size - len(prefix))
+    payload = prefix + bytes([((idx + sum(ord(c) for c in track)) % 251)] * fill_len)
+    total_size = len(payload)
+
+    range_header = request.headers.get('Range')
+    status_code = 200
+    start_byte = 0
+    end_byte = total_size - 1
+    if range_header:
+        match = re.search(r'bytes=(\d+)-(\d*)', range_header)
+        if match:
+            start_byte = int(match.group(1))
+            if match.group(2):
+                end_byte = min(int(match.group(2)), total_size - 1)
+            if start_byte > end_byte or start_byte >= total_size:
+                return Response('Requested Range Not Satisfiable', status=416)
+            status_code = 206
+
+    sliced = payload[start_byte:end_byte + 1]
+    headers = {
+        'Accept-Ranges': 'bytes',
+        'Content-Length': str(len(sliced)),
+    }
+    if status_code == 206:
+        headers['Content-Range'] = f'bytes {start_byte}-{end_byte}/{total_size}'
+
+    def generate():
+        chunk_count = 4
+        if delay <= 0 or len(sliced) < chunk_count:
+            if delay > 0:
+                time.sleep(delay)
+            yield sliced
+            return
+        step = max(1, len(sliced) // chunk_count)
+        per_chunk_delay = delay / chunk_count
+        for offset in range(0, len(sliced), step):
+            time.sleep(per_chunk_delay)
+            yield sliced[offset:offset + step]
+
+    return Response(stream_with_context(generate()), status=status_code, headers=headers, mimetype='video/iso.segment')
+
+
 if __name__ == '__main__':
     # Use threaded=True to handle multiple concurrent requests if needed (Flask dev server default is threaded)
     app.run(host='127.0.0.1', port=8080)

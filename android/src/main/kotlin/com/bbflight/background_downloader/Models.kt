@@ -18,6 +18,7 @@ import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.encoding.decodeStructure
 import kotlinx.serialization.encoding.encodeStructure
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import java.io.File
 import java.net.MalformedURLException
 import java.net.URL
@@ -65,16 +66,27 @@ class UpdatesSerializer : EnumAsIntSerializer<Updates>(
 )
 
 /**
+ * Internal options attached to a sub-task spawned by a [LogicalTask]
+ */
+@OptIn(InternalSerializationApi::class)
+@Serializable
+data class SubTaskOptions(
+    val parentTaskId: String,
+    val progressWeight: Double? = null
+)
+
+/**
  * Holds various options related to the task that are not included in the
  * task's properties, as they are rare
  */
 @OptIn(InternalSerializationApi::class)
 @Serializable
 class TaskOptions(
-    private val beforeTaskStartRawHandle: Long?,
-    private val onTaskStartRawHandle: Long?,
-    private val onTaskFinishedRawHandle: Long?,
-    var auth: Auth?
+    private val beforeTaskStartRawHandle: Long? = null,
+    private val onTaskStartRawHandle: Long? = null,
+    private val onTaskFinishedRawHandle: Long? = null,
+    var auth: Auth? = null,
+    val subTaskOptions: SubTaskOptions? = null
 ) {
 
     fun hasBeforeStartCallback(): Boolean = beforeTaskStartRawHandle != null
@@ -82,6 +94,15 @@ class TaskOptions(
     fun hasOnStartCallback(): Boolean = onTaskStartRawHandle != null
 
     fun hasOnFinishCallback(): Boolean = onTaskFinishedRawHandle != null
+
+    fun withSubTaskOptions(subTaskOptions: SubTaskOptions?): TaskOptions =
+        TaskOptions(
+            beforeTaskStartRawHandle = beforeTaskStartRawHandle,
+            onTaskStartRawHandle = onTaskStartRawHandle,
+            onTaskFinishedRawHandle = onTaskFinishedRawHandle,
+            auth = auth,
+            subTaskOptions = subTaskOptions
+        )
 }
 
 /**
@@ -121,7 +142,9 @@ class Task(
     val options: TaskOptions? = null,
     val transferHints: List<Int>? = null,
     val stallTimeout: Long? = null,
-    val taskType: String
+    val taskType: String,
+    val protocol: String? = null,
+    val protocolData: JsonObject? = null
 ) {
 
     /**
@@ -154,7 +177,9 @@ class Task(
         options: TaskOptions? = null,
         transferHints: List<Int>? = null,
         stallTimeout: Long? = null,
-        taskType: String? = null
+        taskType: String? = null,
+        protocol: String? = null,
+        protocolData: JsonObject? = null
     ): Task {
         return Task(
             taskId = taskId ?: this.taskId,
@@ -184,7 +209,9 @@ class Task(
             options = options ?: this.options,
             transferHints = transferHints ?: this.transferHints,
             stallTimeout = stallTimeout ?: this.stallTimeout,
-            taskType = taskType ?: this.taskType
+            taskType = taskType ?: this.taskType,
+            protocol = protocol ?: this.protocol,
+            protocolData = protocolData ?: this.protocolData
         )
     }
 
@@ -228,6 +255,16 @@ class Task(
     /** True if this task is a DataTask */
     fun isDataTask(): Boolean {
         return taskType == "DataTask"
+    }
+
+    /** True if this task is a LogicalTask */
+    fun isLogicalTask(): Boolean {
+        return taskType == "LogicalTask"
+    }
+
+    /** Returns the parent LogicalTask ID if this is a logical sub-task, else null */
+    fun logicalParentId(): String? {
+        return options?.subTaskOptions?.parentTaskId
     }
 
 

@@ -248,7 +248,11 @@ class NotificationReceiver : BroadcastReceiver() {
                 val taskJsonString = bundle.getString(keyTask)
                 if (taskJsonString != null) {
                     val task = bdJson.decodeFromString<Task>(taskJsonString)
-                    BDPlugin.cancelInactiveTask(context, task)
+                    if (task.isLogicalTask() || LogicalTaskManager.hasTask(context, task.taskId)) {
+                        LogicalTaskManager.cancel(context, task.taskId)
+                    } else {
+                        BDPlugin.cancelInactiveTask(context, task)
+                    }
                     with(NotificationManagerCompat.from(context)) {
                         cancel(task.taskId.hashCode())
                     }
@@ -258,15 +262,29 @@ class NotificationReceiver : BroadcastReceiver() {
             }
 
             actionPause -> {
-                BDPlugin.pauseTaskWithId(taskId)
+                if (LogicalTaskManager.hasTask(context, taskId)) {
+                    LogicalTaskManager.pause(context, taskId)
+                } else {
+                    BDPlugin.pauseTaskWithId(taskId)
+                }
             }
 
             actionResume -> {
+                val taskJsonString = bundle.getString(keyTask)
+                val notificationConfigJsonString = bundle.getString(keyNotificationConfig)
+                if (taskJsonString != null) {
+                    val parsedTask = try {
+                        bdJson.decodeFromString<Task>(taskJsonString)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (parsedTask != null && (parsedTask.isLogicalTask() || LogicalTaskManager.hasTask(context, taskId))) {
+                        LogicalTaskManager.resume(context, parsedTask, notificationConfigJsonString)
+                        return
+                    }
+                }
                 val resumeData = BDPlugin.localResumeData[taskId]
                 if (resumeData != null) {
-                    val notificationConfigJsonString = bundle.getString(
-                        keyNotificationConfig
-                    )
                     if (notificationConfigJsonString != null) {
                         try {
                             attemptResume(
@@ -566,7 +584,7 @@ object NotificationService {
             createNotificationChannel(taskWorker.appContext)
         }
         val iconDrawable = when (notificationType) {
-            NotificationType.running -> if (taskWorker.task.isDownloadTask()) R.drawable.outline_file_download_24 else R.drawable.outline_file_upload_24
+            NotificationType.running -> if (taskWorker.task.isDownloadTask() || taskWorker.task.isLogicalTask()) R.drawable.outline_file_download_24 else R.drawable.outline_file_upload_24
             NotificationType.complete -> R.drawable.outline_download_done_24
             NotificationType.error -> R.drawable.outline_error_outline_24
             NotificationType.paused -> R.drawable.outline_pause_24

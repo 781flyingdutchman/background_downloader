@@ -395,7 +395,7 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
             processResumeData(
                 ResumeData(
                     task, tempFilePath, resumeStart, eTagHeader
-                ), prefs
+                ), prefs, context.appContext
             )
             return TaskStatus.paused
         }
@@ -626,7 +626,7 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
             processResumeData(
                 ResumeData(
                     task, tempFilePath, bytesTotal + startByte, eTagHeader
-                ), prefs
+                ), prefs, context.appContext
             )
         } else {
             // if it cannot be resumed, delete the temp file

@@ -185,6 +185,10 @@ class Transfer(
       if (await downloader.resume(dTask)) {
         return true;
       }
+    } else if (updatedTask case final LogicalTask lTask when lTask.allowPause) {
+      if (await downloader.resume(lTask)) {
+        return true;
+      }
     }
     if (status == TaskStatus.enqueued || status == TaskStatus.running) {
       _suppressNextCanceled = true;
@@ -200,6 +204,7 @@ class Transfer(
   /// Pauses this transfer if supported.
   Future<bool> pause() => switch (task) {
     final DownloadTask dTask => downloader.pause(dTask),
+    final LogicalTask lTask => downloader.pause(lTask),
     _ => Future.value(false),
   };
 
@@ -214,6 +219,10 @@ class Transfer(
     }
     if (task case final DownloadTask dTask when dTask.allowPause) {
       if (await downloader.resume(dTask)) {
+        return true;
+      }
+    } else if (task case final LogicalTask lTask when lTask.allowPause) {
+      if (await downloader.resume(lTask)) {
         return true;
       }
     }
@@ -338,7 +347,8 @@ class Transfer(
       try {
         _lastProgressTime = DateTime.now();
         var shouldResume = false;
-        if (task case final DownloadTask dTask when dTask.allowPause) {
+        if (task case final Task t
+            when (t is DownloadTask || t is LogicalTask) && t.allowPause) {
           final pauseWaiter = Completer<void>();
           _pauseCompleter = pauseWaiter;
           final pauseRequested = await pause();

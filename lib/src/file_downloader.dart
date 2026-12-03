@@ -9,6 +9,7 @@ import 'package:logging/logging.dart';
 import 'base_downloader.dart';
 import 'database.dart';
 import 'localstore/localstore.dart';
+import 'logical_task/logical_task_models.dart';
 import 'models.dart';
 import 'permissions.dart';
 import 'persistent_storage.dart';
@@ -369,6 +370,31 @@ interface class FileDownloader {
   /// List of connected [TaskQueue]s
   List<TaskQueue> get taskQueues => _downloader.taskQueues;
 
+  /// Registers a [LogicalTaskHandlerFactory] for [protocol].
+  ///
+  /// [factory] must be a top-level or static function annotated with
+  /// `@pragma('vm:entry-point')`.
+  ///
+  /// If [registerPlugins] is true (default `false`), the native headless
+  /// background FlutterEngine used when the app is killed will register other
+  /// Flutter plugins (e.g. `path_provider`, `flutter_secure_storage`) before
+  /// invoking the handler. Keep `false` when not needed for faster startup and
+  /// lower background memory usage.
+  Future<bool> registerLogicalTaskHandler({
+    required String protocol,
+    required LogicalTaskHandlerFactory factory,
+    bool registerPlugins = false,
+  }) => _downloader.registerLogicalTaskHandler(
+    protocol: protocol,
+    factory: factory,
+    registerPlugins: registerPlugins,
+  );
+
+  /// Unregisters the [LogicalTaskHandlerFactory] previously registered for
+  /// [protocol].
+  Future<void> unregisterLogicalTaskHandler(String protocol) =>
+      _downloader.unregisterLogicalTaskHandler(protocol);
+
   /// Enqueue a new [Task]
   ///
   /// Returns true if successfully enqueued. A new task will also generate
@@ -481,6 +507,24 @@ interface class FileDownloader {
     Duration? elapsedTimeInterval,
   }) => _downloader.enqueueAndAwait(
     withNamespacedGroup(task) as UploadTask,
+    onStatus: onStatus,
+    onProgress: onProgress,
+    onElapsedTime: onElapsedTime,
+    elapsedTimeInterval: elapsedTimeInterval,
+  );
+
+  /// Execute a [LogicalTask] and return its final [TaskStatusUpdate].
+  ///
+  /// Convenience wrapper around [enqueue] for foreground-awaited logical tasks,
+  /// mirroring [download] and [upload].
+  Future<TaskStatusUpdate> execute(
+    LogicalTask task, {
+    void Function(TaskStatus)? onStatus,
+    void Function(double)? onProgress,
+    void Function(Duration)? onElapsedTime,
+    Duration? elapsedTimeInterval,
+  }) => _downloader.enqueueAndAwait(
+    withNamespacedGroup(task) as LogicalTask,
     onStatus: onStatus,
     onProgress: onProgress,
     onElapsedTime: onElapsedTime,
@@ -987,30 +1031,30 @@ interface class FileDownloader {
   ///
   /// If the [Task.allowPause] field is set to false (default) or if this is
   /// a POST request, this method returns false immediately.
-  Future<bool> pause(DownloadTask task) async {
-    if (task.allowPause && task.post == null) {
-      return _downloader.pause(withNamespacedGroup(task) as DownloadTask);
-    }
-    return false;
-  }
+  Future<bool> pause(Task task) async => switch (task) {
+    DownloadTask() when task.allowPause && task.post == null =>
+      _downloader.pause(withNamespacedGroup(task)),
+    LogicalTask() when task.allowPause => _downloader.pause(
+      withNamespacedGroup(task),
+    ),
+    _ => false,
+  };
 
   /// Pauses all tasks, or those in [tasks], or all tasks in group [group]
   ///
   /// Returns list of tasks that were paused
-  Future<List<DownloadTask>> pauseAll({
-    Iterable<DownloadTask>? tasks,
-    String? group,
-  }) async {
+  Future<List<Task>> pauseAll({Iterable<Task>? tasks, String? group}) async {
     if (hasNamespace) {
       if (tasks != null) {
-        final nTasks = tasks.map((t) => withNamespacedGroup(t) as DownloadTask);
+        final nTasks = tasks.map(withNamespacedGroup).toList(growable: false);
+        final dTasks = nTasks.whereType<DownloadTask>().toList(growable: false);
         for (final taskQueue in _downloader.taskQueues) {
-          taskQueue.pauseAll(tasks: nTasks);
+          if (dTasks.isNotEmpty) {
+            taskQueue.pauseAll(tasks: dTasks);
+          }
         }
         final paused = await _downloader.pauseAll(tasks: nTasks);
-        return paused
-            .map((t) => withoutNamespacedGroup(t) as DownloadTask)
-            .toList(growable: false);
+        return paused.map(withoutNamespacedGroup).toList(growable: false);
       }
       if (group != null) {
         final nGroup = namespacedGroup(group);
@@ -1018,24 +1062,25 @@ interface class FileDownloader {
           taskQueue.pauseAll(group: nGroup);
         }
         final paused = await _downloader.pauseAll(group: nGroup);
-        return paused
-            .map((t) => withoutNamespacedGroup(t) as DownloadTask)
-            .toList(growable: false);
+        return paused.map(withoutNamespacedGroup).toList(growable: false);
       }
       final scopedTasks = (await allTasks(allGroups: true))
-          .whereType<DownloadTask>()
-          .map((t) => withNamespacedGroup(t) as DownloadTask)
+          .map(withNamespacedGroup)
           .toList(growable: false);
+      final scopedDownloadTasks = scopedTasks.whereType<DownloadTask>().toList(
+        growable: false,
+      );
       for (final taskQueue in _downloader.taskQueues) {
-        taskQueue.pauseAll(tasks: scopedTasks);
+        if (scopedDownloadTasks.isNotEmpty) {
+          taskQueue.pauseAll(tasks: scopedDownloadTasks);
+        }
       }
       final paused = await _downloader.pauseAll(tasks: scopedTasks);
-      return paused
-          .map((t) => withoutNamespacedGroup(t) as DownloadTask)
-          .toList(growable: false);
+      return paused.map(withoutNamespacedGroup).toList(growable: false);
     }
+    final dTasks = tasks?.whereType<DownloadTask>().toList(growable: false);
     for (final taskQueue in _downloader.taskQueues) {
-      taskQueue.pauseAll(tasks: tasks, group: group);
+      taskQueue.pauseAll(tasks: dTasks, group: group);
     }
     return _downloader.pauseAll(tasks: tasks, group: group);
   }
@@ -1049,36 +1094,35 @@ interface class FileDownloader {
   /// the task is now enqueued for resume.
   /// If the task is able to resume, it will, otherwise it will restart the
   /// task from scratch, or fail.
-  Future<bool> resume(DownloadTask task) =>
-      _downloader.resume(withNamespacedGroup(task) as DownloadTask);
+  Future<bool> resume(Task task) =>
+      _downloader.resume(withNamespacedGroup(task));
 
   /// Resume all paused tasks, or those in [tasks], or paused tasks in
   /// group [group]
   ///
   /// Calls to resume will be spaced out over time by [interval], defaults to 50ms
   Future<List<Task>> resumeAll({
-    Iterable<DownloadTask>? tasks,
+    Iterable<Task>? tasks,
     String? group,
     Duration interval = const Duration(milliseconds: 50),
   }) async {
     final nGroup = tasks == null && group != null
         ? namespacedGroup(group)
         : null;
-    final nTasks = tasks
-        ?.map((t) => withNamespacedGroup(t) as DownloadTask)
-        .toList(growable: false);
+    final nTasks = tasks?.map(withNamespacedGroup).toList(growable: false);
+    bool isResumableTask(Task t) => t is DownloadTask || t is LogicalTask;
     final tasksToResume = switch ((nTasks, nGroup)) {
-      (final Iterable<DownloadTask> t, null) => t,
+      (final Iterable<Task> t, null) => t,
       (null, final String g) =>
-        (await _downloader.getPausedTasks()).whereType<DownloadTask>().where(
-          (task) => task.group == g,
-        ),
+        (await _downloader.getPausedTasks())
+            .where(isResumableTask)
+            .where((task) => task.group == g),
       (null, null) =>
         hasNamespace
             ? (await _downloader.getPausedTasks())
-                  .whereType<DownloadTask>()
+                  .where(isResumableTask)
                   .where((task) => task.group.startsWith('$namespace.'))
-            : (await _downloader.getPausedTasks()).whereType<DownloadTask>(),
+            : (await _downloader.getPausedTasks()).where(isResumableTask),
       _ => throw AssertionError(
         "Either 'tasks' or 'group' must be provided, or neither, but not both.",
       ),
@@ -1090,11 +1134,15 @@ interface class FileDownloader {
       }
       await Future.delayed(interval);
     }
+    final dTasksToResume = tasksToResume.whereType<DownloadTask>().toList(
+      growable: false,
+    );
+    final dNTasks = nTasks?.whereType<DownloadTask>().toList(growable: false);
     for (final taskQueue in _downloader.taskQueues) {
       if (hasNamespace && tasks == null && group == null) {
-        taskQueue.resumeAll(tasks: tasksToResume);
+        taskQueue.resumeAll(tasks: dTasksToResume);
       } else {
-        taskQueue.resumeAll(tasks: nTasks, group: nGroup);
+        taskQueue.resumeAll(tasks: dNTasks, group: nGroup);
       }
     }
     return results;

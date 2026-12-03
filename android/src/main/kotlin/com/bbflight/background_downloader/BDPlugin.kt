@@ -87,6 +87,8 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             "com.bbflight.background_downloader.requireWifi"
         const val keyCallbackDispatcherRawHandle =
             "com.bbflight.background_downloader.callbackDispatcherRawHandle"
+        const val keyLogicalTaskHandlers =
+            "com.bbflight.background_downloader.logicalTaskHandlers"
         const val keyConfigForegroundFileSize =
             "com.bbflight.background_downloader.config.foregroundFileSize"
         const val keyConfigProxyAddress = "com.bbflight.background_downloader.config.proxyAddress"
@@ -139,6 +141,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
         var holdingQueue: HoldingQueue? = null
         @Volatile
         var customSslSocketFactory: javax.net.ssl.SSLSocketFactory? = null
+        val isCreatingHeadlessCallbackEngine = java.util.concurrent.atomic.AtomicBoolean(false)
 
         private suspend inline fun <T> withHoldingQueueLock(block: (HoldingQueue?) -> T): T {
             val hq = holdingQueue
@@ -422,18 +425,35 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
 
         /** cancel tasks with [taskIds] and return true if successful */
         suspend fun cancelTasksWithIds(context: Context, taskIds: Iterable<String>): Boolean {
-            val workManager = WorkManager.getInstance(context)
-            Log.v(TAG, "Canceling taskIds $taskIds")
-            return withHoldingQueueLock { hq ->
-                val taskIdsRemovedFromHoldingQueue =
-                    hq?.cancelTasksWithIds(context, taskIds) ?: listOf()
-                val taskIdsRemaining = taskIds.filter { !taskIdsRemovedFromHoldingQueue.contains(it) }
-                var success = true
-                for (taskId in taskIdsRemaining) {
-                    success = success && cancelActiveTaskWithId(context, taskId, workManager)
+            val logicalIds = mutableListOf<String>()
+            val regularIds = mutableListOf<String>()
+            for (taskId in taskIds) {
+                if (LogicalTaskManager.hasTask(context, taskId)) {
+                    logicalIds.add(taskId)
+                } else {
+                    regularIds.add(taskId)
                 }
-                success
             }
+            var success = true
+            for (logicalId in logicalIds) {
+                success = success && LogicalTaskManager.cancel(context, logicalId)
+            }
+            if (regularIds.isEmpty()) {
+                return success
+            }
+            val workManager = WorkManager.getInstance(context)
+            Log.v(TAG, "Canceling taskIds $regularIds")
+            val regularSuccess = withHoldingQueueLock { hq ->
+                val taskIdsRemovedFromHoldingQueue =
+                    hq?.cancelTasksWithIds(context, regularIds) ?: listOf()
+                val taskIdsRemaining = regularIds.filter { !taskIdsRemovedFromHoldingQueue.contains(it) }
+                var innerSuccess = true
+                for (taskId in taskIdsRemaining) {
+                    innerSuccess = innerSuccess && cancelActiveTaskWithId(context, taskId, workManager)
+                }
+                innerSuccess
+            }
+            return success && regularSuccess
         }
 
         /**
@@ -444,6 +464,9 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
         suspend fun cancelActiveTaskWithId(
             context: Context, taskId: String, workManager: WorkManager
         ): Boolean {
+            if (LogicalTaskManager.hasTask(context, taskId)) {
+                return LogicalTaskManager.cancel(context, taskId)
+            }
             // cancel chunk tasks if this is a ParallelDownloadTask
             parallelDownloadTaskWorkers[taskId]?.cancelAllChunkTasks()
 
@@ -622,6 +645,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
 
     private var channel: MethodChannel? = null
     private var backgroundChannel: MethodChannel? = null
+    private var isHeadlessCallbackPlugin = false
     private lateinit var applicationContext: Context
     private lateinit var mainScope: CoroutineScope
     private lateinit var defaultScope: CoroutineScope
@@ -638,6 +662,10 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
      * Attaches the plugin to the Flutter engine and performs initialization
      */
     override fun onAttachedToEngine(flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
+        if (isCreatingHeadlessCallbackEngine.get()) {
+            isHeadlessCallbackPlugin = true
+            return
+        }
         applicationContext = flutterPluginBinding.applicationContext
         mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         defaultScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -695,6 +723,9 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
      * BackgroundChannel is set to null, and references to it removed if it no longer in use anywhere
      * */
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        if (isHeadlessCallbackPlugin) {
+            return
+        }
         mainScope.cancel()
         defaultScope.cancel()
         channel?.setMethodCallHandler(null)
@@ -745,6 +776,9 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                     "popProgressUpdates" -> methodPopProgressUpdates()
                     "getTaskTimeout" -> methodGetTaskTimeout()
                     "registerCallbackDispatcher" -> methodRegisterCallbackDispatcher(call)
+                    "registerLogicalTaskHandler" -> methodRegisterLogicalTaskHandler(call)
+                    "unregisterLogicalTaskHandler" -> methodUnregisterLogicalTaskHandler(call)
+                    "resumeLogicalTask" -> methodResumeLogicalTask(call)
                     // configuration
                     "configForegroundFileSize" -> methodConfigForegroundFileSize(call)
                     "configProxyAddress" -> methodConfigProxyAddress(call)
@@ -792,6 +826,14 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             val task = bdJson.decodeFromString<Task>(taskJsonMapString)
             pausedTaskIds.remove(task.taskId) // reset flag from an earlier pause
             val notificationConfigJsonString = args[1] as String?
+            if (task.isLogicalTask()) {
+                return@withContext LogicalTaskManager.enqueue(
+                    applicationContext,
+                    task,
+                    notificationConfigJsonString,
+                    plugin = this@BDPlugin
+                )
+            }
             val isResume = args.size == 5
             val resumeData: ResumeData? = if (isResume) {
                 val startByte = if (args[3] is Long) args[3] as Long else (args[3] as Int).toLong()
@@ -870,6 +912,17 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                     val notificationConfig = notificationConfigs.getOrNull(index)
                     val notificationConfigJsonString =
                         notificationConfig?.let { bdJson.encodeToString(it) }
+                    if (task.isLogicalTask()) {
+                        results.add(
+                            LogicalTaskManager.enqueue(
+                                applicationContext,
+                                task,
+                                notificationConfigJsonString,
+                                plugin = plugin
+                            )
+                        )
+                        continue
+                    }
                     var success = false
                     try {
                         try {
@@ -931,8 +984,9 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
      */
     private suspend fun methodReset(call: MethodCall): Int = withContext(defaultScope.coroutineContext) {
         val group = call.arguments as String
+        val logicalCount = LogicalTaskManager.reset(applicationContext, group)
         withHoldingQueueLock { hq ->
-            var counter = hq?.cancelAllTasks(applicationContext, group) ?: 0
+            var counter = logicalCount + (hq?.cancelAllTasks(applicationContext, group) ?: 0)
             val tasksMap: MutableMap<String, Task>
             val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
             prefsLock.read {
@@ -947,6 +1001,10 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                     val taskId = tags.first().substring(7)
                     val task = tasksMap[taskId]
                     if (task != null) {
+                        if (task.logicalParentId() != null) {
+                            workManager.cancelWorkById(workInfo.id)
+                            continue
+                        }
                         canceledTaskIds.add(task.taskId)
                         val releaseSlot = releaseSlotAtCancel(workInfo.id.toString())
                         processStatusUpdate(
@@ -973,6 +1031,10 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                         try {
                             val task = bdJson.decodeFromString<Task>(taskJson)
                             if (task.group == group) {
+                                if (task.logicalParentId() != null) {
+                                    jobScheduler.cancel(jobInfo.id)
+                                    continue
+                                }
                                 canceledTaskIds.add(task.taskId)
                                 processStatusUpdate(
                                     task,
@@ -1018,9 +1080,14 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
     private suspend fun methodAllTasks(call: MethodCall): List<String> =
         withContext(defaultScope.coroutineContext) {
             val group = call.arguments as String?
+            val logicalTasks = LogicalTaskManager.allTasks(applicationContext, group)
             withHoldingQueueLock { hq ->
                 val tasksAsListOfJsonStrings = mutableListOf<String>()
+                for (logicalTask in logicalTasks) {
+                    tasksAsListOfJsonStrings.add(bdJson.encodeToString(logicalTask))
+                }
                 hq?.allTasks(group)
+                    ?.filter { it.logicalParentId() == null }
                     ?.forEach { tasksAsListOfJsonStrings.add(bdJson.encodeToString(it)) }
                 val workManager = WorkManager.getInstance(applicationContext)
                 val workInfos = workManager.getWorkInfosByTag(TAG).get()
@@ -1035,7 +1102,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                     if (tags.isNotEmpty()) {
                         val taskId = tags.first().substring(7)
                         val task = tasksMap[taskId]
-                        if (task != null) {
+                        if (task != null && task.logicalParentId() == null) {
                             tasksAsListOfJsonStrings.add(bdJson.encodeToString(task))
                         }
                     }
@@ -1049,7 +1116,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                         if (taskJson != null) {
                             try {
                                 val task = bdJson.decodeFromString<Task>(taskJson)
-                                if (group == null || task.group == group) {
+                                if ((group == null || task.group == group) && task.logicalParentId() == null) {
                                     tasksAsListOfJsonStrings.add(taskJson)
                                 }
                             } catch (e: Exception) {
@@ -1136,13 +1203,17 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
         withContext(defaultScope.coroutineContext) {
             val taskId = call.arguments as String
             Log.v(TAG, "Returning task for taskId $taskId")
+            val logicalTask = LogicalTaskManager.taskForId(applicationContext, taskId)
+            if (logicalTask != null) {
+                return@withContext bdJson.encodeToString(logicalTask)
+            }
             withHoldingQueueLock { hq ->
-                var foundTask = hq?.taskForId(taskId)
+                var foundTask = hq?.taskForId(taskId)?.takeIf { it.logicalParentId() == null }
                 if (foundTask == null) {
                     prefsLock.read {
                         val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
                         val tasksMap = getTaskMap(prefs)
-                        foundTask = tasksMap[taskId]
+                        foundTask = tasksMap[taskId]?.takeIf { it.logicalParentId() == null }
                     }
                 }
                 foundTask?.let { bdJson.encodeToString(it) }
@@ -1152,30 +1223,40 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
     /**
      * Marks the taskId for pausing
      *
-     * The pause action is taken in the [TaskWorker]
+     * The pause action is taken in the [TaskWorker] or [LogicalTaskManager]
      */
-    private fun methodPause(call: MethodCall): Boolean {
-        val taskId = call.arguments as String
-        return pauseTaskWithId(taskId)
-    }
+    private suspend fun methodPause(call: MethodCall): Boolean =
+        withContext(defaultScope.coroutineContext) {
+            val taskId = call.arguments as String
+            if (LogicalTaskManager.hasTask(applicationContext, taskId)) {
+                LogicalTaskManager.pause(applicationContext, taskId)
+            } else {
+                pauseTaskWithId(taskId)
+            }
+        }
 
     /**
      * Marks all taskIds for pausing
      */
-    private fun methodPauseAll(call: MethodCall): List<Boolean> {
-        val taskIds = call.arguments as? List<*> ?: throw MethodCallException(
-            "INVALID_ARGUMENT",
-            "Expected a list of task IDs",
-            null
-        )
-        return taskIds.map { taskId ->
-            if (taskId is String) {
-                pauseTaskWithId(taskId)
-            } else {
-                false
+    private suspend fun methodPauseAll(call: MethodCall): List<Boolean> =
+        withContext(defaultScope.coroutineContext) {
+            val taskIds = call.arguments as? List<*> ?: throw MethodCallException(
+                "INVALID_ARGUMENT",
+                "Expected a list of task IDs",
+                null
+            )
+            taskIds.map { taskId ->
+                if (taskId is String) {
+                    if (LogicalTaskManager.hasTask(applicationContext, taskId)) {
+                        LogicalTaskManager.pause(applicationContext, taskId)
+                    } else {
+                        pauseTaskWithId(taskId)
+                    }
+                } else {
+                    false
+                }
             }
         }
-    }
 
     /**
      * Update the notification for this task
@@ -1502,6 +1583,41 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             handle != null && committed
         }
     }
+
+    private suspend fun methodRegisterLogicalTaskHandler(call: MethodCall): Boolean =
+        withContext(defaultScope.coroutineContext) {
+            val args = call.arguments as List<*>
+            val protocol = args[0] as String
+            val rawHandle = (args[1] as? Number)?.toLong() ?: return@withContext false
+            val registerPlugins = args.getOrNull(2) as? Boolean ?: false
+            LogicalTaskManager.registerHandler(
+                applicationContext,
+                protocol,
+                rawHandle,
+                registerPlugins
+            )
+        }
+
+    private suspend fun methodUnregisterLogicalTaskHandler(call: MethodCall): Any? =
+        withContext(defaultScope.coroutineContext) {
+            val protocol = call.arguments as String
+            LogicalTaskManager.unregisterHandler(applicationContext, protocol)
+            null
+        }
+
+    private suspend fun methodResumeLogicalTask(call: MethodCall): Boolean =
+        withContext(defaultScope.coroutineContext) {
+            val args = call.arguments as List<*>
+            val taskJsonString = args[0] as String
+            val notificationConfigJsonString = args.getOrNull(1) as String?
+            val task = bdJson.decodeFromString<Task>(taskJsonString)
+            LogicalTaskManager.resume(
+                applicationContext,
+                task,
+                notificationConfigJsonString,
+                plugin = this@BDPlugin
+            )
+        }
 
 
     /**

@@ -36,7 +36,8 @@ class const TransferButton({
       valueListenable: transfer.statusNotifier,
       builder: (context, status, _) {
         final canPause =
-            transfer.task is DownloadTask && transfer.task.allowPause;
+            (transfer.task is DownloadTask || transfer.task is LogicalTask) &&
+            transfer.task.allowPause;
         return switch (status) {
           .running || .enqueued =>
             canPause

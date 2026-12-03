@@ -26,6 +26,8 @@ Use this index to find documentation for specific topics and keywords.
 *   **Cookies**: [Requests](requests.md#cookies) - handling session cookies
 
 ## D
+*   **DASH / MPEG-DASH (`.mpd`)**: [Logical Tasks (HLS & DASH)](logical_tasks.md#2-downloading-mpeg-dash-mpd-streams) - downloading `.mpd` manifests and segments
+*   **DashDownloadTask**: [Logical Tasks (HLS & DASH)](logical_tasks.md#2-downloading-mpeg-dash-mpd-streams) - creating a DASH download task
 *   **Database**: [Database & Monitoring](database.md) - persistent task tracking
 *   **DataTask**: [Requests](requests.md#datatask-scheduled-execution) - background server requests (no file)
 *   **Debug**: [Configuration](CONFIG.md#android-desktop-bypassing-https-tls-certificate-validation) - bypassing TLS for local testing
@@ -48,6 +50,7 @@ Use this index to find documentation for specific topics and keywords.
 
 ## H
 *   **Headers**: [Parameters](parameters.md#headers) - adding HTTP headers
+*   **HLS (`.m3u8`)**: [Logical Tasks & HLS](logical_tasks.md#1-downloading-hls-m3u8-streams) - downloading `.m3u8` playlists and segments
 *   **Holding Queue**: [Lifecycle](lifecycle.md#holding-queue) - limiting concurrency
 
 ## I
@@ -56,8 +59,12 @@ Use this index to find documentation for specific topics and keywords.
 ## L
 *   **Listeners**: [Database & Monitoring](database.md#option-1-using-an-event-listener) - streaming status updates
 *   **Localization**: [Configuration](CONFIG.md#ios-localization) - translating notification buttons
+*   **LogicalTask**: [Logical Tasks (HLS & DASH)](logical_tasks.md) - pure-Dart multi-step protocol extensions
+*   **LogicalTaskHandler**: [Logical Tasks (HLS & DASH)](logical_tasks.md#3-building-a-custom-logicaltask-extension) - implementing custom protocol handlers
 
 ## M
+*   **M3U8**: [Logical Tasks (HLS & DASH)](logical_tasks.md#1-downloading-hls-m3u8-streams) - opt-in HLS playlist downloading
+*   **MPD / MPEG-DASH**: [Logical Tasks (HLS & DASH)](logical_tasks.md#2-downloading-mpeg-dash-mpd-streams) - opt-in DASH manifest downloading
 *   **Metadata**: [Parameters](parameters.md#metadata-and-displayname) - storing user data with tasks
 *   **Mime type**: [Parameters](parameters.md#mimetype) - specifying file types
 *   **Monitoring**: [Database & Monitoring](database.md) - tracking progress and status
@@ -80,6 +87,7 @@ Use this index to find documentation for specific topics and keywords.
 *   **Post**: [Parameters](parameters.md#post) - sending data with requests
 *   **Priority**: [Parameters](parameters.md#priority) - task priority and UIDT
 *   **Progress updates**: [Status & Progress Updates](status_updates.md) - how task status and progress is communicated
+*   **Protocol extensions**: [Logical Tasks (HLS & DASH)](logical_tasks.md#3-building-a-custom-logicaltask-extension) - custom Dart protocols with `LogicalTask`
 *   **Proxy**: [Configuration](CONFIG.md#http-proxy) - setting a network proxy
 
 ## Q

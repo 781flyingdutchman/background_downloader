@@ -60,6 +60,16 @@ func isDataTask(task: Task) -> Bool {
     return task.taskType == "DataTask"
 }
 
+/// True if this is a LogicalTask
+func isLogicalTask(task: Task) -> Bool {
+    return task.taskType == "LogicalTask"
+}
+
+/// Returns the parent LogicalTask's taskId if [task] is a logical sub-task, otherwise nil
+func logicalParentId(task: Task) -> String? {
+    return task.options?.subTaskOptions?.parentTaskId
+}
+
 /// True if this state is not a final state (i.e. more changes may happen)
 func isNotFinalState(status: TaskStatus) -> Bool {
     return status == .enqueued || status == .running || status == .waitingToRetry || status == .paused
@@ -553,6 +563,20 @@ func processStatusUpdate(task: Task, status: TaskStatus, taskException: TaskExce
         return
     }
 
+    if logicalParentId(task: task) != nil {
+        LogicalTaskManager.shared.onSubTaskStatusUpdate(
+            subTask: task,
+            status: status,
+            taskException: taskException,
+            responseBody: responseBody,
+            responseStatusCode: responseStatusCode,
+            responseHeaders: responseHeaders,
+            mimeType: mimeType,
+            charSet: charSet
+        )
+        return
+    }
+
     // Normal status update
 
     // Post update if task expects one, or if failed and retry is needed
@@ -642,6 +666,16 @@ func processStatusUpdate(task: Task, status: TaskStatus, taskException: TaskExce
 ///
 /// Sends progress update via the background channel to Dart, if requested
 func processProgressUpdate(task: Task, progress: Double, expectedFileSize: Int64 = -1, networkSpeed: Double = -1.0, timeRemaining: TimeInterval = -1.0) {
+    if logicalParentId(task: task) != nil {
+        LogicalTaskManager.shared.onSubTaskProgressUpdate(
+            subTask: task,
+            progress: progress,
+            expectedFileSize: expectedFileSize,
+            networkSpeed: networkSpeed,
+            timeRemaining: timeRemaining
+        )
+        return
+    }
     if let onNativeTaskProgressChange = BDPlugin.onNativeTaskProgressChange {
         onNativeTaskProgressChange(task, progress)
     }
@@ -672,6 +706,9 @@ func processProgressUpdate(task: Task, progress: Double, expectedFileSize: Int64
 ///
 /// Sends the data via the background channel to Dart
 func processCanResume(task: Task, taskCanResume: Bool) {
+    if logicalParentId(task: task) != nil {
+        return
+    }
     if !postOnBackgroundChannel(method: "canResume", task: task, arg: taskCanResume) {
         os_log("Could not post CanResume", log: log, type: .info)
     }
@@ -682,6 +719,13 @@ func processCanResume(task: Task, taskCanResume: Bool) {
 /// Returns true if successful.
 /// Sends the data via the background channel to Dart
 func processResumeData(task: Task, resumeData: Data) -> Bool {
+    if logicalParentId(task: task) != nil {
+        LogicalTaskManager.shared.onSubTaskResumeData(
+            subTask: task,
+            resumeDataBase64: resumeData.base64EncodedString()
+        )
+        return true
+    }
     let resumeDataAsBase64String = resumeData.base64EncodedString()
     BDPlugin.propertyLock.withLock {
         BDPlugin.localResumeData[task.taskId] = resumeDataAsBase64String

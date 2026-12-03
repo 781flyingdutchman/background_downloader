@@ -47,19 +47,33 @@ final class CallbackManager {
         }
     }
 
+    private final class HeadlessSlot {
+        let registerPlugins: Bool
+        var engine: FlutterEngine?
+        var channel: FlutterMethodChannel?
+        var channelReady = false
+        var starting = false
+        var readyWaiters: [ChannelWaiter] = []
+        var activeCallbacks = 0
+        var idleDestroyTask: _Concurrency.Task<Void, Never>?
+
+        init(registerPlugins: Bool) {
+            self.registerPlugins = registerPlugins
+        }
+    }
+
     private var mainChannel: FlutterMethodChannel?
     private var mainChannelReady = false
     private var mainReadyWaiters: [BoolWaiter] = []
 
-    private var headlessEngine: FlutterEngine?
-    private var headlessChannel: FlutterMethodChannel?
-    private var headlessChannelReady = false
-    private var headlessStarting = false
-    private var headlessReadyWaiters: [ChannelWaiter] = []
-    private var activeHeadlessCallbacks = 0
-    private var idleDestroyTask: _Concurrency.Task<Void, Never>?
+    private let lightweightSlot = HeadlessSlot(registerPlugins: false)
+    private let pluginSlot = HeadlessSlot(registerPlugins: true)
 
     private init() {}
+
+    private func slot(for registerPlugins: Bool) -> HeadlessSlot {
+        registerPlugins ? pluginSlot : lightweightSlot
+    }
 
     func registerMainChannel(_ channel: FlutterMethodChannel) {
         mainChannel = channel
@@ -126,9 +140,10 @@ final class CallbackManager {
         }
     }
 
-    private func startOrAwaitHeadlessEngine() async -> FlutterMethodChannel? {
-        if headlessStarting {
-            return await waitForHeadlessReady()
+    private func startOrAwaitHeadlessEngine(registerPlugins: Bool) async -> FlutterMethodChannel? {
+        let slot = slot(for: registerPlugins)
+        if slot.starting {
+            return await waitForHeadlessReady(slot: slot)
         }
         let rawHandle = (UserDefaults.standard.object(forKey: BDPlugin.keyCallbackDispatcherRawHandle) as? NSNumber)?.int64Value ?? 0
         guard rawHandle != 0 else {
@@ -139,22 +154,25 @@ final class CallbackManager {
             os_log("Could not find callback information for handle %lld", log: log, type: .error, rawHandle)
             return nil
         }
-        headlessStarting = true
-        headlessChannelReady = false
-        let engine = FlutterEngine(name: "com.bbflight.background_downloader.callbacks", project: nil, allowHeadlessExecution: true)
+        slot.starting = true
+        slot.channelReady = false
+        let engineName = registerPlugins
+            ? "com.bbflight.background_downloader.callbacks.plugins"
+            : "com.bbflight.background_downloader.callbacks"
+        let engine = FlutterEngine(name: engineName, project: nil, allowHeadlessExecution: true)
         let channel = FlutterMethodChannel(name: CallbackManager.channelName, binaryMessenger: engine.binaryMessenger)
-        headlessEngine = engine
-        headlessChannel = channel
+        slot.engine = engine
+        slot.channel = channel
         channel.setMethodCallHandler { [weak self] call, result in
             if call.method == "callbackDispatcherReady" {
                 if Thread.isMainThread {
                     MainActor.assumeIsolated {
-                        self?.completeHeadlessStart(success: true)
+                        self?.completeHeadlessStart(slot: slot, success: true)
                     }
                 } else {
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
-                            self?.completeHeadlessStart(success: true)
+                            self?.completeHeadlessStart(slot: slot, success: true)
                         }
                     }
                 }
@@ -163,94 +181,104 @@ final class CallbackManager {
                 result(FlutterMethodNotImplemented)
             }
         }
+        if registerPlugins {
+            if let registrant = BDPlugin.flutterPluginRegistrantCallback {
+                BDPlugin.isRegisteringHeadlessCallbackEngine = true
+                defer { BDPlugin.isRegisteringHeadlessCallbackEngine = false }
+                registrant(engine)
+            } else {
+                os_log("registerPlugins=true requested for headless callback engine, but BDPlugin.setPluginRegistrantCallback has not been set", log: log, type: .info)
+            }
+        }
         let started = engine.run(withEntrypoint: callbackInfo.callbackName, libraryURI: callbackInfo.callbackLibraryPath)
         guard started else {
             os_log("Failed to run headless callback FlutterEngine", log: log, type: .error)
-            completeHeadlessStart(success: false)
+            completeHeadlessStart(slot: slot, success: false)
             return nil
         }
         _Concurrency.Task { [weak self] in
             try? await _Concurrency.Task.sleep(nanoseconds: CallbackManager.headlessInitTimeoutNs)
-            guard let self, self.headlessStarting else { return }
+            guard let self, slot.starting else { return }
             os_log("Timed out waiting for headless callbackDispatcherReady", log: log, type: .error)
-            self.completeHeadlessStart(success: false)
+            self.completeHeadlessStart(slot: slot, success: false)
         }
-        return await waitForHeadlessReady()
+        return await waitForHeadlessReady(slot: slot)
     }
 
-    private func waitForHeadlessReady() async -> FlutterMethodChannel? {
-        if headlessChannelReady, let ch = headlessChannel {
+    private func waitForHeadlessReady(slot: HeadlessSlot) async -> FlutterMethodChannel? {
+        if slot.channelReady, let ch = slot.channel {
             return ch
         }
-        if !headlessStarting {
+        if !slot.starting {
             return nil
         }
         return await withCheckedContinuation { continuation in
             let waiter = ChannelWaiter(continuation)
-            headlessReadyWaiters.append(waiter)
+            slot.readyWaiters.append(waiter)
         }
     }
 
-    private func completeHeadlessStart(success: Bool) {
-        headlessStarting = false
+    private func completeHeadlessStart(slot: HeadlessSlot, success: Bool) {
+        slot.starting = false
         let resolvedChannel: FlutterMethodChannel?
-        if success, let ch = headlessChannel {
-            headlessChannelReady = true
+        if success, let ch = slot.channel {
+            slot.channelReady = true
             resolvedChannel = ch
         } else {
-            headlessChannelReady = false
-            headlessChannel?.setMethodCallHandler(nil)
-            headlessEngine?.destroyContext()
-            headlessChannel = nil
-            headlessEngine = nil
+            slot.channelReady = false
+            slot.channel?.setMethodCallHandler(nil)
+            slot.engine?.destroyContext()
+            slot.channel = nil
+            slot.engine = nil
             resolvedChannel = nil
         }
-        let waiters = headlessReadyWaiters
-        headlessReadyWaiters.removeAll()
+        let waiters = slot.readyWaiters
+        slot.readyWaiters.removeAll()
         for waiter in waiters {
             waiter.resume(resolvedChannel)
         }
     }
 
-    private func acquireChannel() async -> (channel: FlutterMethodChannel, isHeadless: Bool)? {
+    private func acquireChannel(registerPlugins: Bool = false) async -> (channel: FlutterMethodChannel, slot: HeadlessSlot?)? {
         if mainChannelReady, let ch = mainChannel {
-            return (ch, false)
+            return (ch, nil)
         }
         if mainChannel != nil {
             if await waitForMainChannelReady(), let ch = mainChannel {
-                return (ch, false)
+                return (ch, nil)
             }
         }
-        idleDestroyTask?.cancel()
-        idleDestroyTask = nil
-        if headlessChannelReady, let ch = headlessChannel {
-            activeHeadlessCallbacks += 1
-            return (ch, true)
+        let slot = slot(for: registerPlugins)
+        slot.idleDestroyTask?.cancel()
+        slot.idleDestroyTask = nil
+        if slot.channelReady, let ch = slot.channel {
+            slot.activeCallbacks += 1
+            return (ch, slot)
         }
-        if let ch = await startOrAwaitHeadlessEngine() {
-            idleDestroyTask?.cancel()
-            idleDestroyTask = nil
-            activeHeadlessCallbacks += 1
-            return (ch, true)
+        if let ch = await startOrAwaitHeadlessEngine(registerPlugins: registerPlugins) {
+            slot.idleDestroyTask?.cancel()
+            slot.idleDestroyTask = nil
+            slot.activeCallbacks += 1
+            return (ch, slot)
         }
         return nil
     }
 
-    private func releaseChannel(isHeadless: Bool) {
-        guard isHeadless else { return }
-        activeHeadlessCallbacks = max(0, activeHeadlessCallbacks - 1)
-        guard activeHeadlessCallbacks == 0 else { return }
-        idleDestroyTask?.cancel()
-        idleDestroyTask = _Concurrency.Task { [weak self] in
+    private func releaseChannel(slot: HeadlessSlot?) {
+        guard let slot else { return }
+        slot.activeCallbacks = max(0, slot.activeCallbacks - 1)
+        guard slot.activeCallbacks == 0 else { return }
+        slot.idleDestroyTask?.cancel()
+        slot.idleDestroyTask = _Concurrency.Task { [weak self] in
             try? await _Concurrency.Task.sleep(nanoseconds: CallbackManager.idleDestroyDelayNs)
-            guard !_Concurrency.Task.isCancelled, let self else { return }
-            guard self.activeHeadlessCallbacks == 0, !self.headlessStarting else { return }
-            os_log("Destroying idle headless callback FlutterEngine", log: log, type: .debug)
-            self.headlessChannelReady = false
-            self.headlessChannel?.setMethodCallHandler(nil)
-            self.headlessEngine?.destroyContext()
-            self.headlessChannel = nil
-            self.headlessEngine = nil
+            guard !_Concurrency.Task.isCancelled, self != nil else { return }
+            guard slot.activeCallbacks == 0, !slot.starting else { return }
+            os_log("Destroying idle headless callback FlutterEngine (registerPlugins=%@)", log: log, type: .debug, slot.registerPlugins ? "true" : "false")
+            slot.channelReady = false
+            slot.channel?.setMethodCallHandler(nil)
+            slot.engine?.destroyContext()
+            slot.channel = nil
+            slot.engine = nil
         }
     }
 
@@ -301,11 +329,11 @@ final class CallbackManager {
             os_log("Could not serialize task %@ for %{public}@", log: log, type: .error, task.taskId, methodName)
             return nil
         }
-        guard let (channel, isHeadless) = await acquireChannel() else {
+        guard let (channel, slot) = await acquireChannel() else {
             os_log("Could not invoke %{public}@ for taskId %@: callback channel unavailable", log: log, type: .error, methodName, task.taskId)
             return nil
         }
-        defer { releaseChannel(isHeadless: isHeadless) }
+        defer { releaseChannel(slot: slot) }
         os_log("Invoking %{public}@ for taskId %@", log: log, type: .info, methodName, task.taskId)
         let (handled, result) = await invokeMethodWithTimeout(channel: channel, methodName: methodName, arguments: jsonArg)
         guard handled, let jsonString = result as? String, let data = jsonString.data(using: .utf8) else {
@@ -323,14 +351,25 @@ final class CallbackManager {
             os_log("Could not serialize statusUpdate for onTaskFinishedCallback", log: log, type: .error)
             return false
         }
-        guard let (channel, isHeadless) = await acquireChannel() else {
+        guard let (channel, slot) = await acquireChannel() else {
             os_log("Could not invoke onTaskFinishedCallback: callback channel unavailable", log: log, type: .error)
             return false
         }
-        defer { releaseChannel(isHeadless: isHeadless) }
+        defer { releaseChannel(slot: slot) }
         os_log("Invoking onTaskFinishedCallback for taskId %@", log: log, type: .info, taskStatusUpdate.task.taskId)
         let (handled, _) = await invokeMethodWithTimeout(channel: channel, methodName: "onTaskFinishedCallback", arguments: jsonArg)
         return handled
+    }
+
+    func invokeLogicalTaskEvent(eventJson: String, registerPlugins: Bool) async -> String? {
+        guard let (channel, slot) = await acquireChannel(registerPlugins: registerPlugins) else {
+            os_log("Could not invoke onLogicalTaskEvent: callback channel unavailable", log: log, type: .error)
+            return nil
+        }
+        defer { releaseChannel(slot: slot) }
+        let (handled, result) = await invokeMethodWithTimeout(channel: channel, methodName: "onLogicalTaskEvent", arguments: eventJson)
+        guard handled else { return nil }
+        return result as? String
     }
 }
 
@@ -352,4 +391,9 @@ func invokeOnAuthCallback(task: Task) async -> Task? {
 /// Invoke the onTaskFinishedCallback in Dart (via the method channel) and return true if successful
 func invokeOnTaskFinishedCallback(taskStatusUpdate: TaskStatusUpdate) async -> Bool {
     return await CallbackManager.shared.invokeFinishedCallback(taskStatusUpdate: taskStatusUpdate)
+}
+
+/// Invoke a LogicalTask lifecycle event on Dart and return the serialized LogicalTaskResponse JSON string or nil
+func invokeLogicalTaskEvent(eventJson: String, registerPlugins: Bool) async -> String? {
+    return await CallbackManager.shared.invokeLogicalTaskEvent(eventJson: eventJson, registerPlugins: registerPlugins)
 }

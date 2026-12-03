@@ -45,6 +45,39 @@ public struct Task : Codable, Hashable {
     var transferHints: [Int]?
     var stallTimeout: Int64?
     public var taskType: String
+    public var protocolName: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case taskId
+        case url
+        case urls
+        case filename
+        case headers
+        case httpRequestMethod
+        case chunks
+        case post
+        case postIsBinary
+        case fileField
+        case mimeType
+        case fields
+        case directory
+        case baseDirectory
+        case group
+        case updates
+        case requiresWiFi
+        case retries
+        case retriesRemaining
+        case allowPause
+        case priority
+        case metaData
+        case displayName
+        case creationTime
+        case options
+        case transferHints
+        case stallTimeout
+        case taskType
+        case protocolName = "protocol"
+    }
 
     /// An equality test on a [Task] is a test on the [taskId] only
     public static func == (lhs: Task, rhs: Task) -> Bool {
@@ -83,7 +116,8 @@ extension Task {
                   options: TaskOptions? = nil,
                   transferHints: [Int]? = nil,
                   stallTimeout: Int64? = nil,
-                  taskType: String? = nil) -> Task {
+                  taskType: String? = nil,
+                  protocolName: String? = nil) -> Task {
         
         var copiedTask = self
         
@@ -195,6 +229,10 @@ extension Task {
             copiedTask.taskType = taskType
         }
         
+        if let protocolName = protocolName {
+            copiedTask.protocolName = protocolName
+        }
+        
         return copiedTask
     }
 }
@@ -219,6 +257,12 @@ enum Updates: Int {
          statusChangeAndProgressUpdates // calls also for progress along the way
 }
 
+/// Options attached to a sub-task spawned by a [LogicalTask] handler
+struct SubTaskOptions : Codable, Hashable {
+    var parentTaskId: String
+    var progressWeight: Double?
+}
+
 /// Holds various options related to the task that are not included in the
 /// task's properties, as they are rare
 struct TaskOptions : Codable, Hashable {
@@ -226,6 +270,18 @@ struct TaskOptions : Codable, Hashable {
     var onTaskStartRawHandle: Int64?
     var onTaskFinishedRawHandle: Int64?
     var auth: Auth?
+    var subTaskOptions: SubTaskOptions? = nil
+    
+    /// Return a copy with [subTaskOptions] set
+    func withSubTaskOptions(_ subTaskOptions: SubTaskOptions) -> TaskOptions {
+        return TaskOptions(
+            beforeTaskStartRawHandle: beforeTaskStartRawHandle,
+            onTaskStartRawHandle: onTaskStartRawHandle,
+            onTaskFinishedRawHandle: onTaskFinishedRawHandle,
+            auth: auth,
+            subTaskOptions: subTaskOptions
+        )
+    }
     
     /// True if [TaskOptions] contains a callback for beforeTaskStart
     func hasBeforeStartCallback() -> Bool {

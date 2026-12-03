@@ -7,6 +7,7 @@ set -euo pipefail
 # Usage:
 #   ./killed_app_callback_runner.sh --ios
 #   ./killed_app_callback_runner.sh --android
+#   ./killed_app_callback_runner.sh --logical --ios
 #   ./killed_app_callback_runner.sh          # runs both iOS and Android
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -16,6 +17,7 @@ cd "$EXAMPLE_DIR"
 
 RUN_IOS=false
 RUN_ANDROID=false
+LOGICAL_MODE=false
 IOS_DEVICE_ID=""
 ANDROID_DEVICE_ID=""
 
@@ -27,6 +29,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --android|-a)
       RUN_ANDROID=true
+      shift
+      ;;
+    --logical|-l)
+      LOGICAL_MODE=true
       shift
       ;;
     --ios-device)
@@ -147,9 +153,16 @@ for runtime, devs in data.get('devices', {}).items():
   fi
   echo "Using iOS simulator: $IOS_DEVICE_ID"
 
+  local driver_target="integration_test/killed_app_callback_driver.dart"
+  local completion_event="onTaskFinished"
+  if [ "$LOGICAL_MODE" = true ]; then
+    driver_target="integration_test/killed_app_logical_task_driver.dart"
+    completion_event="logical_complete"
+  fi
+
   clear_events
-  echo "Building iOS simulator app with killed_app_callback_driver.dart..."
-  flutter build ios --simulator --debug -t integration_test/killed_app_callback_driver.dart
+  echo "Building iOS simulator app with $driver_target..."
+  flutter build ios --simulator --debug -t "$driver_target"
 
   local app_path="$EXAMPLE_DIR/build/ios/iphonesimulator/Runner.app"
   if [ ! -d "$app_path" ]; then
@@ -158,6 +171,7 @@ for runtime, devs in data.get('devices', {}).items():
   fi
 
   xcrun simctl terminate "$IOS_DEVICE_ID" "$bundle_id" > /dev/null 2>&1 || true
+  xcrun simctl uninstall "$IOS_DEVICE_ID" "$bundle_id" > /dev/null 2>&1 || true
   xcrun simctl install "$IOS_DEVICE_ID" "$app_path"
   echo "Launching app (without debugger)..."
   xcrun simctl launch "$IOS_DEVICE_ID" "$bundle_id"
@@ -189,29 +203,51 @@ for runtime, devs in data.get('devices', {}).items():
   echo "Confirmed appPid=$app_pid is dead. Waiting for background URLSession relaunch & onTaskFinished..."
 
   local finished_json
-  if ! finished_json=$(wait_for_event "onTaskFinished" 45 "$task_id"); then
-    echo "Timed out waiting for 'onTaskFinished' after killing iOS app. Events so far:" >&2
+  local ios_timeout=60
+  if [ "$LOGICAL_MODE" = true ]; then
+    ios_timeout=120
+  fi
+  if ! finished_json=$(wait_for_event "$completion_event" "$ios_timeout" "$task_id"); then
+    echo "Timed out waiting for '$completion_event' after killing iOS app. Events so far:" >&2
     curl -s "$SERVER_URL/callback_events" >&2
     echo "" >&2
     return 1
   fi
 
-  local callback_pid status code finished_task_id
+  local callback_pid status finished_task_id
   callback_pid=$(json_field "$finished_json" "pid")
   status=$(json_field "$finished_json" "status")
-  code=$(json_field "$finished_json" "responseStatusCode")
   finished_task_id=$(json_field "$finished_json" "taskId")
-  echo "Received onTaskFinished: taskId=$finished_task_id status=$status code=$code callbackPid=$callback_pid (appPid=$app_pid)"
+  echo "Received $completion_event: taskId=$finished_task_id status=$status callbackPid=$callback_pid (appPid=$app_pid)"
 
-  if [ "$finished_task_id" != "$task_id" ] || [ "$status" != "complete" ] || [ "$code" != "200" ]; then
-    echo "Unexpected onTaskFinished payload on iOS: $finished_json" >&2
+  if [ "$finished_task_id" != "$task_id" ] || [ "$status" != "complete" ]; then
+    echo "Unexpected $completion_event payload on iOS: $finished_json" >&2
     return 1
+  fi
+  if [ "$LOGICAL_MODE" = false ]; then
+    local code
+    code=$(json_field "$finished_json" "responseStatusCode")
+    if [ "$code" != "200" ]; then
+      echo "Unexpected responseStatusCode=$code on iOS: $finished_json" >&2
+      return 1
+    fi
+  else
+    local phase1_json phase1_pid
+    if ! phase1_json=$(wait_for_event "logical_phase1_done" 5 "$task_id"); then
+      echo "Missing 'logical_phase1_done' event on iOS" >&2
+      return 1
+    fi
+    phase1_pid=$(json_field "$phase1_json" "pid")
+    if [ "$phase1_pid" = "$app_pid" ] || [ -z "$phase1_pid" ]; then
+      echo "Expected phase1 handler to run in new headless process pid != $app_pid, got $phase1_pid" >&2
+      return 1
+    fi
   fi
   if [ "$callback_pid" = "$app_pid" ] || [ -z "$callback_pid" ]; then
     echo "Expected callback to run in a new headless process pid != $app_pid, got $callback_pid" >&2
     return 1
   fi
-  echo "SUCCESS (iOS): Killed appPid=$app_pid, headless callbackPid=$callback_pid executed onTaskFinished!"
+  echo "SUCCESS (iOS): Killed appPid=$app_pid, headless callbackPid=$callback_pid executed $completion_event!"
 }
 
 run_android_killed_test() {
@@ -227,9 +263,16 @@ run_android_killed_test() {
   fi
   echo "Using Android device: $ANDROID_DEVICE_ID"
 
+  local driver_target="integration_test/killed_app_callback_driver.dart"
+  local completion_event="onTaskFinished"
+  if [ "$LOGICAL_MODE" = true ]; then
+    driver_target="integration_test/killed_app_logical_task_driver.dart"
+    completion_event="logical_complete"
+  fi
+
   clear_events
-  echo "Building Android debug APK with killed_app_callback_driver.dart..."
-  flutter build apk --debug -t integration_test/killed_app_callback_driver.dart
+  echo "Building Android debug APK with $driver_target..."
+  flutter build apk --debug -t "$driver_target"
 
   local apk_path="$EXAMPLE_DIR/build/app/outputs/flutter-apk/app-debug.apk"
   if [ ! -f "$apk_path" ]; then
@@ -239,6 +282,7 @@ run_android_killed_test() {
 
   adb -s "$ANDROID_DEVICE_ID" shell am force-stop "$pkg" || true
   adb -s "$ANDROID_DEVICE_ID" install -r "$apk_path"
+  adb -s "$ANDROID_DEVICE_ID" shell dumpsys deviceidle whitelist "+$pkg" > /dev/null 2>&1 || true
   echo "Launching Android MainActivity..."
   adb -s "$ANDROID_DEVICE_ID" shell am start -n "$pkg/.example.MainActivity"
 
@@ -269,30 +313,59 @@ run_android_killed_test() {
   echo "pidof $pkg immediately after kill: '${remaining_pid}'"
 
   local finished_json
-  if ! finished_json=$(wait_for_event "onTaskFinished" 90 "$task_id"); then
-    echo "Timed out waiting for 'onTaskFinished' after killing Android app. Events:" >&2
-    curl -s "$SERVER_URL/callback_events" >&2
-    echo "" >&2
-    adb -s "$ANDROID_DEVICE_ID" shell dumpsys jobscheduler | grep -A 20 "$pkg" | head -n 40 >&2 || true
-    return 1
+  if ! finished_json=$(wait_for_event "$completion_event" 35 "$task_id"); then
+    echo "Job still pending after 35s; forcing WorkManager JobScheduler dispatch..."
+    local job_id
+    job_id=$("$PYTHON_EXEC" -c "
+import re, subprocess, sys
+out = subprocess.check_output(['adb', '-s', sys.argv[1], 'shell', 'dumpsys', 'jobscheduler'], text=True, errors='ignore')
+matches = re.findall(r'androidx\.work\.systemjobscheduler:u0a\d+/(\d+):[^\n]*' + re.escape(sys.argv[2]) + '/', out)
+print(matches[-1] if matches else '0')
+" "$ANDROID_DEVICE_ID" "$pkg" 2>/dev/null || echo "0")
+    adb -s "$ANDROID_DEVICE_ID" shell cmd jobscheduler run -f -n androidx.work.systemjobscheduler "$pkg" "$job_id" || true
+    if ! finished_json=$(wait_for_event "$completion_event" 60 "$task_id"); then
+      echo "Timed out waiting for '$completion_event' after killing Android app. Events:" >&2
+      curl -s "$SERVER_URL/callback_events" >&2
+      echo "" >&2
+      adb -s "$ANDROID_DEVICE_ID" shell dumpsys jobscheduler | grep -A 20 "$pkg" | head -n 40 >&2 || true
+      return 1
+    fi
   fi
 
-  local callback_pid status code finished_task_id
+  local callback_pid status finished_task_id
   callback_pid=$(json_field "$finished_json" "pid")
   status=$(json_field "$finished_json" "status")
-  code=$(json_field "$finished_json" "responseStatusCode")
   finished_task_id=$(json_field "$finished_json" "taskId")
-  echo "Received onTaskFinished: taskId=$finished_task_id status=$status code=$code callbackPid=$callback_pid (appPid=$app_pid)"
+  echo "Received $completion_event: taskId=$finished_task_id status=$status callbackPid=$callback_pid (appPid=$app_pid)"
 
-  if [ "$finished_task_id" != "$task_id" ] || [ "$status" != "complete" ] || [ "$code" != "200" ]; then
-    echo "Unexpected onTaskFinished payload on Android: $finished_json" >&2
+  if [ "$finished_task_id" != "$task_id" ] || [ "$status" != "complete" ]; then
+    echo "Unexpected $completion_event payload on Android: $finished_json" >&2
     return 1
+  fi
+  if [ "$LOGICAL_MODE" = false ]; then
+    local code
+    code=$(json_field "$finished_json" "responseStatusCode")
+    if [ "$code" != "200" ]; then
+      echo "Unexpected responseStatusCode=$code on Android: $finished_json" >&2
+      return 1
+    fi
+  else
+    local phase1_json phase1_pid
+    if ! phase1_json=$(wait_for_event "logical_phase1_done" 5 "$task_id"); then
+      echo "Missing 'logical_phase1_done' event on Android" >&2
+      return 1
+    fi
+    phase1_pid=$(json_field "$phase1_json" "pid")
+    if [ "$phase1_pid" = "$app_pid" ] || [ -z "$phase1_pid" ]; then
+      echo "Expected phase1 handler to run in new headless process pid != $app_pid, got $phase1_pid" >&2
+      return 1
+    fi
   fi
   if [ "$callback_pid" = "$app_pid" ] || [ -z "$callback_pid" ]; then
     echo "Expected callback to run in a new headless process pid != $app_pid, got $callback_pid" >&2
     return 1
   fi
-  echo "SUCCESS (Android): Killed appPid=$app_pid, headless callbackPid=$callback_pid executed onTaskFinished!"
+  echo "SUCCESS (Android): Killed appPid=$app_pid, headless callbackPid=$callback_pid executed $completion_event!"
 }
 
 if [ "$RUN_IOS" = true ]; then
