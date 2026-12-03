@@ -628,6 +628,11 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                     task, tempFilePath, bytesTotal + startByte, eTagHeader
                 ), prefs
             )
+            // This attempt resumed and added bytes, so only failures in a row
+            // without progress use up the retries
+            if (isResume && bytesTotal > 0) {
+                task.retriesRemaining = task.retries
+            }
         } else {
             // if it cannot be resumed, delete the temp file
             deleteTempFile()
