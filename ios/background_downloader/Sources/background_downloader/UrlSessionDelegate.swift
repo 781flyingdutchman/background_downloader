@@ -13,9 +13,25 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
     
     static let instance = UrlSessionDelegate()
     private static let sessionLock = NSLock()
+    private static let backgroundHandlerLock = NSLock()
+    private static let pendingBackgroundCallbacksGroup = DispatchGroup()
     static var urlSession: URLSession?
     public static var sessionIdentifier = "com.bbflight.background_downloader.Downloader"
     public static var backgroundCompletionHandler: (() -> Void)?
+
+    static func setBackgroundCompletionHandler(_ handler: @escaping () -> Void) {
+        backgroundHandlerLock.withLock {
+            backgroundCompletionHandler = handler
+        }
+    }
+
+    static func enterPendingBackgroundCallback() {
+        pendingBackgroundCallbacksGroup.enter()
+    }
+
+    static func leavePendingBackgroundCallback() {
+        pendingBackgroundCallbacksGroup.leave()
+    }
     
     //MARK: URLSessionTaskDelegate
     
@@ -50,6 +66,7 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         if !taskWasModified {
             return (.continueLoading, nil)
         }
+        storeModifiedTask(task: newTask)
         // modify the request, copying the unmodified data from the original request
         guard let url = validateUrl(newTask)
         else {
@@ -57,14 +74,19 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
             return (.continueLoading, nil)
         }
         var newRequest = URLRequest(url: url)
-        // all original request headers are copied, then the newTask headers are set:
-        // you can change or add a header, but not remove one
-        if request.allHTTPHeaderFields != nil {
-            for (key, value) in request.allHTTPHeaderFields! {
+        // Copy system/upload headers that were not originally in bgdTask.headers,
+        // then apply all headers from newTask.headers (allowing updates and removals)
+        let originalTaskHeaderKeys = Set(bgdTask.headers.keys.map { $0.lowercased() })
+        if let existingHeaders = request.allHTTPHeaderFields {
+            for (key, value) in existingHeaders where !originalTaskHeaderKeys.contains(key.lowercased()) {
                 newRequest.setValue(value, forHTTPHeaderField: key)
-            }}
+            }
+        }
         for (key, value) in newTask.headers {
-            newRequest.setValue(value, forHTTPHeaderField: key)
+            if !isUploadTask(task: newTask) ||
+                (key.lowercased() != "range" && key.lowercased() != "content-disposition") {
+                newRequest.setValue(value, forHTTPHeaderField: key)
+            }
         }
         newRequest.httpMethod = request.httpMethod
         newRequest.httpBody = request.httpBody
@@ -574,16 +596,27 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
     
     /// Upon completion of download of all files, call the completion handler
     public func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
-        DispatchQueue.main.async {
-            guard
-                let handler = UrlSessionDelegate.backgroundCompletionHandler,
-                session.configuration.identifier == UrlSessionDelegate.sessionIdentifier
-            else {
-                os_log("No handler or no identifier match in urlSessionDidFinishEvents", log: log, type: .info)
-                return
+        guard session.configuration.identifier == UrlSessionDelegate.sessionIdentifier else {
+            os_log("No identifier match in urlSessionDidFinishEvents", log: log, type: .info)
+            return
+        }
+        DispatchQueue.global(qos: .utility).async {
+            let waitResult = UrlSessionDelegate.pendingBackgroundCallbacksGroup.wait(timeout: .now() + .seconds(25))
+            if waitResult == .timedOut {
+                os_log("Timed out waiting for pending background callbacks before calling backgroundCompletionHandler", log: log, type: .info)
             }
-            UrlSessionDelegate.backgroundCompletionHandler = nil
-            handler()
+            DispatchQueue.main.async {
+                let handler: (() -> Void)? = UrlSessionDelegate.backgroundHandlerLock.withLock {
+                    let h = UrlSessionDelegate.backgroundCompletionHandler
+                    UrlSessionDelegate.backgroundCompletionHandler = nil
+                    return h
+                }
+                guard let handler else {
+                    os_log("No handler in urlSessionDidFinishEvents", log: log, type: .info)
+                    return
+                }
+                handler()
+            }
         }
     }
     
@@ -725,9 +758,16 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         if let auth = task.options?.auth {
             // Refresh token if needed
             if auth.isTokenExpired() && auth.hasOnAuthCallback() == true {
-                authTask = await invokeOnAuthCallback(task: task)
+                if let refreshedTask = await invokeOnAuthCallback(task: task) {
+                    authTask = task.copyWith(
+                        url: refreshedTask.url,
+                        urls: refreshedTask.urls,
+                        headers: refreshedTask.headers,
+                        options: refreshedTask.options ?? task.options
+                    )
+                    taskWasModified = true
+                }
             }
-            taskWasModified = authTask != nil
             authTask = authTask ?? task // Either original or newly authorized
             guard let newAuth = authTask?.options?.auth else { return (authTask ?? task, taskWasModified) }
             // Insert query parameters and headers
@@ -747,8 +787,14 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         authTask = authTask ?? task
         guard task.options?.hasOnStartCallback() == true else { return (authTask!, taskWasModified) }
         // onStart callback
-        let modifiedTask = await invokeOnTaskStartCallback(task: authTask!)
-        taskWasModified = taskWasModified || modifiedTask != nil
-        return (modifiedTask ?? authTask!, taskWasModified)
+        if let modifiedTask = await invokeOnTaskStartCallback(task: authTask!) {
+            let mergedTask = authTask!.copyWith(
+                url: modifiedTask.url,
+                urls: modifiedTask.urls,
+                headers: modifiedTask.headers
+            )
+            return (mergedTask, true)
+        }
+        return (authTask!, taskWasModified)
     }
 }

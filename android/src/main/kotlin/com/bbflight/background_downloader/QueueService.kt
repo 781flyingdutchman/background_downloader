@@ -52,7 +52,6 @@ object QueueService {
                 }
                 val currentGen = taskGeneration[item.taskId]?.get() ?: 0L
                 if (currentGen == item.generation) {
-                    BDPlugin.flutterEngineByTaskId.remove(item.taskId)
                     BDPlugin.bgChannelByTaskId.remove(item.taskId)
                     BDPlugin.localResumeData.remove(item.taskId)
                     BDPlugin.notificationConfigJsonStrings.remove(item.taskId)

@@ -19,6 +19,7 @@ const defaultFilename = 'get_result.txt';
 var callbackCounter = 0;
 var mainIsolateCallbackCounter = 0;
 var mainIsolateCallbackCounterAtStartOfTest = 0;
+var mainIsolateCallbackMessageCount = 0;
 ReceivePort? receivePort;
 
 /// Send the counter value in [callbackCounter] to the main isolate via the
@@ -124,6 +125,64 @@ Future<Task?> onAuthCallbackNoChange(Task original) async {
   return null;
 }
 
+@pragma("vm:entry-point")
+Future<Task?> concurrentOnTaskStartCallback(Task original) async {
+  await Future.delayed(const Duration(milliseconds: 300));
+  callbackCounter++;
+  print(
+    'In concurrentOnTaskStartCallback for ${original.taskId}. '
+    'Callback counter is now $callbackCounter',
+  );
+  _sendCounterToMainIsolate();
+  return null;
+}
+
+@pragma("vm:entry-point")
+Future<void> concurrentOnTaskFinishedCallback(
+  TaskStatusUpdate statusUpdate,
+) async {
+  await Future.delayed(const Duration(milliseconds: 300));
+  if (statusUpdate.status == TaskStatus.complete &&
+      statusUpdate.responseStatusCode == 200) {
+    callbackCounter++;
+  } else {
+    callbackCounter += 100;
+  }
+  print(
+    'In concurrentOnTaskFinishedCallback for ${statusUpdate.task.taskId}. '
+    'Callback counter is now $callbackCounter',
+  );
+  _sendCounterToMainIsolate();
+}
+
+@pragma("vm:entry-point")
+Future<void> retryOnTaskFinishedCallback(TaskStatusUpdate statusUpdate) async {
+  print('In retryOnTaskFinishedCallback with status: ${statusUpdate.status}');
+  if (statusUpdate.status == TaskStatus.failed) {
+    callbackCounter++;
+  } else {
+    callbackCounter += 100;
+  }
+  _sendCounterToMainIsolate();
+}
+
+@pragma("vm:entry-point")
+Future<void> modifiedUrlOnTaskFinishedCallback(
+  TaskStatusUpdate statusUpdate,
+) async {
+  print(
+    'In modifiedUrlOnTaskFinishedCallback with url: ${statusUpdate.task.url}, '
+    'status: ${statusUpdate.status}',
+  );
+  if (statusUpdate.status == TaskStatus.complete &&
+      statusUpdate.task.url.contains('param1=changed')) {
+    callbackCounter++;
+  } else {
+    callbackCounter += 100;
+  }
+  _sendCounterToMainIsolate();
+}
+
 void main() {
   setUp(() async {
     if (receivePort == null) {
@@ -134,11 +193,13 @@ void main() {
       receivePort!.listen((value) {
         print('Main isolate received value $value');
         mainIsolateCallbackCounter = value as int;
+        mainIsolateCallbackMessageCount++;
       });
     }
     mainIsolateCallbackCounterAtStartOfTest =
         (Platform.isAndroid || Platform.isIOS) ? mainIsolateCallbackCounter : 0;
     mainIsolateCallbackCounter = mainIsolateCallbackCounterAtStartOfTest;
+    mainIsolateCallbackMessageCount = 0;
   });
 
   group('beforeTaskStartCallback', () {
@@ -584,7 +645,7 @@ void main() {
     test(
       'the callbackDispatcher is registered once',
       timeout: const Timeout(Duration(minutes: 2)),
-      skip: !Platform.isAndroid,
+      skip: !(Platform.isAndroid || Platform.isIOS),
       () async {
         Logger.root.level = Level.ALL;
         final messages = <String>[];
@@ -616,11 +677,108 @@ void main() {
         while ((await FileDownloader().allTaskIds()).isNotEmpty) {
           await Future.delayed(const Duration(milliseconds: 500));
         }
+        await Future.delayed(const Duration(milliseconds: 500));
         for (final task in tasks) {
           final file = File(await task.filePath());
           if (file.existsSync()) {
             file.deleteSync();
           }
+        }
+      },
+    );
+  });
+
+  group('hardened callback behavior', () {
+    test(
+      'concurrent tasks with async onTaskStart and onTaskFinished complete cleanly',
+      timeout: const Timeout(Duration(minutes: 2)),
+      () async {
+        final tasks = [
+          for (var n = 0; n < 3; n++)
+            DownloadTask(
+              url: getTestUrl,
+              urlQueryParameters: {'json': 'true', 'idx': '$n'},
+              filename: 'concurrent_cb_$n.txt',
+              options: TaskOptions(
+                onTaskStart: concurrentOnTaskStartCallback,
+                onTaskFinished: concurrentOnTaskFinishedCallback,
+              ),
+            ),
+        ];
+        final results = await Future.wait(
+          tasks.map((t) => FileDownloader().download(t)),
+        );
+        expect(
+          results.map((r) => r.status),
+          everyElement(equals(TaskStatus.complete)),
+        );
+        final deadline = DateTime.now().add(const Duration(seconds: 5));
+        while (mainIsolateCallbackMessageCount < 6 &&
+            DateTime.now().isBefore(deadline)) {
+          await Future.delayed(const Duration(milliseconds: 100));
+        }
+        expect(mainIsolateCallbackMessageCount, equals(6));
+        expect(
+          mainIsolateCallbackCounter,
+          lessThan(mainIsolateCallbackCounterAtStartOfTest + 100),
+        );
+        for (final task in tasks) {
+          final file = File(await task.filePath());
+          if (file.existsSync()) {
+            file.deleteSync();
+          }
+        }
+      },
+    );
+
+    test(
+      'onTaskFinished is not called on intermediate failed retries',
+      timeout: const Timeout(Duration(minutes: 2)),
+      () async {
+        final task = DownloadTask(
+          url: urlWithFailure,
+          filename: 'retry_cb_fail.txt',
+          retries: 1,
+          options: TaskOptions(onTaskFinished: retryOnTaskFinishedCallback),
+        );
+        final result = await FileDownloader().download(task);
+        expect(result.status, equals(TaskStatus.failed));
+        await Future.delayed(const Duration(milliseconds: 400));
+        expect(
+          mainIsolateCallbackCounter,
+          equals(mainIsolateCallbackCounterAtStartOfTest + 1),
+        );
+      },
+    );
+
+    test(
+      'onTaskStart url modification is preserved in onTaskFinished',
+      timeout: const Timeout(Duration(minutes: 2)),
+      () async {
+        final task = DownloadTask(
+          url: getTestUrl,
+          urlQueryParameters: {'json': 'true', 'param1': 'original'},
+          filename: 'combined_cb.txt',
+          options: TaskOptions(
+            onTaskStart: onTaskStartCallbackUrlChange,
+            onTaskFinished: modifiedUrlOnTaskFinishedCallback,
+          ),
+        );
+        final result = await FileDownloader().download(task);
+        expect(result.status, equals(TaskStatus.complete));
+        final deadline = DateTime.now().add(const Duration(seconds: 5));
+        while (mainIsolateCallbackCounter <
+                mainIsolateCallbackCounterAtStartOfTest + 2 &&
+            DateTime.now().isBefore(deadline)) {
+          await Future.delayed(const Duration(milliseconds: 100));
+        }
+        expect(
+          mainIsolateCallbackCounter,
+          equals(mainIsolateCallbackCounterAtStartOfTest + 2),
+        );
+        final file = File(await task.filePath());
+        if (file.existsSync()) {
+          file.deleteSync();
         }
       },
     );

@@ -27,7 +27,41 @@ abstract base class NativeDownloader extends BaseDownloader {
     'com.bbflight.background_downloader.background',
   );
 
+  static int? _callbackDispatcherRawHandle;
+  static Future<void>? _registerCallbackDispatcherFuture;
+
   late final SerialJobQueue<MethodCall, dynamic> _jobQueue;
+
+  /// Register [_callbackDispatcherRawHandle] with native storage upon first
+  /// encounter of a task with callbacks
+  Future<void> _registerCallbackDispatcher(Task task) async {
+    if (task.options?.hasCallback == true &&
+        _callbackDispatcherRawHandle == null) {
+      await (_registerCallbackDispatcherFuture ??= () async {
+        try {
+          final rawHandle = PluginUtilities.getCallbackHandle(
+            initCallbackDispatcher,
+          )?.toRawHandle();
+          if (rawHandle != null) {
+            final success = await NativeDownloader.methodChannel
+                .invokeMethod<bool>('registerCallbackDispatcher', rawHandle);
+            if (success == true) {
+              _callbackDispatcherRawHandle = rawHandle;
+              log.fine('Registered callbackDispatcher with handle $rawHandle');
+            } else {
+              log.warning('Could not register callbackDispatcher');
+            }
+          } else {
+            log.warning(
+              'Could not obtain rawHandle for initCallbackDispatcher',
+            );
+          }
+        } finally {
+          _registerCallbackDispatcherFuture = null;
+        }
+      }());
+    }
+  }
 
   /// Initializes the background channel and starts listening for messages from
   /// the native side
@@ -257,6 +291,7 @@ abstract base class NativeDownloader extends BaseDownloader {
 
   @override
   Future<bool> enqueue(Task task) async {
+    await _registerCallbackDispatcher(task);
     await super.enqueue(task);
     final notificationConfig = notificationConfigForTask(task);
     final success =
@@ -277,6 +312,14 @@ abstract base class NativeDownloader extends BaseDownloader {
   @override
   Future<List<bool>> enqueueAll(Iterable<Task> tasks) async {
     final taskList = tasks.toList(growable: false);
+    for (final task in taskList) {
+      if (task.options?.hasCallback == true) {
+        await _registerCallbackDispatcher(task);
+        if (_callbackDispatcherRawHandle != null) {
+          break;
+        }
+      }
+    }
     for (final task in taskList.where((task) => task.allowPause)) {
       canResumeTask[task] = Completer();
     }
@@ -382,6 +425,7 @@ abstract base class NativeDownloader extends BaseDownloader {
           : task;
       final taskResumeData = await getResumeData(task.taskId);
       if (taskResumeData != null) {
+        await _registerCallbackDispatcher(task);
         final notificationConfig = notificationConfigForTask(task);
         final enqueueSuccess =
             await methodChannel.invokeMethod<bool>('enqueue', [
@@ -623,50 +667,8 @@ abstract base class NativeDownloader extends BaseDownloader {
 /// Android native downloader
 final class AndroidDownloader._internal() extends NativeDownloader {
   static final AndroidDownloader _singleton = AndroidDownloader._internal();
-  static int? _callbackDispatcherRawHandle;
 
   factory AndroidDownloader() => _singleton;
-
-  @override
-  Future<bool> enqueue(Task task) async {
-    await _registerCallbackDispatcher(task);
-    return super.enqueue(task);
-  }
-
-  @override
-  Future<List<bool>> enqueueAll(Iterable<Task> tasks) async {
-    for (final task in tasks) {
-      await _registerCallbackDispatcher(task);
-    }
-    return super.enqueueAll(tasks);
-  }
-
-  /// On Android, need to register [_callbackDispatcherRawHandle] upon first
-  /// encounter of a task with callbacks
-  Future<void> _registerCallbackDispatcher(Task task) async {
-    // on Android, need to register [_callbackDispatcherRawHandle] upon first
-    // encounter of a task with callbacks
-    if (task.options?.hasCallback == true &&
-        _callbackDispatcherRawHandle == null) {
-      final rawHandle = PluginUtilities.getCallbackHandle(
-        initCallbackDispatcher,
-      )?.toRawHandle();
-      if (rawHandle != null) {
-        final success = await NativeDownloader.methodChannel.invokeMethod<bool>(
-          'registerCallbackDispatcher',
-          rawHandle,
-        );
-        if (success == true) {
-          _callbackDispatcherRawHandle = rawHandle;
-          log.fine('Registered callbackDispatcher with handle $rawHandle');
-        } else {
-          log.warning('Could not register callbackDispatcher');
-        }
-      } else {
-        log.warning('Could not obtain rawHandle for initCallbackDispatcher');
-      }
-    }
-  }
 
   @override
   dynamic platformConfig({
@@ -886,5 +888,11 @@ void initCallbackDispatcher() {
         await callBack?.call(taskStatusUpdate);
         return null;
     }
+    return null;
   });
+  unawaited(
+    _callbackChannel
+        .invokeMethod<void>('callbackDispatcherReady')
+        .catchError((_) {}),
+  );
 }

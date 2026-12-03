@@ -532,6 +532,46 @@ def delay(seconds):
     time.sleep(seconds)
     return Response(f"Delayed {seconds}s", mimetype='text/plain')
 
+callback_events_lock = threading.Lock()
+callback_events = []
+
+@app.route('/callback_event', methods=['POST'])
+def record_callback_event():
+    """
+    Records a callback lifecycle event from integration/E2E drivers.
+    """
+    data = get_json_data(request) or {}
+    data['server_time'] = time.time()
+    with callback_events_lock:
+        callback_events.append(data)
+    logger.info(f'Callback event: {data}')
+    return jsonify({'ok': True}), 200
+
+@app.route('/callback_events', methods=['GET', 'DELETE'])
+def get_callback_events():
+    """
+    Returns recorded callback events (optionally clearing when ?clear=true or DELETE).
+    """
+    if request.method == 'DELETE':
+        with callback_events_lock:
+            callback_events.clear()
+        return jsonify({'cleared': True}), 200
+    clear = request.args.get('clear') == 'true'
+    with callback_events_lock:
+        events = list(callback_events)
+        if clear:
+            callback_events.clear()
+    return jsonify(events), 200
+
+@app.route('/callback_events/clear', methods=['POST'])
+def clear_callback_events():
+    """
+    Clears recorded callback events.
+    """
+    with callback_events_lock:
+        callback_events.clear()
+    return jsonify({'cleared': True}), 200
+
 if __name__ == '__main__':
     # Use threaded=True to handle multiple concurrent requests if needed (Flask dev server default is threaded)
     app.run(host='127.0.0.1', port=8080)

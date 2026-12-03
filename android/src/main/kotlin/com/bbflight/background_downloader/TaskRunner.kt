@@ -355,7 +355,7 @@ open class TaskRunner(
                     }
                 }
                 QueueService.cleanupTaskId(task.taskId)
-                if (task.options?.hasOnFinishCallback() == true) {
+                if (task.options?.hasOnFinishCallback() == true && !retryNeeded) {
                     Callbacks.invokeOnTaskFinishedCallback(context, taskStatusUpdate)
                 }
             }
@@ -561,7 +561,12 @@ open class TaskRunner(
                 isTimedOut = true
             }
             if (task.options?.hasBeforeStartCallback() == true) {
-                val statusUpdate = Callbacks.invokeBeforeTaskStartCallback(context.appContext, task)
+                val statusUpdate = try {
+                    Callbacks.invokeBeforeTaskStartCallback(context.appContext, task)
+                } catch (e: CancellationException) {
+                    timeoutJob.cancel()
+                    throw e
+                }
                 if (statusUpdate != null) {
                     Log.i(
                         TAG,
@@ -1323,20 +1328,39 @@ suspend fun getModifiedTask(context: Context, task: Task): Task {
     if (auth != null) {
         // Refresh token if needed
         if (auth.isTokenExpired() && auth.hasOnAuthCallback()) {
-            authTask = withContext(Dispatchers.IO) {
+            val refreshedTask = withContext(Dispatchers.IO) {
                 Callbacks.invokeOnAuthCallback(context, task)
+            }
+            if (refreshedTask != null) {
+                authTask = task.copyWith(
+                    url = refreshedTask.url,
+                    urls = refreshedTask.urls,
+                    headers = refreshedTask.headers,
+                    options = refreshedTask.options ?: task.options
+                )
             }
         }
         authTask = authTask ?: task // Either original or newly authorized
         val newAuth = authTask.options?.auth ?: return authTask
         // Insert query parameters and headers
+        val queryParams = newAuth.getExpandedAccessQueryParams()
         val uri = newAuth.addOrUpdateQueryParams(
             url = authTask.url,
-            queryParams = newAuth.getExpandedAccessQueryParams()
+            queryParams = queryParams
         )
+        val updatedUrls = authTask.urls.map {
+            newAuth.addOrUpdateQueryParams(
+                url = it,
+                queryParams = queryParams
+            ).toString()
+        }
         val headers =
             authTask.headers.toMutableMap().apply { putAll(newAuth.getExpandedAccessHeaders()) }
-        authTask = authTask.copyWith(url = uri.toString(), headers = headers)
+        authTask = authTask.copyWith(
+            url = uri.toString(),
+            urls = updatedUrls,
+            headers = headers
+        )
     }
     authTask = authTask ?: task
     if (task.options?.hasOnStartCallback() != true) {
@@ -1346,7 +1370,15 @@ suspend fun getModifiedTask(context: Context, task: Task): Task {
     val modifiedTask = withContext(Dispatchers.IO) {
         Callbacks.invokeOnTaskStartCallback(context, authTask)
     }
-    return modifiedTask ?: authTask
+    return if (modifiedTask != null) {
+        authTask.copyWith(
+            url = modifiedTask.url,
+            urls = modifiedTask.urls,
+            headers = modifiedTask.headers
+        )
+    } else {
+        authTask
+    }
 }
 
 /**

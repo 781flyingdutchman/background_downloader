@@ -81,14 +81,14 @@ class TaskOptions {
       _beforeTaskStartRawHandle != null
       ? PluginUtilities.getCallbackFromHandle(
           CallbackHandle.fromRawHandle(_beforeTaskStartRawHandle),
-        ) as BeforeTaskStartCallback
+        ) as BeforeTaskStartCallback?
       : null;
 
   /// Returns the [OnTaskStartCallback] registered with this [TaskOptions], or null
   OnTaskStartCallback? get onTaskStartCallBack => _onTaskStartRawHandle != null
       ? PluginUtilities.getCallbackFromHandle(
           CallbackHandle.fromRawHandle(_onTaskStartRawHandle),
-        ) as OnTaskStartCallback
+        ) as OnTaskStartCallback?
       : null;
 
   /// Returns the [OnTaskFinishedCallback] registered with this [TaskOptions], or null
@@ -96,15 +96,15 @@ class TaskOptions {
       _onTaskFinishedRawHandle != null
       ? PluginUtilities.getCallbackFromHandle(
           CallbackHandle.fromRawHandle(_onTaskFinishedRawHandle),
-        ) as OnTaskFinishedCallback
+        ) as OnTaskFinishedCallback?
       : null;
 
   /// True if [TaskOptions] contains any callback
   bool get hasCallback =>
-      beforeTaskStartCallBack != null ||
-      onTaskStartCallBack != null ||
-      onTaskFinishedCallBack != null ||
-      auth?.onAuthCallback != null;
+      _beforeTaskStartRawHandle != null ||
+      _onTaskStartRawHandle != null ||
+      _onTaskFinishedRawHandle != null ||
+      auth?.hasOnAuthCallback == true;
 
   /// Creates JSON map of this object
   Map<String, dynamic> toJson() => {

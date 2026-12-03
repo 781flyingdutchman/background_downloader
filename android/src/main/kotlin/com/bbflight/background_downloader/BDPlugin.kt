@@ -109,8 +109,6 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             Collections.synchronizedMap(mutableMapOf<String, String>()) // for localization
         var firstBackgroundChannel: MethodChannel? = null
         val bgChannelByTaskId = ConcurrentHashMap<String, MethodChannel>()
-        var flutterEngineByTaskId =
-            Collections.synchronizedMap(mutableMapOf<String, FlutterEngine>())
         var requireWifi = RequireWiFi.asSetByTask // global setting
         val localResumeData =
             Collections.synchronizedMap(mutableMapOf<String, ResumeData>()) // by taskId, for pause notifications
@@ -1489,20 +1487,20 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
      * that Dart is listening to the methodChannel before calling the callback.
      */
     private suspend fun methodRegisterCallbackDispatcher(call: MethodCall): Any? {
-        val handle = call.arguments as Long?
-        withContext(defaultScope.coroutineContext) {
-            PreferenceManager.getDefaultSharedPreferences(applicationContext).edit().apply {
+        val handle = (call.arguments as? Number)?.toLong()
+        return withContext(defaultScope.coroutineContext) {
+            val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
+            val committed = prefs.edit().apply {
                 if (handle != null) {
                     Log.d(TAG, "Registering callbackDispatcher handle $handle")
                     putLong(keyCallbackDispatcherRawHandle, handle)
                 } else {
                     remove(keyCallbackDispatcherRawHandle)
                 }
-                apply()
-            }
+            }.commit()
+            // the Dart side keeps the handle, and stops registering it, only when this is true
+            handle != null && committed
         }
-        // the Dart side keeps the handle, and stops registering it, only when this is true
-        return handle != null
     }
 
 

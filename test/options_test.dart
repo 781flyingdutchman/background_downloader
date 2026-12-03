@@ -39,4 +39,29 @@ void main() {
     expect(statusUpdate?.task, equals(task));
     expect(statusUpdate?.status, equals(TaskStatus.enqueued));
   });
+
+  test('stale or invalid callback handles return null without throwing', () {
+    final options = TaskOptions.fromJson({
+      'beforeTaskStartRawHandle': 999999999,
+      'onTaskStartRawHandle': 999999998,
+      'onTaskFinishedRawHandle': 999999997,
+      'auth': {'onAuthRawHandle': 999999996},
+    });
+    expect(options.hasCallback, isTrue);
+    expect(options.beforeTaskStartCallBack, isNull);
+    expect(options.onTaskStartCallBack, isNull);
+    expect(options.onTaskFinishedCallBack, isNull);
+    expect(options.auth?.hasOnAuthCallback, isTrue);
+    expect(options.auth?.onAuthCallback, isNull);
+  });
+
+  test('Auth rejects non-top-level onAuth closures in debug mode', () {
+    Future<Task?> localClosure(Task t) async => t;
+    expect(() => Auth(onAuth: localClosure), throwsA(isA<AssertionError>()));
+    final auth = Auth();
+    expect(
+      () => auth.onAuthCallback = localClosure,
+      throwsA(isA<AssertionError>()),
+    );
+  });
 }

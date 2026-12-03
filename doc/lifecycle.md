@@ -152,12 +152,44 @@ final task = DownloadTask(url: 'https://google.com',
 where `myStartCallback` must be a top level or static function, and must be annotated with `@pragma("vm:entry-point")` to ensure it can be called from native code.
 
 For most situations, using the event listeners or registered "regular" callbacks is recommended, as they run in the normal application context on the main isolate. Native callbacks are called directly from native code (iOS, Android or Desktop) and therefore behave differently:
-* Native callbacks are called even when an application is suspended
-* On iOS, the callbacks runs in the main isolate
+* Native callbacks are called even when an application is suspended or killed
+* On iOS, callbacks run in the main isolate while the app is alive or suspended, and in a headless background isolate if iOS relaunches a killed app for background `URLSession` events. Note that if your iOS app uses `UIScene` / `FlutterImplicitEngineDelegate` (the modern Flutter iOS template), forward `application(_:handleEventsForBackgroundURLSession:completionHandler:)` in `AppDelegate.swift` to `BDPlugin.handleEventsForBackgroundURLSession(identifier:completionHandler:)` so `URLSession` reconnects when woken in the background without a UI scene
 * On Android, callbacks run in a shared background isolate, though there is no guarantee that every callback shares the same isolate as another callback
 * On Desktop, callbacks run in the same isolate as the task, and every task has its own isolate
 
 You should assume that the callback runs in an isolate, and has no access to application state or to plugins. Native callbacks are really only meant to perform simple "local" functions, operating only on the parameter passed into the callback function.
+
+If your iOS app uses `UIScene` / `FlutterImplicitEngineDelegate`, forward background URLSession events in `ios/Runner/AppDelegate.swift`:
+```swift
+import UIKit
+import Flutter
+import background_downloader
+
+@main
+@objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+    // ...
+
+    override func application(
+        _ application: UIApplication,
+        handleEventsForBackgroundURLSession identifier: String,
+        completionHandler: @escaping () -> Void
+    ) {
+        if BDPlugin.handleEventsForBackgroundURLSession(
+            identifier: identifier,
+            completionHandler: completionHandler
+        ) {
+            return
+        }
+        super.application(
+            application,
+            handleEventsForBackgroundURLSession: identifier,
+            completionHandler: completionHandler
+        )
+    }
+}
+```
+
+> **Security note:** `TaskOptions.auth` (including `accessToken` and `refreshToken`) is serialized as part of the task and persisted on disk by the OS scheduler (`WorkManager`/`SharedPreferences` on Android, `URLSessionTask.taskDescription` on iOS). Prefer short-lived tokens or fetching/refreshing tokens dynamically inside `onAuth` or `onTaskStart` rather than embedding long-lived secrets in the `Task`.
 
 ### BeforeTaskStart
 Callback with signature `Future<TaskStatusUpdate?> Function(Task task)`, called just before the task starts executing. Your callback receives the `task` and should return `null` if the task should proceed. If the task should end before it is started, return a `TaskStatusUpdate` object, which will be returned. The `TaskStatusUpdate` object must be consistent with normal updates of that type, e.g. an update with `status` set to `.canceled` cannot contain an `exception` or `responseStatusCode`. 

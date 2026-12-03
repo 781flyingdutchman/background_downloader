@@ -624,9 +624,11 @@ func processStatusUpdate(task: Task, status: TaskStatus, taskException: TaskExce
             BDPlugin.taskIdsThatCanResume.remove(task.taskId)
             BDPlugin.taskIdsProgrammaticallyCanceledAfterStart.remove(task.taskId)
         }
-        // invoke onTaskFinished callback if needed
-        if task.options?.hasOnFinishedCallback() == true {
+        // invoke onTaskFinished callback if needed (only on truly terminal states, not intermediate retries)
+        if task.options?.hasOnFinishedCallback() == true && !retryNeeded {
+            UrlSessionDelegate.enterPendingBackgroundCallback()
             _Concurrency.Task {
+                defer { UrlSessionDelegate.leavePendingBackgroundCallback() }
                 if !(await invokeOnTaskFinishedCallback(taskStatusUpdate: statusUpdate)) {
                     os_log("Could not invoke onTaskFinishedCallback", log: log, type: .error)
                 }

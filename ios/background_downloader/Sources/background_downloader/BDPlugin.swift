@@ -26,6 +26,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     public static var keyConfigSkipExistingFiles = "com.bbflight.background_downloader.config.skipExistingFiles"
     public static var keyRequireWiFi = "com.bbflight.background_downloader.requireWiFi"
     public static var keyTempUploadFilesMap = "com.bbflight.background_downloader.tempUploadFilesMap"
+    public static var keyCallbackDispatcherRawHandle = "com.bbflight.background_downloader.callbackDispatcherRawHandle"
     public static var forceFailPostOnBackgroundChannel = false
     
     static var progressInfo = [String: (lastProgressUpdateTime: TimeInterval,
@@ -95,6 +96,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     
     public static var backgroundChannel: FlutterMethodChannel? // for native <-> plugin comms
     public static var callbackChannel: FlutterMethodChannel? // for native to trigger task callbacks
+    private static var primaryMessengerId: ObjectIdentifier?
     public static var flutterPluginRegistrantCallback: FlutterPluginRegistrantCallback?
 
     /// Optional closure called on task status changes.
@@ -110,13 +112,58 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         registrar.addMethodCallDelegate(instance, channel: channel)
         let callbackChannel = FlutterMethodChannel(name: "com.bbflight.background_downloader.callbacks", binaryMessenger: registrar.messenger())
         registrar.addApplicationDelegate(instance)
-        if (backgroundChannel == nil) {
-            // Only register the background channel for the primary isolate
-            backgroundChannel = FlutterMethodChannel(name: "com.bbflight.background_downloader.background", binaryMessenger: registrar.messenger())
-            BDPlugin.callbackChannel = callbackChannel
+        let messengerId = ObjectIdentifier(registrar.messenger())
+        let isPrimary = propertyLock.withLock {
+            if backgroundChannel == nil {
+                backgroundChannel = FlutterMethodChannel(name: "com.bbflight.background_downloader.background", binaryMessenger: registrar.messenger())
+                BDPlugin.callbackChannel = callbackChannel
+                BDPlugin.primaryMessengerId = messengerId
+                return true
+            }
+            return false
+        }
+        if isPrimary {
+            registrar.publish(instance)
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    CallbackManager.shared.registerMainChannel(callbackChannel)
+                }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        CallbackManager.shared.registerMainChannel(callbackChannel)
+                    }
+                }
+            }
         }
         UriUtilsMethodCallHelper.register(with: registrar) // not a real plugin, but has a methodCallHandler
         requireWiFi = RequireWiFi(rawValue: UserDefaults.standard.integer(forKey: BDPlugin.keyRequireWiFi))!
+    }
+
+    public func detachFromEngine(for registrar: FlutterPluginRegistrar) {
+        let messengerId = ObjectIdentifier(registrar.messenger())
+        let shouldUnregister = BDPlugin.propertyLock.withLock {
+            if BDPlugin.primaryMessengerId == messengerId {
+                BDPlugin.backgroundChannel = nil
+                BDPlugin.callbackChannel = nil
+                BDPlugin.primaryMessengerId = nil
+                return true
+            }
+            return false
+        }
+        if shouldUnregister {
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    CallbackManager.shared.unregisterMainChannel()
+                }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        CallbackManager.shared.unregisterMainChannel()
+                    }
+                }
+            }
+        }
     }
     
     @objc
@@ -170,6 +217,8 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 methodPopStatusUpdates(result: result)
             case "popProgressUpdates":
                 methodPopProgressUpdates(result: result)
+            case "registerCallbackDispatcher":
+                methodRegisterCallbackDispatcher(call: call, result: result)
                 /// Permissions
             case "permissionStatus":
                 await methodPermissionStatus(call: call, result: result)
@@ -378,6 +427,11 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         let urlSessionDownloadTask = resumeData == nil ? UrlSessionDelegate.urlSession!.downloadTask(with: request) : UrlSessionDelegate.urlSession!.downloadTask(withResumeData: resumeData!)
         urlSessionDownloadTask.taskDescription = taskDescription
         urlSessionDownloadTask.priority = 1 - Float(task.priority) / 10
+        if task.options?.hasBeforeStartCallback() == true ||
+            task.options?.hasOnStartCallback() == true ||
+            task.options?.auth != nil {
+            urlSessionDownloadTask.earliestBeginDate = Date()
+        }
         urlSessionDownloadTask.resume()
         await postEnqueuedStatusIfNotAlreadyDone(task: task, notificationConfigJsonString: notificationConfigJsonString)
         return true
@@ -513,6 +567,11 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             let urlSessionUploadTask = UrlSessionDelegate.urlSession!.uploadTask(with: request, fromFile: uploadFileUrl)
             urlSessionUploadTask.taskDescription = taskDescription
             urlSessionUploadTask.priority = 1 - Float(task.priority) / 10
+            if task.options?.hasBeforeStartCallback() == true ||
+                task.options?.hasOnStartCallback() == true ||
+                task.options?.auth != nil {
+                urlSessionUploadTask.earliestBeginDate = Date()
+            }
             urlSessionUploadTask.resume()
         }
         else {
@@ -529,6 +588,11 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             let urlSessionUploadTask = UrlSessionDelegate.urlSession!.uploadTask(with: request, fromFile: uploader.outputFileUrl())
             urlSessionUploadTask.taskDescription = taskDescription
             urlSessionUploadTask.priority = 1 - Float(task.priority) / 10
+            if task.options?.hasBeforeStartCallback() == true ||
+                task.options?.hasOnStartCallback() == true ||
+                task.options?.auth != nil {
+                urlSessionUploadTask.earliestBeginDate = Date()
+            }
             BDPlugin.propertyLock.withLock {
                 BDPlugin.uploaderForUrlSessionTaskIdentifier[urlSessionUploadTask.taskIdentifier] = uploader
             }
@@ -1047,19 +1111,42 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         result(resultTask.filename)
     }
     
+    /// Store rawHandle for callbackDispatcher in UserDefaults
+    private func methodRegisterCallbackDispatcher(call: FlutterMethodCall, result: @escaping FlutterResult) {
+        let defaults = UserDefaults.standard
+        if let handle = (call.arguments as? NSNumber)?.int64Value {
+            os_log("Registering callbackDispatcher handle %lld", log: log, type: .debug, handle)
+            defaults.set(handle, forKey: BDPlugin.keyCallbackDispatcherRawHandle)
+            postResult(result: result, value: true)
+        } else {
+            defaults.removeObject(forKey: BDPlugin.keyCallbackDispatcherRawHandle)
+            postResult(result: result, value: false)
+        }
+    }
+
     //MARK: UIApplicationDelegate
-    
-    /// When the app restarts, recreate the urlSession if needed, and store the completion handler
-    public func application(_ application: UIApplication,
-                            handleEventsForBackgroundURLSession identifier: String,
-                            completionHandler: @escaping () -> Void) -> Bool {
-        if (identifier == UrlSessionDelegate.sessionIdentifier) {
+
+    /// Reconnects the background URLSession when the app is woken up by iOS, including from
+    /// UIScene / FlutterImplicitEngineDelegate AppDelegates that forward directly to BDPlugin.
+    @objc
+    public static func handleEventsForBackgroundURLSession(
+        identifier: String,
+        completionHandler: @escaping () -> Void
+    ) -> Bool {
+        if identifier == UrlSessionDelegate.sessionIdentifier {
             os_log("Application asked to handleEventsForBackgroundURLSession", log: log, type: .info)
-            UrlSessionDelegate.backgroundCompletionHandler = completionHandler
+            UrlSessionDelegate.setBackgroundCompletionHandler(completionHandler)
             UrlSessionDelegate.createUrlSession()
             return true
         }
         return false
+    }
+
+    /// When the app restarts, recreate the urlSession if needed, and store the completion handler
+    public func application(_ application: UIApplication,
+                            handleEventsForBackgroundURLSession identifier: String,
+                            completionHandler: @escaping () -> Void) -> Bool {
+        return BDPlugin.handleEventsForBackgroundURLSession(identifier: identifier, completionHandler: completionHandler)
     }
     
     
