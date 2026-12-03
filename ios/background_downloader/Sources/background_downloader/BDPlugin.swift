@@ -24,6 +24,10 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     public static var keyConfigCheckAvailableSpace = "com.bbflight.background_downloader.config.checkAvailableSpace"
     public static var keyConfigExcludeFromCloudBackup = "com.bbflight.background_downloader.config.excludeFromCloudBackup"
     public static var keyConfigSkipExistingFiles = "com.bbflight.background_downloader.config.skipExistingFiles"
+    public static var keyConfigHoldingQueueActive = "com.bbflight.background_downloader.config.holdingQueue.active"
+    public static var keyConfigHoldingQueueMaxConcurrent = "com.bbflight.background_downloader.config.holdingQueue.maxConcurrent"
+    public static var keyConfigHoldingQueueMaxConcurrentByHost = "com.bbflight.background_downloader.config.holdingQueue.maxConcurrentByHost"
+    public static var keyConfigHoldingQueueMaxConcurrentByGroup = "com.bbflight.background_downloader.config.holdingQueue.maxConcurrentByGroup"
     public static var keyRequireWiFi = "com.bbflight.background_downloader.requireWiFi"
     public static var keyTempUploadFilesMap = "com.bbflight.background_downloader.tempUploadFilesMap"
     public static var keyCallbackDispatcherRawHandle = "com.bbflight.background_downloader.callbackDispatcherRawHandle"
@@ -54,7 +58,37 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     static var holdingQueue: HoldingQueue? = nil
 
     static func currentHoldingQueue() -> HoldingQueue? {
-        propertyLock.withLock { holdingQueue }
+        var needsConfigure = false
+        let defaults = UserDefaults.standard
+        let maxConcurrent = defaults.object(forKey: keyConfigHoldingQueueMaxConcurrent) as? Int ?? 1_000_000
+        let maxConcurrentByHost = defaults.object(forKey: keyConfigHoldingQueueMaxConcurrentByHost) as? Int ?? 1_000_000
+        let maxConcurrentByGroup = defaults.object(forKey: keyConfigHoldingQueueMaxConcurrentByGroup) as? Int ?? 1_000_000
+        let hq = propertyLock.withLock { () -> HoldingQueue? in
+            if let existing = holdingQueue {
+                return existing
+            }
+            guard defaults.bool(forKey: keyConfigHoldingQueueActive) else {
+                return nil
+            }
+            let created = HoldingQueue(
+                maxConcurrent: maxConcurrent,
+                maxConcurrentByHost: maxConcurrentByHost,
+                maxConcurrentByGroup: maxConcurrentByGroup
+            )
+            holdingQueue = created
+            needsConfigure = true
+            return created
+        }
+        if let hq, needsConfigure {
+            _Concurrency.Task {
+                await hq.configure(
+                    maxConcurrent: maxConcurrent,
+                    maxConcurrentByHost: maxConcurrentByHost,
+                    maxConcurrentByGroup: maxConcurrentByGroup
+                )
+            }
+        }
+        return hq
     }
     
     static var propertyLock: NSLock = NSLock() // used to synchronize access to static properties
@@ -144,6 +178,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         }
         UriUtilsMethodCallHelper.register(with: registrar) // not a real plugin, but has a methodCallHandler
         requireWiFi = RequireWiFi(rawValue: UserDefaults.standard.integer(forKey: BDPlugin.keyRequireWiFi))!
+        _ = currentHoldingQueue()
     }
 
     public func detachFromEngine(for registrar: FlutterPluginRegistrar) {
@@ -304,8 +339,16 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 return
             }
             os_log("Enqueueing task with id %@ to the HoldingQueue", log: log, type: .info, task.taskId)
-            await hq?.add(item: EnqueueItem(task: task, notificationConfigJsonString: notificationConfigJsonString, resumeDataAsBase64String: resumeDataAsBase64String))
-            processStatusUpdate(task: task, status: .enqueued)
+            await hq?.add(
+                item: EnqueueItem(
+                    task: task,
+                    notificationConfigJsonString: notificationConfigJsonString,
+                    resumeDataAsBase64String: resumeDataAsBase64String
+                ),
+                beforeAdvance: {
+                    processStatusUpdate(task: task, status: .enqueued)
+                }
+            )
             postResult(result: result, value: true)
         }
     }
@@ -365,8 +408,16 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                             continue
                         }
                         os_log("Enqueueing task with id %@ to the HoldingQueue", log: log, type: .info, task.taskId)
-                        await hq?.add(item: EnqueueItem(task: task, notificationConfigJsonString: notificationConfigJsonString, resumeDataAsBase64String: ""))
-                        processStatusUpdate(task: task, status: .enqueued)
+                        await hq?.add(
+                            item: EnqueueItem(
+                                task: task,
+                                notificationConfigJsonString: notificationConfigJsonString,
+                                resumeDataAsBase64String: ""
+                            ),
+                            beforeAdvance: {
+                                processStatusUpdate(task: task, status: .enqueued)
+                            }
+                        )
                         results.append(true)
                     }
                 }
@@ -379,7 +430,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     
     
     /// Do the actual enqueue as a URLSessionTask
-    public func doEnqueue(taskJsonString: String, notificationConfigJsonString: String?, resumeDataAsBase64String: String, earliestBeginDate: Date? = nil) async -> Bool {
+    public func doEnqueue(taskJsonString: String, notificationConfigJsonString: String?, resumeDataAsBase64String: String, earliestBeginDate: Date? = nil, skipEnqueuedStatusUpdate: Bool = false) async -> Bool {
         let taskDescription = notificationConfigJsonString == nil ? taskJsonString : taskJsonString + separatorString + notificationConfigJsonString!
         var isResume = !resumeDataAsBase64String.isEmpty
         let resumeData = isResume ? Data(base64Encoded: resumeDataAsBase64String) : nil
@@ -450,16 +501,16 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             return await scheduleParallelDownload(task: task, taskDescription: taskDescription, baseRequest: baseRequest, resumeData: resumeDataAsBase64String)
         } else if isDownloadTask(task: task) || isDataTask(task: task)
         {
-            return await scheduleDownload(task: task, taskDescription: taskDescription, baseRequest: baseRequest, resumeData: resumeData, notificationConfigJsonString: notificationConfigJsonString, earliestBeginDate: earliestBeginDate)
+            return await scheduleDownload(task: task, taskDescription: taskDescription, baseRequest: baseRequest, resumeData: resumeData, notificationConfigJsonString: notificationConfigJsonString, earliestBeginDate: earliestBeginDate, skipEnqueuedStatusUpdate: skipEnqueuedStatusUpdate)
         } else
         {
-            return await scheduleUpload(task: task, taskDescription: taskDescription, baseRequest: baseRequest, notificationConfigJsonString: notificationConfigJsonString, earliestBeginDate: earliestBeginDate)
+            return await scheduleUpload(task: task, taskDescription: taskDescription, baseRequest: baseRequest, notificationConfigJsonString: notificationConfigJsonString, earliestBeginDate: earliestBeginDate, skipEnqueuedStatusUpdate: skipEnqueuedStatusUpdate)
         }
     }
     
     
     /// Schedule a download task
-    private func scheduleDownload(task: Task, taskDescription: String, baseRequest: URLRequest, resumeData: Data?, notificationConfigJsonString: String?, earliestBeginDate: Date? = nil) async -> Bool {
+    private func scheduleDownload(task: Task, taskDescription: String, baseRequest: URLRequest, resumeData: Data?, notificationConfigJsonString: String?, earliestBeginDate: Date? = nil, skipEnqueuedStatusUpdate: Bool = false) async -> Bool {
         var request = baseRequest
         if task.post != nil {
             // binary post holds one byte per character, so encode as Latin-1
@@ -476,7 +527,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             urlSessionDownloadTask.earliestBeginDate = Date()
         }
         urlSessionDownloadTask.resume()
-        await postEnqueuedStatusIfNotAlreadyDone(task: task, notificationConfigJsonString: notificationConfigJsonString)
+        await postEnqueuedStatusIfNotAlreadyDone(task: task, notificationConfigJsonString: notificationConfigJsonString, skipEnqueuedStatusUpdate: skipEnqueuedStatusUpdate)
         return true
     }
     
@@ -488,7 +539,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     /// - not set at all (i.e. omitted) if the task.headers field contains an entry
     ///   for 'Content-Disposition' with the value '' (an empty string)
     /// - set to the value of task.headers['Content-Disposition'] in all other cases
-    private func scheduleUpload(task: Task, taskDescription: String, baseRequest: URLRequest, notificationConfigJsonString: String?, earliestBeginDate: Date? = nil) async -> Bool  {
+    private func scheduleUpload(task: Task, taskDescription: String, baseRequest: URLRequest, notificationConfigJsonString: String?, earliestBeginDate: Date? = nil, skipEnqueuedStatusUpdate: Bool = false) async -> Bool  {
         var request = baseRequest
         if isBinaryUploadTask(task: task) {
             // binary post can use uploadTask fromFile method
@@ -646,13 +697,18 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             BDPlugin.registerTempUploadFile(taskId: task.taskId, url: uploader.outputFileUrl())
             urlSessionUploadTask.resume()
         }
-        await postEnqueuedStatusIfNotAlreadyDone(task: task, notificationConfigJsonString: notificationConfigJsonString)
+        await postEnqueuedStatusIfNotAlreadyDone(task: task, notificationConfigJsonString: notificationConfigJsonString, skipEnqueuedStatusUpdate: skipEnqueuedStatusUpdate)
         return true
     }
     
     /// Post [TaskStatus.enqueued] only if this was not already done when adding the task to the [holdingQueue]
-    func postEnqueuedStatusIfNotAlreadyDone(task: Task, notificationConfigJsonString: String?) async {
-        let isHeld = await BDPlugin.currentHoldingQueue()?.isEnqueued(task.taskId) ?? false
+    func postEnqueuedStatusIfNotAlreadyDone(task: Task, notificationConfigJsonString: String?, skipEnqueuedStatusUpdate: Bool = false) async {
+        let isHeld: Bool
+        if skipEnqueuedStatusUpdate {
+            isHeld = true
+        } else {
+            isHeld = await BDPlugin.currentHoldingQueue()?.isEnqueued(task.taskId) ?? false
+        }
         if !isHeld {
             processStatusUpdate(task: task, status: TaskStatus.enqueued)
         }
@@ -826,6 +882,9 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     func pauseSingleTask(taskId: String) async -> Bool {
         if LogicalTaskManager.shared.hasTask(taskId: taskId) {
             return await LogicalTaskManager.shared.pause(taskId: taskId)
+        }
+        if await BDPlugin.currentHoldingQueue()?.pauseTask(taskId: taskId) == true {
+            return true
         }
         UrlSessionDelegate.createUrlSession()
         BDPlugin.propertyLock.withLock({
@@ -1149,23 +1208,36 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     /// Configure the HoldingQueue (and create if necessary)
     private func methodConfigHoldingQueue(call: FlutterMethodCall, result: @escaping FlutterResult) async {
         let args = call.arguments as! [Any]
-        if (args.isEmpty) { // deactivate the holding queue
+        let defaults = UserDefaults.standard
+        if args.isEmpty { // deactivate the holding queue and flush held items
+            _ = BDPlugin.currentHoldingQueue()
+            defaults.set(false, forKey: BDPlugin.keyConfigHoldingQueueActive)
+            defaults.removeObject(forKey: BDPlugin.keyConfigHoldingQueueMaxConcurrent)
+            defaults.removeObject(forKey: BDPlugin.keyConfigHoldingQueueMaxConcurrentByHost)
+            defaults.removeObject(forKey: BDPlugin.keyConfigHoldingQueueMaxConcurrentByGroup)
             let oldQueue = BDPlugin.propertyLock.withLock {
                 let q = BDPlugin.holdingQueue
                 BDPlugin.holdingQueue = nil
                 return q
             }
-            await oldQueue?.shutdown()
+            await oldQueue?.shutdownAndDrain()
         } else {
+            let maxConcurrent = args[0] as! Int
+            let maxConcurrentByHost = args[1] as! Int
+            let maxConcurrentByGroup = args[2] as! Int
+            defaults.set(true, forKey: BDPlugin.keyConfigHoldingQueueActive)
+            defaults.set(maxConcurrent, forKey: BDPlugin.keyConfigHoldingQueueMaxConcurrent)
+            defaults.set(maxConcurrentByHost, forKey: BDPlugin.keyConfigHoldingQueueMaxConcurrentByHost)
+            defaults.set(maxConcurrentByGroup, forKey: BDPlugin.keyConfigHoldingQueueMaxConcurrentByGroup)
             let hq = BDPlugin.propertyLock.withLock {
                 let q = BDPlugin.holdingQueue ?? HoldingQueue()
                 BDPlugin.holdingQueue = q
                 return q
             }
             await hq.configure(
-                maxConcurrent: args[0] as! Int,
-                maxConcurrentByHost: args[1] as! Int,
-                maxConcurrentByGroup: args[2] as! Int
+                maxConcurrent: maxConcurrent,
+                maxConcurrentByHost: maxConcurrentByHost,
+                maxConcurrentByGroup: maxConcurrentByGroup
             )
         }
         result(nil)
@@ -1354,9 +1426,24 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                     _Concurrency.Task {
-                        if await(BDPlugin.instance.doEnqueue(taskJsonString: taskAsJsonString, notificationConfigJsonString: userInfo["notificationConfig"] as? String, resumeDataAsBase64String: resumeDataAsBase64String)) == false {
+                        let notificationConfigString = userInfo["notificationConfig"] as? String
+                        if let hq = BDPlugin.currentHoldingQueue() {
+                            await hq.add(
+                                item: EnqueueItem(
+                                    task: task,
+                                    notificationConfigJsonString: notificationConfigString,
+                                    resumeDataAsBase64String: resumeDataAsBase64String
+                                ),
+                                beforeAdvance: {
+                                    processStatusUpdate(task: task, status: .enqueued)
+                                }
+                            )
+                        } else if await BDPlugin.instance.doEnqueue(
+                            taskJsonString: taskAsJsonString,
+                            notificationConfigJsonString: notificationConfigString,
+                            resumeDataAsBase64String: resumeDataAsBase64String
+                        ) == false {
                             os_log("Could not enqueue taskId %@ to resume", log: log, type: .info, task.taskId)
-                            await BDPlugin.currentHoldingQueue()?.taskFinished(task)
                         }
                     }
                 }

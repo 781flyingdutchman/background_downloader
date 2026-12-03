@@ -189,7 +189,7 @@ open class TaskRunner(
                 if (status == TaskStatus.paused || status == TaskStatus.canceled || status == TaskStatus.failed) {
                     // the task gives up its slot and waits in the holding queue for a new one.
                     // Posted directly, as a normal update for a canceled task becomes canceled
-                    if (BDPlugin.holdingQueue != null && task.providesStatusUpdates()) {
+                    if (BDPlugin.ensureHoldingQueue(context) != null && task.providesStatusUpdates()) {
                         val enqueuedUpdate = TaskStatusUpdate(
                             task = task,
                             taskStatus = TaskStatus.enqueued,
@@ -672,7 +672,7 @@ open class TaskRunner(
                         context = context.appContext
                     )
                     if (!slotReleasedByCancel()) {
-                        BDPlugin.holdingQueue?.taskFinished(task)
+                        BDPlugin.ensureHoldingQueue(context.appContext)?.taskFinished(task)
                     }
                     timeoutJob.cancel()
                     return@withContext // task interrupted
@@ -744,7 +744,7 @@ open class TaskRunner(
                     if (!slotReleased && (context.runId != null || finalStatus != TaskStatus.canceled)) {
                         // let the holdingQueue know this task is no longer active
                         // except a canceled UIDT run, handled directly in cancellation and reset methods
-                        BDPlugin.holdingQueue?.taskFinished(task)
+                        BDPlugin.ensureHoldingQueue(context.appContext)?.taskFinished(task)
                     }
                     context.runId?.let { BDPlugin.startedRunIds.remove(it) }
                     val runId = context.runId

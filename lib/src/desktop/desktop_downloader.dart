@@ -140,6 +140,12 @@ final class DesktopDownloader._internal() extends BaseDownloader {
       }
       return enqueued;
     }
+    for (final existing
+        in _queue.unorderedElements
+            .where((e) => e.taskId == task.taskId)
+            .toList()) {
+      _queue.remove(existing);
+    }
     _queue.add(task);
     processStatusUpdate(TaskStatusUpdate(task, TaskStatus.enqueued));
     _advanceQueue();
@@ -248,7 +254,10 @@ final class DesktopDownloader._internal() extends BaseDownloader {
     if (subTaskResumeData == null && resumeData != null) {
       await removeResumeData(task.taskId);
     }
-    final isResume = _resume.remove(task) && resumeData != null;
+    final isResume =
+        _resume.remove(task) &&
+        resumeData != null &&
+        resumeData.data.isNotEmpty;
     // spawn an isolate to do the task
     final receivePort = ReceivePort();
     final errorPort = ReceivePort();
@@ -616,6 +625,17 @@ final class DesktopDownloader._internal() extends BaseDownloader {
       sendPort.send('pause');
       return true;
     }
+    if (task is DownloadTask && task.allowPause && task.post == null) {
+      final queued = _queue.unorderedElements
+          .where((e) => e.taskId == task.taskId)
+          .firstOrNull;
+      if (queued != null && _queue.remove(queued)) {
+        _resume.remove(queued);
+        await setResumeData(ResumeData(queued, ''));
+        processStatusUpdate(TaskStatusUpdate(queued, TaskStatus.paused));
+        return true;
+      }
+    }
     return false;
   }
 
@@ -931,12 +951,14 @@ final class DesktopDownloader._internal() extends BaseDownloader {
         maxConcurrent = maxConcurrentParam ?? 10;
         maxConcurrentByHost = maxConcurrentByHostParam ?? unlimited;
         maxConcurrentByGroup = maxConcurrentByGroupParam ?? unlimited;
+        _advanceQueue();
 
       case (Config.holdingQueue, Config.never):
       case (Config.holdingQueue, false):
         maxConcurrent = unlimited;
         maxConcurrentByHost = unlimited;
         maxConcurrentByGroup = unlimited;
+        _advanceQueue();
 
       case (Config.skipExistingFiles, final int value):
         _skipExistingFiles = value;

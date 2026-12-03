@@ -104,6 +104,14 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             "com.bbflight.background_downloader.config.skipExistingFiles"
         const val keyConfigTempFilePath =
             "com.bbflight.background_downloader.config.tempFilePath"
+        const val keyConfigHoldingQueueActive =
+            "com.bbflight.background_downloader.config.holdingQueueActive"
+        const val keyConfigHoldingQueueMaxConcurrent =
+            "com.bbflight.background_downloader.config.holdingQueueMaxConcurrent"
+        const val keyConfigHoldingQueueMaxConcurrentByHost =
+            "com.bbflight.background_downloader.config.holdingQueueMaxConcurrentByHost"
+        const val keyConfigHoldingQueueMaxConcurrentByGroup =
+            "com.bbflight.background_downloader.config.holdingQueueMaxConcurrentByGroup"
 
 
         @SuppressLint("StaticFieldLeak")
@@ -138,13 +146,42 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
         val remainingBytesToDownload =
             ConcurrentHashMap<String, Long>() // <taskId, size>
         var haveLoggedProxyMessage = false
+        @Volatile
         var holdingQueue: HoldingQueue? = null
+        private val holdingQueueInitLock = Any()
         @Volatile
         var customSslSocketFactory: javax.net.ssl.SSLSocketFactory? = null
         val isCreatingHeadlessCallbackEngine = java.util.concurrent.atomic.AtomicBoolean(false)
 
-        private suspend inline fun <T> withHoldingQueueLock(block: (HoldingQueue?) -> T): T {
-            val hq = holdingQueue
+        fun ensureHoldingQueue(context: Context): HoldingQueue? {
+            holdingQueue?.let { return it }
+            val appContext = context.applicationContext
+            val prefs = PreferenceManager.getDefaultSharedPreferences(appContext)
+            if (!prefs.getBoolean(keyConfigHoldingQueueActive, false)) {
+                return null
+            }
+            return synchronized(holdingQueueInitLock) {
+                holdingQueue?.let { return@synchronized it }
+                if (!prefs.getBoolean(keyConfigHoldingQueueActive, false)) {
+                    return@synchronized null
+                }
+                val hq = HoldingQueue(appContext, WorkManager.getInstance(appContext)).apply {
+                    maxConcurrent = prefs.getInt(keyConfigHoldingQueueMaxConcurrent, 1 shl 20)
+                    maxConcurrentByHost =
+                        prefs.getInt(keyConfigHoldingQueueMaxConcurrentByHost, 1 shl 20)
+                    maxConcurrentByGroup =
+                        prefs.getInt(keyConfigHoldingQueueMaxConcurrentByGroup, 1 shl 20)
+                }
+                holdingQueue = hq
+                hq
+            }
+        }
+
+        private suspend inline fun <T> withHoldingQueueLock(
+            context: Context,
+            block: (HoldingQueue?) -> T
+        ): T {
+            val hq = ensureHoldingQueue(context)
             return if (hq != null) {
                 hq.stateMutex.withLock { block(hq) }
             } else {
@@ -161,7 +198,8 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             notificationConfigJsonString: String?,
             resumeData: ResumeData?,
             initialDelayMillis: Long = 0,
-            plugin: BDPlugin? = null
+            plugin: BDPlugin? = null,
+            skipEnqueuedStatusUpdate: Boolean = false
         ): Boolean {
             val expedited = task.priority < 5 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
             val actualDelayMillis = if (initialDelayMillis > 0 && expedited) {
@@ -350,17 +388,22 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                 if (initialDelayMillis != 0L) {
                     delay(min(100L, initialDelayMillis))
                 }
-                if (holdingQueue?.enqueuedTaskIds?.contains(task.taskId) != true)
+                if (!skipEnqueuedStatusUpdate &&
+                    holdingQueue?.enqueuedTaskIds?.contains(task.taskId) != true
+                ) {
                     processStatusUpdate(task, TaskStatus.enqueued, prefs, context = context)
+                }
 
                 // Register the enqueue with the NotificationService
-                NotificationService.registerEnqueue(
-                    EnqueueItem(
-                        context = context,
-                        task = task,
-                        notificationConfigJsonString = notificationConfigJsonString
-                    ), success = true
-                )
+                if (!skipEnqueuedStatusUpdate) {
+                    NotificationService.registerEnqueue(
+                        EnqueueItem(
+                            context = context,
+                            task = task,
+                            notificationConfigJsonString = notificationConfigJsonString
+                        ), success = true
+                    )
+                }
                 return true
             }
             prefsLock.write {
@@ -443,7 +486,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             }
             val workManager = WorkManager.getInstance(context)
             Log.v(TAG, "Canceling taskIds $regularIds")
-            val regularSuccess = withHoldingQueueLock { hq ->
+            val regularSuccess = withHoldingQueueLock(context) { hq ->
                 val taskIdsRemovedFromHoldingQueue =
                     hq?.cancelTasksWithIds(context, regularIds) ?: listOf()
                 val taskIdsRemaining = regularIds.filter { !taskIdsRemovedFromHoldingQueue.contains(it) }
@@ -488,7 +531,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                                     prefs,
                                     context = context
                                 )
-                                holdingQueue?.taskFinished(task)
+                                ensureHoldingQueue(context)?.taskFinished(task)
                                 // remove outstanding notification for task or group
                                 val notificationGroup =
                                     NotificationService.groupNotificationWithTaskId(taskId)
@@ -543,7 +586,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                             context = context
                         )
                         if (releaseSlot) {
-                            holdingQueue?.taskFinished(task)
+                            ensureHoldingQueue(context)?.taskFinished(task)
                         }
                         // remove outstanding notification for task or group
                         val notificationGroup =
@@ -693,6 +736,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
         // Clear expired items on a background dispatcher to avoid blocking the main thread
         defaultScope.launch {
             NotificationTapStore.prune(applicationContext)
+            ensureHoldingQueue(applicationContext)
             val workManager = WorkManager.getInstance(applicationContext)
             val allWorkInfos = withContext(Dispatchers.IO) {
                 workManager.getWorkInfosByTag(TAG).get()
@@ -836,9 +880,14 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             }
             val isResume = args.size == 5
             val resumeData: ResumeData? = if (isResume) {
-                val startByte = if (args[3] is Long) args[3] as Long else (args[3] as Int).toLong()
-                val eTag = args[4] as String?
-                ResumeData(task, args[2] as String, startByte, eTag)
+                val tempFilePath = args[2] as String
+                if (tempFilePath.isEmpty()) {
+                    null
+                } else {
+                    val startByte = if (args[3] is Long) args[3] as Long else (args[3] as Int).toLong()
+                    val eTag = args[4] as String?
+                    ResumeData(task, tempFilePath, startByte, eTag)
+                }
             } else {
                 null
             }
@@ -860,7 +909,8 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                 return@withContext false
             }
             // enqueue or add to HoldingQueue
-            if (holdingQueue == null) {
+            val hq = ensureHoldingQueue(applicationContext)
+            if (hq == null) {
                 doEnqueue(
                     applicationContext,
                     task,
@@ -870,20 +920,22 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                 )
             } else {
                 Log.i(TAG, "Enqueueing task with id ${task.taskId} to the HoldingQueue")
-                holdingQueue?.add(
+                hq.add(
                     EnqueueItem(
                         context = applicationContext,
                         task = task,
                         notificationConfigJsonString = notificationConfigJsonString,
                         resumeData = resumeData,
                         plugin = this@BDPlugin
-                    )
-                )
-                processStatusUpdate(
-                    task,
-                    TaskStatus.enqueued,
-                    PreferenceManager.getDefaultSharedPreferences(applicationContext),
-                    context = applicationContext
+                    ),
+                    beforeAdvance = {
+                        processStatusUpdate(
+                            task,
+                            TaskStatus.enqueued,
+                            PreferenceManager.getDefaultSharedPreferences(applicationContext),
+                            context = applicationContext
+                        )
+                    }
                 )
                 true
             }
@@ -926,46 +978,61 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                     var success = false
                     try {
                         try {
-                            URL(task.url)
+                            if (!isValidHttpUrl(task.url) || !task.urls.all { isValidHttpUrl(it) }) {
+                                Log.i(
+                                    TAG,
+                                    "Invalid or unsupported URL scheme for taskId ${task.taskId}"
+                                )
+                                results.add(false)
+                                continue
+                            }
                             URLDecoder.decode(task.url, "UTF-8")
+                            for (chunkUrl in task.urls) {
+                                URLDecoder.decode(chunkUrl, "UTF-8")
+                            }
                         } catch (_: MalformedURLException) {
                             Log.i(TAG, "MalformedURLException for taskId ${task.taskId}")
-                        results.add(false)
-                        continue
-                    } catch (_: IllegalArgumentException) {
-                        Log.i(TAG, "Could not url-decode url for taskId ${task.taskId}")
-                        results.add(false)
-                        continue
-                    }
-                    // Enqueue or add to HoldingQueue
-                    success = if (holdingQueue == null) {
-                        doEnqueue(
-                            applicationContext,
-                            task,
-                            notificationConfigJsonString,
-                            resumeData = null,
-                            plugin = plugin
-                        )
-                    } else {
-                        Log.i(TAG, "Enqueueing task with id ${task.taskId} to the HoldingQueue")
-                        holdingQueue?.add(
-                            EnqueueItem(
-                                context = applicationContext,
-                                task = task,
-                                notificationConfigJsonString = notificationConfigJsonString,
+                            results.add(false)
+                            continue
+                        } catch (_: IllegalArgumentException) {
+                            Log.i(TAG, "Could not url-decode url for taskId ${task.taskId}")
+                            results.add(false)
+                            continue
+                        }
+                        // Enqueue or add to HoldingQueue
+                        val hq = ensureHoldingQueue(applicationContext)
+                        success = if (hq == null) {
+                            doEnqueue(
+                                applicationContext,
+                                task,
+                                notificationConfigJsonString,
                                 resumeData = null,
                                 plugin = plugin
                             )
-                        )
-                        processStatusUpdate(
-                            task,
-                            TaskStatus.enqueued,
-                            PreferenceManager.getDefaultSharedPreferences(applicationContext),
-                            context = applicationContext
-                        )
-                        true
-                    }
-                } catch (e: Exception) {
+                        } else {
+                            Log.i(TAG, "Enqueueing task with id ${task.taskId} to the HoldingQueue")
+                            hq.add(
+                                EnqueueItem(
+                                    context = applicationContext,
+                                    task = task,
+                                    notificationConfigJsonString = notificationConfigJsonString,
+                                    resumeData = null,
+                                    plugin = plugin
+                                ),
+                                beforeAdvance = {
+                                    processStatusUpdate(
+                                        task,
+                                        TaskStatus.enqueued,
+                                        PreferenceManager.getDefaultSharedPreferences(
+                                            applicationContext
+                                        ),
+                                        context = applicationContext
+                                    )
+                                }
+                            )
+                            true
+                        }
+                    } catch (e: Exception) {
                     Log.e(TAG, "Error processing task ${task.taskId}: ${e.message}")
                 }
                 results.add(success)
@@ -985,7 +1052,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
     private suspend fun methodReset(call: MethodCall): Int = withContext(defaultScope.coroutineContext) {
         val group = call.arguments as String
         val logicalCount = LogicalTaskManager.reset(applicationContext, group)
-        withHoldingQueueLock { hq ->
+        withHoldingQueueLock(applicationContext) { hq ->
             var counter = logicalCount + (hq?.cancelAllTasks(applicationContext, group) ?: 0)
             val tasksMap: MutableMap<String, Task>
             val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
@@ -1081,7 +1148,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
         withContext(defaultScope.coroutineContext) {
             val group = call.arguments as String?
             val logicalTasks = LogicalTaskManager.allTasks(applicationContext, group)
-            withHoldingQueueLock { hq ->
+            withHoldingQueueLock(applicationContext) { hq ->
                 val tasksAsListOfJsonStrings = mutableListOf<String>()
                 for (logicalTask in logicalTasks) {
                     tasksAsListOfJsonStrings.add(bdJson.encodeToString(logicalTask))
@@ -1207,7 +1274,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             if (logicalTask != null) {
                 return@withContext bdJson.encodeToString(logicalTask)
             }
-            withHoldingQueueLock { hq ->
+            withHoldingQueueLock(applicationContext) { hq ->
                 var foundTask = hq?.taskForId(taskId)?.takeIf { it.logicalParentId() == null }
                 if (foundTask == null) {
                     prefsLock.read {
@@ -1231,7 +1298,8 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             if (LogicalTaskManager.hasTask(applicationContext, taskId)) {
                 LogicalTaskManager.pause(applicationContext, taskId)
             } else {
-                pauseTaskWithId(taskId)
+                ensureHoldingQueue(applicationContext)?.pauseTaskWithId(taskId)
+                    ?: pauseTaskWithId(taskId)
             }
         }
 
@@ -1245,12 +1313,13 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                 "Expected a list of task IDs",
                 null
             )
+            val hq = ensureHoldingQueue(applicationContext)
             taskIds.map { taskId ->
                 if (taskId is String) {
                     if (LogicalTaskManager.hasTask(applicationContext, taskId)) {
                         LogicalTaskManager.pause(applicationContext, taskId)
                     } else {
-                        pauseTaskWithId(taskId)
+                        hq?.pauseTaskWithId(taskId) ?: pauseTaskWithId(taskId)
                     }
                 } else {
                     false
@@ -1726,18 +1795,40 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
     /**
      * Configure the holding queue
      */
-    private fun methodConfigHoldingQueue(call: MethodCall): Any? {
-        val arguments = call.arguments as List<*>
-        if (arguments.isEmpty()) { // deactivate the holding queue
-            holdingQueue = null
-        } else {
-            holdingQueue = holdingQueue ?: HoldingQueue(applicationContext, WorkManager.getInstance(applicationContext))
-            holdingQueue?.maxConcurrent = arguments[0] as Int
-            holdingQueue?.maxConcurrentByHost = arguments[1] as Int
-            holdingQueue?.maxConcurrentByGroup = arguments[2] as Int
+    private suspend fun methodConfigHoldingQueue(call: MethodCall): Any? =
+        withContext(defaultScope.coroutineContext) {
+            val arguments = call.arguments as List<*>
+            val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
+            if (arguments.isEmpty()) { // deactivate the holding queue and flush remaining held tasks
+                ensureHoldingQueue(applicationContext)
+                prefs.edit().apply {
+                    putBoolean(keyConfigHoldingQueueActive, false)
+                    remove(keyConfigHoldingQueueMaxConcurrent)
+                    remove(keyConfigHoldingQueueMaxConcurrentByHost)
+                    remove(keyConfigHoldingQueueMaxConcurrentByGroup)
+                    commit()
+                }
+                val oldHq = synchronized(holdingQueueInitLock) {
+                    holdingQueue.also { holdingQueue = null }
+                }
+                oldHq?.shutdownAndDrain()
+            } else {
+                val max = arguments[0] as Int
+                val maxHost = arguments[1] as Int
+                val maxGroup = arguments[2] as Int
+                prefs.edit().apply {
+                    putBoolean(keyConfigHoldingQueueActive, true)
+                    putInt(keyConfigHoldingQueueMaxConcurrent, max)
+                    putInt(keyConfigHoldingQueueMaxConcurrentByHost, maxHost)
+                    putInt(keyConfigHoldingQueueMaxConcurrentByGroup, maxGroup)
+                    commit()
+                }
+                val hq = ensureHoldingQueue(applicationContext)
+                    ?: throw IllegalStateException("HoldingQueue failed to initialize")
+                hq.reconfigure(max, maxHost, maxGroup)
+            }
+            null
         }
-        return null
-    }
 
     /**
      * Return the Android API version integer as a String

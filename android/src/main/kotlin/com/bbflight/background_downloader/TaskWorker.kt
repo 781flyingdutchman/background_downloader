@@ -188,7 +188,7 @@ open class TaskWorker(
                 Log.i(BDPlugin.TAG, "Skipping $attempt: finished")
                 // the slot the holding queue counted for this work, unless a cancel released it
                 if (!BDPlugin.slotReleasedRunIds.remove(runId)) {
-                    BDPlugin.holdingQueue?.taskFinished(task)
+                    BDPlugin.ensureHoldingQueue(applicationContext)?.taskFinished(task)
                 }
                 true
             }

@@ -780,7 +780,7 @@ object LogicalTaskManager {
         resumeData: ResumeData?
     ) {
         suppressedSubTaskCancelIds.remove(subTask.taskId)
-        val hq = BDPlugin.holdingQueue
+        val hq = BDPlugin.ensureHoldingQueue(context)
         if (hq == null) {
             BDPlugin.doEnqueue(
                 context = context,
@@ -817,7 +817,7 @@ object LogicalTaskManager {
                 ) {
                     return@withLock
                 }
-                val currentHq = BDPlugin.holdingQueue
+                val currentHq = BDPlugin.ensureHoldingQueue(context)
                 if (currentHq != null) {
                     currentHq.add(
                         EnqueueItem(

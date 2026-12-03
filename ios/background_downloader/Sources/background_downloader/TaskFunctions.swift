@@ -560,6 +560,18 @@ func processStatusUpdate(task: Task, status: TaskStatus, taskException: TaskExce
         return false // not intercepted
     }
     if intercepted {
+        if BDPlugin.currentHoldingQueue() != nil && providesStatusUpdates(downloadTask: task) {
+            let enqueuedUpdate = TaskStatusUpdate(task: task, taskStatus: .enqueued)
+            let storeStatusLocally = {
+                guard let jsonData = try? JSONEncoder().encode(enqueuedUpdate) else {
+                    return
+                }
+                storeLocally(prefsKey: BDPlugin.keyStatusUpdateMap, taskId: task.taskId, item: jsonData)
+            }
+            if !postOnBackgroundChannel(method: "statusUpdate", task: task, arg: enqueuedUpdate.argList(), onMainThreadFailure: storeStatusLocally) {
+                storeStatusLocally()
+            }
+        }
         return
     }
 

@@ -380,7 +380,7 @@ class NotificationReceiver : BroadcastReceiver() {
             )
         ) {
             Log.i(TAG, "Could not enqueue taskId $taskId to resume")
-            BDPlugin.holdingQueue?.taskFinished(resumeData.task)
+            BDPlugin.ensureHoldingQueue(context)?.taskFinished(resumeData.task)
         } else {
             Log.i(TAG, "Resumed taskId $taskId from notification")
         }
