@@ -3,9 +3,37 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:background_downloader/background_downloader.dart';
+import 'package:background_downloader/callback_task.dart';
 import 'package:background_downloader/hls.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:logging/logging.dart';
+
+String _formatTimeOfDay(DateTime dt) {
+  String twoDigits(int n) => n.toString().padLeft(2, '0');
+  return '${twoDigits(dt.hour)}:${twoDigits(dt.minute)}:${twoDigits(dt.second)}';
+}
+
+/// Top-level callback executed by [CallbackTask] when the scheduled time arrives.
+///
+/// Runs in the background/callback isolate (or main isolate on Desktop) and
+/// returns a [TaskStatusUpdate] carrying [responseBody] so the foreground UI
+/// receives the result via `transfer.result` without polling.
+@pragma('vm:entry-point')
+Future<TaskStatusUpdate?> scheduledExampleCallback(
+  LogicalTaskContext context,
+) async {
+  final scheduledLabel =
+      CallbackTask.dataOf(context)['scheduledAt'] as String? ?? '?';
+  // Brief delay so the UI visibly reflects TaskStatus.running before completion
+  await Future<void>.delayed(const Duration(seconds: 2));
+  final executedLabel = _formatTimeOfDay(DateTime.now());
+  return TaskStatusUpdate(
+    context.task,
+    TaskStatus.complete,
+    null,
+    'Callback ran at $executedLabel (scheduled for $scheduledLabel)',
+  );
+}
 
 void main() {
   Logger.root.onRecord.listen((LogRecord rec) {
@@ -33,6 +61,9 @@ class _MyAppState extends State<MyApp> {
   late final Future<void> _downloaderReady;
   bool hlsInProgress = false;
   String hlsStatusMessage = '';
+  bool callbackInProgress = false;
+  String callbackStatusMessage = '';
+  final _scaffoldMessengerKey = GlobalKey<ScaffoldMessengerState>();
 
   @override
   void initState() {
@@ -127,8 +158,9 @@ class _MyAppState extends State<MyApp> {
   /// for any non-final tasks. This re-attaches a `Transfer` handle and automatically populates
   /// `FileDownloader().transfers.notifier` so your UI instantly reflects running transfers.
   Future<void> _initDownloaderAndResumeTransfers() async {
-    // 1. Register the built-in HLS LogicalTaskHandler before starting/resuming
+    // 1. Register built-in LogicalTaskHandlers before starting/resuming
     await registerHlsLogicalTaskHandler();
+    await registerCallbackLogicalTaskHandler();
 
     // 2. Start downloader with autoCleanDatabase: true
     await FileDownloader().start(autoCleanDatabase: true);
@@ -432,6 +464,81 @@ class _MyAppState extends State<MyApp> {
     }
   }
 
+  /// Schedules a [CallbackTask] to execute 1 minute from now via
+  /// [TaskOptions.earliestStartTime].
+  ///
+  /// Demonstrates:
+  /// - Importing `package:background_downloader/callback_task.dart` and
+  ///   registering [registerCallbackLogicalTaskHandler].
+  /// - Scheduling a top-level `@pragma('vm:entry-point')` Dart function
+  ///   1 minute in the future.
+  /// - Communicating the callback's output back to the foreground UI via
+  ///   `TaskStatusUpdate.responseBody` / `transfer.result` without polling.
+  Future<void> processScheduledCallback() async {
+    if (callbackInProgress) return;
+    final runAt = DateTime.now().add(const Duration(minutes: 1));
+    final scheduledLabel = _formatTimeOfDay(runAt);
+    setState(() {
+      callbackInProgress = true;
+      callbackStatusMessage =
+          'Scheduled for $scheduledLabel (waiting ~1 min)...';
+    });
+
+    Transfer? transfer;
+    void onStatusChanged() {
+      if (transfer?.status == TaskStatus.running && mounted) {
+        setState(() {
+          callbackStatusMessage = 'Running Dart callback...';
+        });
+      }
+    }
+
+    try {
+      await _downloaderReady;
+      await getPermission(PermissionType.notifications);
+      final task = CallbackTask.create(
+        callback: scheduledExampleCallback,
+        earliestStartTime: runAt,
+        data: {'scheduledAt': scheduledLabel},
+        displayName: 'Scheduled Callback (1 min)',
+        updates: Updates.statusAndProgress,
+      );
+
+      transfer = await FileDownloader().transfers.start(task);
+      transfer.statusNotifier.addListener(onStatusChanged);
+      final result = await transfer.result;
+      if (!mounted) return;
+      final message = switch (result.status) {
+        .complete => result.responseBody ?? 'Scheduled callback complete!',
+        .canceled => '',
+        _ =>
+          'Callback ${result.status.name}: ${result.exception?.description ?? ''}',
+      };
+      setState(() {
+        callbackStatusMessage = message;
+      });
+      if (result.status == TaskStatus.complete) {
+        _scaffoldMessengerKey.currentState?.showSnackBar(
+          SnackBar(content: Text(message)),
+        );
+      }
+    } catch (e) {
+      log.warning('Scheduled callback error: $e');
+      if (mounted) {
+        setState(() {
+          callbackStatusMessage = 'Scheduled callback error: $e';
+        });
+      }
+    } finally {
+      transfer?.statusNotifier.removeListener(onStatusChanged);
+      if (mounted) {
+        setState(() {
+          callbackInProgress = false;
+        });
+      }
+    }
+  }
+
   /// Process destination directory picker on mobile using UriDownloadTask and transfers.start.
   Future<void> processPickDirectory() async {
     final uri = await FileDownloader().uri.pickDirectory();
@@ -474,6 +581,7 @@ class _MyAppState extends State<MyApp> {
     final theme = Theme.of(context);
 
     return MaterialApp(
+      scaffoldMessengerKey: _scaffoldMessengerKey,
       theme: ThemeData(
         useMaterial3: true,
         colorScheme: ColorScheme.fromSeed(
@@ -495,6 +603,7 @@ class _MyAppState extends State<MyApp> {
                   mainTransfer = null;
                   batchProgressMessage = '';
                   hlsStatusMessage = '';
+                  callbackStatusMessage = '';
                 });
               },
             ),
@@ -807,6 +916,35 @@ class _MyAppState extends State<MyApp> {
                               : const Text('Download'),
                         ),
                       ),
+                      const Divider(),
+
+                      // Workflow 4: Scheduled CallbackTask (1 min)
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text(
+                          'Scheduled Callback (1 min)',
+                          style: TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        subtitle: Text(
+                          callbackStatusMessage.isNotEmpty
+                              ? callbackStatusMessage
+                              : 'Runs a Dart CallbackTask 1 minute from now via earliestStartTime',
+                        ),
+                        trailing: ElevatedButton(
+                          onPressed: callbackInProgress
+                              ? null
+                              : processScheduledCallback,
+                          child: callbackInProgress
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Text('Schedule'),
+                        ),
+                      ),
 
                       // Workflow 4: URI Directory Picker (Mobile only)
                       if (onMobile) ...[
@@ -873,6 +1011,7 @@ class _MyAppState extends State<MyApp> {
                                     mainTransfer = null;
                                     batchProgressMessage = '';
                                     hlsStatusMessage = '';
+                                    callbackStatusMessage = '';
                                   });
                                 },
                                 child: const Text('Clear All'),
