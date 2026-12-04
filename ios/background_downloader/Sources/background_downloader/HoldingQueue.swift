@@ -83,6 +83,35 @@ actor HoldingQueue {
         return enqueuedTaskIds.contains(taskId)
     }
 
+    /// Attempts to claim a concurrency slot immediately without queueing; if capacity or
+    /// queue fairness prevents immediate execution, enqueues [item] instead and returns `false`.
+    func tryAcquireSlotOrEnqueue(item: EnqueueItem, beforeAdvance: (() -> Void)? = nil) async -> Bool {
+        guard !isClosed else { return true }
+        if !hasInitializedState {
+            hasInitializedState = true
+            await calculateState()
+        }
+        let host = getHost(item.task)
+        let group = item.task.group
+        if store.count() == 0 &&
+            concurrent < maxConcurrent &&
+            (concurrentByHost[host] ?? 0) < maxConcurrentByHost &&
+            (concurrentByGroup[group] ?? 0) < maxConcurrentByGroup &&
+            !taskIdsHoldingSlot.contains(item.task.taskId) {
+            reserveSlot(taskId: item.task.taskId, host: host, group: group)
+            enqueuedTaskIds.insert(item.task.taskId)
+            beforeAdvance?()
+            await registerEnqueue(
+                task: item.task,
+                notificationConfigJsonString: item.notificationConfigJsonString,
+                success: true
+            )
+            return true
+        }
+        await add(item: item, beforeAdvance: beforeAdvance)
+        return false
+    }
+
     /**
      * Add [EnqueueItem] [item] to the queue and advance the queue if possible.
      *
@@ -412,9 +441,11 @@ actor HoldingQueue {
         guard let urlSessionTasks = await UrlSessionDelegate.urlSession?.allTasks else {
             return
         }
+        let retryIds = NativeRetry.allTaskIds()
         let sessionTasks: [Task] = urlSessionTasks
             .filter { $0.state != .completed }
             .compactMap { getTaskFrom(urlSessionTask: $0) }
+            .filter { !retryIds.contains($0.taskId) }
         var seenIds = Set<String>()
         taskIdsHoldingSlot.removeAll()
         concurrent = 0

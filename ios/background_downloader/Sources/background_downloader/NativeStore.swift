@@ -16,6 +16,7 @@ enum NativeStoreNamespace: String {
     case resumeData = "resume_data"
     case tempUploadFiles = "temp_upload_files"
     case logicalTasks = "logical_tasks"
+    case retryTasks = "retry_tasks"
 }
 
 struct HoldingQueueItemMeta {
@@ -191,6 +192,45 @@ final class NativeStore {
         queue.sync {
             guard let db else { return [:] }
             return getAllKvLocked(db: db, namespace: namespace.rawValue)
+        }
+    }
+
+    func keys(namespace: NativeStoreNamespace) -> Set<String> {
+        queue.sync {
+            guard let db else { return [] }
+            var result = Set<String>()
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "SELECT item_key FROM kv_store WHERE namespace = ?;", -1, &stmt, nil) == SQLITE_OK {
+                bindText(stmt, index: 1, value: namespace.rawValue)
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    if let keyC = sqlite3_column_text(stmt, 0) {
+                        result.insert(String(cString: keyC))
+                    }
+                }
+                sqlite3_finalize(stmt)
+            }
+            return result
+        }
+    }
+
+    func pop(namespace: NativeStoreNamespace, key: String) -> String? {
+        queue.sync {
+            guard let db else { return nil }
+            guard execLocked(db, "BEGIN IMMEDIATE;") else { return nil }
+            let existing = getKvLocked(db: db, namespace: namespace.rawValue, key: key)
+            if existing != nil {
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, "DELETE FROM kv_store WHERE namespace = ? AND item_key = ?;", -1, &stmt, nil) == SQLITE_OK {
+                    bindText(stmt, index: 1, value: namespace.rawValue)
+                    bindText(stmt, index: 2, value: key)
+                    if sqlite3_step(stmt) != SQLITE_DONE {
+                        logError(db, context: "step kv pop delete")
+                    }
+                    sqlite3_finalize(stmt)
+                }
+            }
+            _ = execLocked(db, "COMMIT;")
+            return existing
         }
     }
 

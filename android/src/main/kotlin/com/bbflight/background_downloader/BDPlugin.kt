@@ -470,12 +470,21 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             if (regularIds.isEmpty()) {
                 return success
             }
+            val regularIdsToCancel = mutableListOf<String>()
+            for (taskId in regularIds) {
+                if (!NativeRetry.cancelRetry(context, taskId, emitCanceled = true)) {
+                    regularIdsToCancel.add(taskId)
+                }
+            }
+            if (regularIdsToCancel.isEmpty()) {
+                return success
+            }
             val workManager = WorkManager.getInstance(context)
-            Log.v(TAG, "Canceling taskIds $regularIds")
+            Log.v(TAG, "Canceling taskIds $regularIdsToCancel")
             val regularSuccess = withHoldingQueueLock(context) { hq ->
                 val taskIdsRemovedFromHoldingQueue =
-                    hq?.cancelTasksWithIds(context, regularIds) ?: listOf()
-                val taskIdsRemaining = regularIds.filter { !taskIdsRemovedFromHoldingQueue.contains(it) }
+                    hq?.cancelTasksWithIds(context, regularIdsToCancel) ?: listOf()
+                val taskIdsRemaining = regularIdsToCancel.filter { !taskIdsRemovedFromHoldingQueue.contains(it) }
                 var innerSuccess = true
                 for (taskId in taskIdsRemaining) {
                     innerSuccess = innerSuccess && cancelActiveTaskWithId(context, taskId, workManager)
@@ -888,6 +897,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                 Log.i(TAG, "Could not url-decode url for taskId ${task.taskId}")
                 return@withContext false
             }
+            NativeRetry.cancelRetry(applicationContext, task.taskId, emitCanceled = false)
             // enqueue or add to HoldingQueue
             val hq = ensureHoldingQueue(applicationContext)
             if (hq == null) {
@@ -979,6 +989,8 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                             results.add(false)
                             continue
                         }
+                        pausedTaskIds.remove(task.taskId) // reset flag from an earlier pause
+                        NativeRetry.cancelRetry(applicationContext, task.taskId, emitCanceled = false)
                         // Enqueue or add to HoldingQueue
                         val hq = ensureHoldingQueue(applicationContext)
                         success = if (hq == null) {
@@ -1032,8 +1044,9 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
     private suspend fun methodReset(call: MethodCall): Int = withContext(defaultScope.coroutineContext) {
         val group = call.arguments as String
         val logicalCount = LogicalTaskManager.reset(applicationContext, group)
+        val retryCount = NativeRetry.resetGroup(applicationContext, group)
         withHoldingQueueLock(applicationContext) { hq ->
-            var counter = logicalCount + (hq?.cancelAllTasks(applicationContext, group) ?: 0)
+            var counter = logicalCount + retryCount + (hq?.cancelAllTasks(applicationContext, group) ?: 0)
             val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
             val tasksMap = NativeStore.getInstance(applicationContext).getAllTasks()
             val workManager = WorkManager.getInstance(applicationContext)
@@ -1123,16 +1136,37 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
      */
     private suspend fun methodAllTasks(call: MethodCall): List<String> =
         withContext(defaultScope.coroutineContext) {
-            val group = call.arguments as String?
+            val (group, includeWaitingToRetry) = when (val args = call.arguments) {
+                is List<*> -> (args.getOrNull(0) as String?) to (args.getOrNull(1) as? Boolean ?: true)
+                is String? -> args to true
+                else -> null to true
+            }
             val logicalTasks = LogicalTaskManager.allTasks(applicationContext, group)
+            val retryTasks = if (includeWaitingToRetry) {
+                NativeRetry.allTasks(applicationContext, group)
+            } else {
+                emptyList()
+            }
             withHoldingQueueLock(applicationContext) { hq ->
+                val seenTaskIds = HashSet<String>()
                 val tasksAsListOfJsonStrings = mutableListOf<String>()
                 for (logicalTask in logicalTasks) {
-                    tasksAsListOfJsonStrings.add(bdJson.encodeToString(logicalTask))
+                    if (seenTaskIds.add(logicalTask.taskId)) {
+                        tasksAsListOfJsonStrings.add(bdJson.encodeToString(logicalTask))
+                    }
+                }
+                for (retryTask in retryTasks) {
+                    if (retryTask.logicalParentId() == null && seenTaskIds.add(retryTask.taskId)) {
+                        tasksAsListOfJsonStrings.add(bdJson.encodeToString(retryTask))
+                    }
                 }
                 hq?.allTasks(group)
                     ?.filter { it.logicalParentId() == null }
-                    ?.forEach { tasksAsListOfJsonStrings.add(bdJson.encodeToString(it)) }
+                    ?.forEach {
+                        if (seenTaskIds.add(it.taskId)) {
+                            tasksAsListOfJsonStrings.add(bdJson.encodeToString(it))
+                        }
+                    }
                 val workManager = WorkManager.getInstance(applicationContext)
                 val workInfos = workManager.getWorkInfosByTag(TAG).get()
                     .filter { !it.state.isFinished && (group == null || it.tags.contains("group=$group")) }
@@ -1142,7 +1176,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                     if (tags.isNotEmpty()) {
                         val taskId = tags.first().substring(7)
                         val task = tasksMap[taskId]
-                        if (task != null && task.logicalParentId() == null) {
+                        if (task != null && task.logicalParentId() == null && seenTaskIds.add(task.taskId)) {
                             tasksAsListOfJsonStrings.add(bdJson.encodeToString(task))
                         }
                     }
@@ -1156,7 +1190,10 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                         if (taskJson != null) {
                             try {
                                 val task = bdJson.decodeFromString<Task>(taskJson)
-                                if ((group == null || task.group == group) && task.logicalParentId() == null) {
+                                if ((group == null || task.group == group) &&
+                                    task.logicalParentId() == null &&
+                                    seenTaskIds.add(task.taskId)
+                                ) {
                                     tasksAsListOfJsonStrings.add(taskJson)
                                 }
                             } catch (e: Exception) {
@@ -1247,6 +1284,11 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             if (logicalTask != null) {
                 return@withContext bdJson.encodeToString(logicalTask)
             }
+            val retryTask = NativeRetry.taskForId(applicationContext, taskId)
+                ?.takeIf { it.logicalParentId() == null }
+            if (retryTask != null) {
+                return@withContext bdJson.encodeToString(retryTask)
+            }
             withHoldingQueueLock(applicationContext) { hq ->
                 val foundTask = (hq?.taskForId(taskId)
                     ?: NativeStore.getInstance(applicationContext).getTask(taskId))
@@ -1265,6 +1307,8 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             val taskId = call.arguments as String
             if (LogicalTaskManager.hasTask(applicationContext, taskId)) {
                 LogicalTaskManager.pause(applicationContext, taskId)
+            } else if (NativeRetry.hasTask(applicationContext, taskId)) {
+                false
             } else {
                 ensureHoldingQueue(applicationContext)?.pauseTaskWithId(taskId)
                     ?: pauseTaskWithId(taskId)
@@ -1286,6 +1330,8 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                 if (taskId is String) {
                     if (LogicalTaskManager.hasTask(applicationContext, taskId)) {
                         LogicalTaskManager.pause(applicationContext, taskId)
+                    } else if (NativeRetry.hasTask(applicationContext, taskId)) {
+                        false
                     } else {
                         hq?.pauseTaskWithId(taskId) ?: pauseTaskWithId(taskId)
                     }

@@ -138,29 +138,65 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Helpers to resolve device targets
-FLUTTER_DEVICES_OUTPUT=""
-get_flutter_devices() {
-  if [ -z "$FLUTTER_DEVICES_OUTPUT" ]; then
-    FLUTTER_DEVICES_OUTPUT=$(flutter devices 2>/dev/null || true)
+# Helpers to resolve booted simulator/emulator targets only (never physical devices)
+FLUTTER_DEVICES_JSON=""
+get_flutter_devices_json() {
+  if [ -z "$FLUTTER_DEVICES_JSON" ]; then
+    FLUTTER_DEVICES_JSON=$(flutter devices --machine 2>/dev/null || true)
   fi
-  echo "$FLUTTER_DEVICES_OUTPUT"
+}
+
+select_emulator_device_id() {
+  local platform_kind="$1"
+  get_flutter_devices_json
+  python3 - "$platform_kind" "$FLUTTER_DEVICES_JSON" << 'EOF'
+import json
+import sys
+
+kind = sys.argv[1]
+raw = sys.argv[2]
+try:
+    devices = json.loads(raw)
+except Exception:
+    devices = []
+
+for d in devices:
+    if not isinstance(d, dict) or d.get('emulator') is not True:
+        continue
+    tp = str(d.get('targetPlatform', ''))
+    if kind == 'ios' and tp == 'ios':
+        print(d.get('id', ''))
+        sys.exit(0)
+    if kind == 'android' and tp.startswith('android'):
+        print(d.get('id', ''))
+        sys.exit(0)
+
+sys.exit(1)
+EOF
 }
 
 get_ios_device_id() {
   local id
-  id=$(get_flutter_devices | awk -F '•' '/•[[:space:]]*ios/ {gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); if (!found) found=$2} END {print found}')
+  id=$(select_emulator_device_id "ios") || {
+    echo "Error: No booted iOS simulator found." >&2
+    return 1
+  }
   if [ -z "$id" ]; then
-    id="1FDD0187-F9F7-49C6-8AA6-BF7AFE934E5F"
+    echo "Error: No booted iOS simulator found." >&2
+    return 1
   fi
   echo "$id"
 }
 
 get_android_device_id() {
   local id
-  id=$(get_flutter_devices | awk -F '•' '/•[[:space:]]*android/ {gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); if (!found) found=$2} END {print found}')
+  id=$(select_emulator_device_id "android") || {
+    echo "Error: No booted Android emulator found." >&2
+    return 1
+  }
   if [ -z "$id" ]; then
-    id="emulator-5554"
+    echo "Error: No booted Android emulator found." >&2
+    return 1
   fi
   echo "$id"
 }
@@ -196,16 +232,24 @@ fi
 
 for dev in "${RAW_DEVICES[@]}"; do
   dev_lower=$(echo "$dev" | tr '[:upper:]' '[:lower:]')
+  if [ "$dev_lower" = "ios" ] || [ "$dev_lower" = "android" ]; then
+    get_flutter_devices_json
+    break
+  fi
+done
+
+for dev in "${RAW_DEVICES[@]}"; do
+  dev_lower=$(echo "$dev" | tr '[:upper:]' '[:lower:]')
   case "$dev_lower" in
     ios)
-      dev_id=$(get_ios_device_id)
+      dev_id=$(get_ios_device_id) || exit 1
       if ! contains_device "$dev_id"; then
         RESOLVED_DEVICE_IDS+=("$dev_id")
         RESOLVED_DEVICE_LABELS+=("iOS")
       fi
       ;;
     android)
-      dev_id=$(get_android_device_id)
+      dev_id=$(get_android_device_id) || exit 1
       if ! contains_device "$dev_id"; then
         RESOLVED_DEVICE_IDS+=("$dev_id")
         RESOLVED_DEVICE_LABELS+=("Android")

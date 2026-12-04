@@ -52,7 +52,13 @@ abstract base class BaseDownloader {
   late final PersistentStorage _storage;
   late final Database database;
 
-  /// Set of tasks that are in `waitingToRetry` status
+  /// Optional test override for [handlesRetriesNatively]
+  bool? handlesRetriesNativelyForTesting;
+
+  /// Whether retries are managed natively instead of in Dart
+  bool get handlesRetriesNatively => handlesRetriesNativelyForTesting ?? false;
+
+  /// Set of tasks that are in `waitingToRetry` status (Desktop / non-native retries)
   final tasksWaitingToRetry = <Task>{};
 
   /// Completers used to check task completion in convenience functions
@@ -1004,7 +1010,9 @@ abstract base class BaseDownloader {
     // has retriesRemaining > 0: those are always sent here, and are
     // intercepted to hold the task and reschedule in the near future
     final task = update.task;
-    if (update.status == TaskStatus.failed && task.retriesRemaining > 0) {
+    if (!handlesRetriesNatively &&
+        update.status == TaskStatus.failed &&
+        task.retriesRemaining > 0) {
       _emitStatusUpdate(TaskStatusUpdate(task, TaskStatus.waitingToRetry));
       _emitProgressUpdate(TaskProgressUpdate(task, progressWaitingToRetry));
       task.decreaseRetriesRemaining();

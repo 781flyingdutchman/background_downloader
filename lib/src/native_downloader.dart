@@ -100,6 +100,9 @@ abstract base class NativeDownloader extends BaseDownloader {
     );
   }
 
+  @override
+  bool get handlesRetriesNatively => handlesRetriesNativelyForTesting ?? true;
+
   /// Initializes the background channel and starts listening for messages from
   /// the native side
   @override
@@ -406,10 +409,10 @@ abstract base class NativeDownloader extends BaseDownloader {
       allGroups,
     );
     final result =
-        await methodChannel.invokeMethod<List<dynamic>?>(
-          'allTasks',
-          allGroups ? null : group,
-        ) ??
+        await methodChannel.invokeMethod<List<dynamic>?>('allTasks', [
+          if (allGroups) null else group,
+          includeTasksWaitingToRetry,
+        ]) ??
         [];
     final tasks = await JsonProcessor().decodeTaskList(result);
     return [...retryAndPausedTasks, ...tasks];

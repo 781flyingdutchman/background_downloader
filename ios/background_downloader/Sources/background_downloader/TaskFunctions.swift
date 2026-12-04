@@ -535,7 +535,18 @@ func updateProgress(task: Task, totalBytesExpected: Int64, totalBytesDone: Int64
 /// Sends status update via the background channel to Dart, if requested
 /// If the task is finished, processes a final progressUpdate update and removes
 /// task from persistent storage
-func processStatusUpdate(task: Task, status: TaskStatus, taskException: TaskException? = nil, responseBody: String? = nil, responseHeaders: [AnyHashable:Any]? = nil, responseStatusCode: Int? = nil, mimeType: String? = nil, charSet: String? = nil) {
+func processStatusUpdate(
+    task: Task,
+    status: TaskStatus,
+    taskException: TaskException? = nil,
+    responseBody: String? = nil,
+    responseHeaders: [AnyHashable:Any]? = nil,
+    responseStatusCode: Int? = nil,
+    mimeType: String? = nil,
+    charSet: String? = nil,
+    retryResumeDataBase64: String = "",
+    suppressRetry: Bool = false
+) {
     // Intercept status updates resulting from re-enqueue requests, which
     // themselves are triggered by a change in WiFi requirement
     let intercepted = BDPlugin.propertyLock.withLock {
@@ -591,19 +602,34 @@ func processStatusUpdate(task: Task, status: TaskStatus, taskException: TaskExce
 
     // Normal status update
 
-    // Post update if task expects one, or if failed and retry is needed
-    let retryNeeded = status == TaskStatus.failed && task.retriesRemaining > 0
+    let retryNeeded = status == TaskStatus.failed && task.retriesRemaining > 0 && !suppressRetry
+    if retryNeeded {
+        let (effectiveNotifConfig, fallbackResume) = BDPlugin.propertyLock.withLock {
+            let notif = BDPlugin.notificationConfigJsonStrings.removeValue(forKey: task.taskId)
+            let localResume = BDPlugin.localResumeData.removeValue(forKey: task.taskId) ?? ""
+            let effectiveResume = !retryResumeDataBase64.isEmpty ? retryResumeDataBase64 : localResume
+            BDPlugin.progressInfo.removeValue(forKey: task.taskId)
+            BDPlugin.remainingBytesToDownload.removeValue(forKey: task.taskId)
+            BDPlugin.tasksWithModifications.removeValue(forKey: task.taskId)
+            BDPlugin.tasksWithContentLengthOverride.removeValue(forKey: task.taskId)
+            BDPlugin.responseBodyData.removeValue(forKey: task.taskId)
+            BDPlugin.taskIdsThatCanResume.remove(task.taskId)
+            BDPlugin.taskIdsProgrammaticallyCanceledAfterStart.remove(task.taskId)
+            return (notif, effectiveResume)
+        }
+        NativeRetry.scheduleRetry(
+            task: task,
+            notificationConfigJsonString: effectiveNotifConfig,
+            resumeDataAsBase64String: fallbackResume
+        )
+        return
+    }
     // if task is in final state, process a final progressUpdate
-    // A 'failed' progress update is only provided if
-    // a retry is not needed: if it is needed, a `waitingToRetry` progress update
-    // will be generated on the Dart side
     switch (status) {
         case .complete:
             processProgressUpdate(task: task, progress: 1.0)
         case .failed:
-            if !retryNeeded {
-                processProgressUpdate(task: task, progress: -1.0)
-            }
+            processProgressUpdate(task: task, progress: -1.0)
         case .canceled:
             processProgressUpdate(task: task, progress: -2.0)
         case .notFound:
@@ -633,7 +659,7 @@ func processStatusUpdate(task: Task, status: TaskStatus, taskException: TaskExce
     if let onNativeTaskStatusChange = BDPlugin.onNativeTaskStatusChange {
         onNativeTaskStatusChange(task, statusUpdate)
     }
-    if providesStatusUpdates(downloadTask: task) || retryNeeded {
+    if providesStatusUpdates(downloadTask: task) {
         let arg = statusUpdate.argList()
         let storeStatusLocally = {
             // store update locally as a merged task/status JSON string, without error info
@@ -660,8 +686,7 @@ func processStatusUpdate(task: Task, status: TaskStatus, taskException: TaskExce
             BDPlugin.taskIdsThatCanResume.remove(task.taskId)
             BDPlugin.taskIdsProgrammaticallyCanceledAfterStart.remove(task.taskId)
         }
-        // invoke onTaskFinished callback if needed (only on truly terminal states, not intermediate retries)
-        if task.options?.hasOnFinishedCallback() == true && !retryNeeded {
+        if task.options?.hasOnFinishedCallback() == true {
             UrlSessionDelegate.enterPendingBackgroundCallback()
             _Concurrency.Task {
                 defer { UrlSessionDelegate.leavePendingBackgroundCallback() }

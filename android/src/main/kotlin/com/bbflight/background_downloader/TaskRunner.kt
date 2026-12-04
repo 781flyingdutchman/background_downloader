@@ -164,7 +164,9 @@ open class TaskRunner(
             responseStatusCode: Int? = null,
             mimeType: String? = null,
             charSet: String? = null,
-            context: Context
+            context: Context,
+            notificationConfigJsonString: String? = null,
+            retryResumeData: ResumeData? = null
         ) {
             // Intercept status updates resulting from re-enqueue request, which
             // themselves are triggered by a change in WiFi requirement. Only an update that ends
@@ -276,9 +278,34 @@ open class TaskRunner(
                 return
             }
 
-            // A 'failed' progress update is only provided if
-            // a retry is not needed: if it is needed, a `waitingToRetry` progress update
-            // will be generated on the Dart side
+            // Intercept failed task with retries remaining and schedule native retry
+            if (retryNeeded) {
+                val workManager = WorkManager.getInstance(context)
+                val operation = workManager.cancelAllWorkByTag("taskId=${task.taskId}")
+                try {
+                    withContext(Dispatchers.IO) {
+                        operation.result.get()
+                    }
+                } catch (_: Throwable) {
+                    Log.w(
+                        BDPlugin.TAG,
+                        "Could not kill task wih id ${task.taskId} in operation: $operation"
+                    )
+                }
+                NativeStore.getInstance(context).deleteTask(task.taskId)
+                QueueService.cleanupTaskId(task.taskId)
+                val effectiveNotificationConfigJson =
+                    notificationConfigJsonString ?: BDPlugin.notificationConfigJsonStrings[task.taskId]
+                NativeRetry.scheduleRetry(
+                    context = context,
+                    task = task,
+                    notificationConfigJsonString = effectiveNotificationConfigJson,
+                    resumeData = retryResumeData,
+                    prefs = prefs
+                )
+                return
+            }
+
             var canSendStatusUpdate = true  // may become false for cancellations
             // if task is in final state, process a final progressUpdate
             when (modifiedStatus) {
@@ -286,7 +313,7 @@ open class TaskRunner(
                     task, 1.0, prefs, context = context
                 )
 
-                TaskStatus.failed -> if (!retryNeeded) processProgressUpdate(
+                TaskStatus.failed -> processProgressUpdate(
                     task, -1.0, prefs, context = context
                 )
 
@@ -337,8 +364,8 @@ open class TaskRunner(
                     charSet = null
                 )
 
-            // Post update if task expects one, or if failed and retry is needed
-            if (canSendStatusUpdate && (task.providesStatusUpdates() || retryNeeded)) {
+            // Post update if task expects one
+            if (canSendStatusUpdate && task.providesStatusUpdates()) {
                 val statusUpdateJson = bdJson.encodeToString<TaskStatusUpdate>(taskStatusUpdate)
                 val store = NativeStore.getInstance(context)
                 if (modifiedStatus.isFinalState()) {
@@ -399,7 +426,7 @@ open class TaskRunner(
                 }
                 NativeStore.getInstance(context).deleteTask(task.taskId)
                 QueueService.cleanupTaskId(task.taskId)
-                if (task.options?.hasOnFinishCallback() == true && !retryNeeded) {
+                if (task.options?.hasOnFinishCallback() == true) {
                     Callbacks.invokeOnTaskFinishedCallback(context, taskStatusUpdate)
                 }
             }
@@ -558,6 +585,7 @@ open class TaskRunner(
     var responseStatusCode: Int? = null
     private var mimeType: String? = null // derived from Content-Type header
     private var charSet: String? = null // derived from Content-Type header
+    protected var pendingRetryResumeData: ResumeData? = null
 
     // related to foreground tasks
     private var runInForegroundFileSize: Int = -1
@@ -606,7 +634,10 @@ open class TaskRunner(
                         responseBody = statusUpdate.responseBody,
                         responseHeaders = statusUpdate.responseHeaders,
                         responseStatusCode = statusUpdate.responseStatusCode,
-                        context = context.appContext
+                        context = context.appContext,
+                        notificationConfigJsonString = context.notificationConfigJsonString
+                            ?: BDPlugin.notificationConfigJsonStrings[task.taskId],
+                        retryResumeData = pendingRetryResumeData
                     )
                     if (!slotReleasedByCancel()) {
                         BDPlugin.ensureHoldingQueue(context.appContext)?.taskFinished(task)
@@ -672,7 +703,10 @@ open class TaskRunner(
                         responseStatusCode,
                         mimeType,
                         charSet,
-                        context.appContext
+                        context.appContext,
+                        notificationConfigJsonString = notificationConfigJsonString
+                            ?: BDPlugin.notificationConfigJsonStrings[task.taskId],
+                        retryResumeData = pendingRetryResumeData
                     )
                     if (finalStatus != TaskStatus.failed || task.retriesRemaining == 0) {
                         // update only if not failed, or no retries remaining

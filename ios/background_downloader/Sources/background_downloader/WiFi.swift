@@ -79,10 +79,12 @@ class WiFiQueue {
                     self.reEnqueuesDone()
                     return
                 }
+                let retryIds = NativeRetry.allTaskIds()
                 let candidates: [(URLSessionTask, Task)] = urlSessionTasks.compactMap { urlSessionTask in
                     guard (urlSessionTask is URLSessionDownloadTask || urlSessionTask is URLSessionUploadTask),
                           (urlSessionTask.state == .running || urlSessionTask.state == .suspended),
-                          let task = getTaskFrom(urlSessionTask: urlSessionTask) else {
+                          let task = getTaskFrom(urlSessionTask: urlSessionTask),
+                          !retryIds.contains(task.taskId) else {
                         return nil
                     }
                     return (urlSessionTask, task)

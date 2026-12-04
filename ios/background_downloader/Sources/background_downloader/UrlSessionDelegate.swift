@@ -41,6 +41,11 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         else {
             return (.continueLoading, nil)
         }
+        if !(await NativeRetry.handleDelayedTaskStart(urlSessionTask: task, task: bgdTask)) {
+            return (.cancel, nil)
+        }
+        let expectedAllowsCellular = !taskRequiresWiFi(task: bgdTask)
+        let wifiChanged = request.allowsCellularAccess != expectedAllowsCellular
         // check & process beforeTaskStartCallback and cancel the task if returned value is not nil
         if bgdTask.options?.hasBeforeStartCallback() == true {
             if let statusUpdate = await invokeBeforeTaskStartCallback(task: bgdTask) {
@@ -60,6 +65,11 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         // check & process onStartCallback and Auth options
         guard bgdTask.options?.hasOnStartCallback() == true || bgdTask.options?.auth != nil
         else {
+            if wifiChanged {
+                var updatedRequest = request
+                updatedRequest.allowsCellularAccess = expectedAllowsCellular
+                return (.useNewRequest, updatedRequest)
+            }
             return (.continueLoading, nil)
         }
         let (newTask, taskWasModified) = await getModifiedTask(task: bgdTask) // processes both onStart and onAuth
@@ -90,7 +100,7 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         }
         newRequest.httpMethod = request.httpMethod
         newRequest.httpBody = request.httpBody
-        newRequest.allowsCellularAccess = request.allowsCellularAccess
+        newRequest.allowsCellularAccess = !taskRequiresWiFi(task: newTask)
         return (URLSession.DelayedRequestDisposition.useNewRequest, newRequest)
     }
 
@@ -151,6 +161,11 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         if let uploader = multipartUploader {
             try? FileManager.default.removeItem(at: uploader.outputFileUrl())
         }
+        if BDPlugin.propertyLock.withLock({
+            BDPlugin.suppressedUrlSessionTaskIdentifiers.remove(task.taskIdentifier) != nil
+        }) {
+            return
+        }
         BDPlugin.removeTempUploadFile(taskId: bgdTask.taskId)
         if let hq = BDPlugin.currentHoldingQueue() {
             _Concurrency.Task {
@@ -182,18 +197,22 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
             // handle the error if this task wasn't programatically cancelled (in which
             // case the error has been handled already)
             if !taskWasProgramaticallyCanceledAfterStart {
+                NativeRetry.consumeFallbackIfNeeded(task: bgdTask)
                 // check if we have resume data, and if so, process it
                 let userInfo = (error! as NSError).userInfo
                 let resumeData = userInfo[NSURLSessionDownloadTaskResumeData] as? Data
-                let canResume = resumeData != nil && processResumeData(task: bgdTask, resumeData: resumeData!)
+                let errorCode = (error! as NSError).code
+                let willRetry = errorCode != NSURLErrorCancelled && bgdTask.retriesRemaining > 0 && logicalParentId(task: bgdTask) == nil
+                let canResume = resumeData != nil && !willRetry && processResumeData(task: bgdTask, resumeData: resumeData!)
+                let retryResumeBase64 = willRetry ? (resumeData?.base64EncodedString() ?? "") : ""
                 // check different error codes
-                if (error! as NSError).code == NSURLErrorTimedOut {
+                if errorCode == NSURLErrorTimedOut {
                     os_log("Task with id %@ timed out", log: log, type: .info, bgdTask.taskId)
-                    processStatusUpdate(task: bgdTask, status: .failed, taskException: TaskException(type: .connection, httpResponseCode: -1, description: error!.localizedDescription))
+                    processStatusUpdate(task: bgdTask, status: .failed, taskException: TaskException(type: .connection, httpResponseCode: -1, description: error!.localizedDescription), retryResumeDataBase64: retryResumeBase64)
                     // replace the 'running' notification, unless the task will be retried
                     notificationType = bgdTask.retriesRemaining > 0 ? nil : .error
                 }
-                else if (error! as NSError).code == NSURLErrorCancelled {
+                else if errorCode == NSURLErrorCancelled {
                     // cancelled with resumedata implies 'pause'
                     if canResume {
                         os_log("Paused task with id %@", log: log, type: .info, bgdTask.taskId)
@@ -219,7 +238,7 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                 }
                 else {
                     os_log("Error for taskId %@: %@", log: log, type: .error, bgdTask.taskId, error!.localizedDescription)
-                    processStatusUpdate(task: bgdTask, status: .failed, taskException: TaskException(type: .general, httpResponseCode: -1, description: error!.localizedDescription))
+                    processStatusUpdate(task: bgdTask, status: .failed, taskException: TaskException(type: .general, httpResponseCode: -1, description: error!.localizedDescription), retryResumeDataBase64: retryResumeBase64)
                     // replace the 'running' notification, unless the task will be retried
                     notificationType = bgdTask.retriesRemaining > 0 ? nil : .error
                 }
@@ -263,6 +282,7 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
             BDPlugin.progressInfo[task.taskId]
         })
         if progressInfo == nil {
+            NativeRetry.consumeFallbackIfNeeded(task: task)
             // first 'didWriteData' call, so send 'running' status update and show notification
             os_log("Starting/resuming taskId %@", log: log, type: .info, task.taskId)
             processStatusUpdate(task: task, status: TaskStatus.running)
@@ -368,6 +388,7 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
             return BDPlugin.progressInfo[taskId]
         })
         if progressInfo == nil {
+            NativeRetry.consumeFallbackIfNeeded(task: task)
             // first call to this method: send 'running' status update
             processStatusUpdate(task: task, status: TaskStatus.running)
             processProgressUpdate(task: task, progress: 0.0)
@@ -394,6 +415,7 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         else {
             os_log("Could not find task associated urlSessionTask %d, or did not get HttpResponse", log: log,  type: .info, downloadTask.taskIdentifier)
             return}
+        NativeRetry.consumeFallbackIfNeeded(task: task)
         let responseHeaders = response.allHeaderFields
         let taskId = task.taskId
         var (mimeType, charSet) = BDPlugin.propertyLock.withLock({
@@ -711,7 +733,10 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
     static func getAllTasks() async -> [Task] {
         UrlSessionDelegate.createUrlSession()
         guard let urlSessionTasks = await UrlSessionDelegate.urlSession?.allTasks else { return [] }
-        return urlSessionTasks.compactMap({ getTaskFrom(urlSessionTask: $0) })
+        let suppressedIds = BDPlugin.propertyLock.withLock { BDPlugin.suppressedUrlSessionTaskIdentifiers }
+        return urlSessionTasks
+            .filter { $0.state != .canceling && !suppressedIds.contains($0.taskIdentifier) }
+            .compactMap({ getTaskFrom(urlSessionTask: $0) })
     }
     
     /// Return the active task with this taskId, or nil

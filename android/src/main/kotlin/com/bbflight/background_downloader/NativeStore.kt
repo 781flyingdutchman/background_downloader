@@ -53,6 +53,7 @@ internal object NativeStoreNamespaces {
     const val RESUME_DATA = "resume_data"
     const val NOTIFICATION_TAPS = "notification_taps"
     const val LOGICAL_TASKS = "logical_tasks"
+    const val RETRY_TASKS = "retry_tasks"
 }
 
 internal interface KeyValueStore {
@@ -65,6 +66,13 @@ internal interface KeyValueStore {
     fun delete(namespace: String, key: String): Boolean
     fun clear(namespace: String)
     fun popAll(namespace: String): Map<String, String>
+    fun pop(namespace: String, key: String): String? = inTransaction {
+        val value = get(namespace, key)
+        if (value != null) {
+            delete(namespace, key)
+        }
+        value
+    }
     fun putAndDelete(
         putNamespace: String,
         putKey: String,
@@ -335,6 +343,30 @@ internal class SqliteNativeStore(context: Context) :
 
     override fun clear(namespace: String): Unit = synchronized(dbLock) {
         writableDatabase.delete(KV_TABLE_NAME, "$COL_KV_NAMESPACE = ?", arrayOf(namespace))
+    }
+
+    override fun pop(namespace: String, key: String): String? = synchronized(dbLock) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val payload = db.rawQuery(
+                "SELECT $COL_KV_PAYLOAD FROM $KV_TABLE_NAME WHERE $COL_KV_NAMESPACE = ? AND $COL_KV_KEY = ? LIMIT 1",
+                arrayOf(namespace, key)
+            ).use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+            if (payload != null) {
+                db.delete(
+                    KV_TABLE_NAME,
+                    "$COL_KV_NAMESPACE = ? AND $COL_KV_KEY = ?",
+                    arrayOf(namespace, key)
+                )
+            }
+            db.setTransactionSuccessful()
+            payload
+        } finally {
+            db.endTransaction()
+        }
     }
 
     override fun popAll(namespace: String): Map<String, String> = synchronized(dbLock) {

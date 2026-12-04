@@ -1196,6 +1196,15 @@ void main() {
     });
 
     test('resume() does not deadlock when task with allowPause: true is waitingToRetry and removes retry entry', () async {
+      FileDownloader().downloaderForTesting.handlesRetriesNativelyForTesting =
+          false;
+      addTearDown(
+        () =>
+            FileDownloader()
+                    .downloaderForTesting
+                    .handlesRetriesNativelyForTesting =
+                null,
+      );
       final task = DownloadTask(
         taskId: 'c1_retry_task',
         url: 'https://example.com/retry_deadlock.mp4',

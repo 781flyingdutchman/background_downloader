@@ -88,6 +88,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   var enqueueResult = true;
   MethodCall? lastEnqueueCall;
+  MethodCall? lastAllTasksCall;
   final updateNotificationCalls = <MethodCall>[];
 
   setUpAll(() {
@@ -118,7 +119,10 @@ void main() {
         ) as List).map((_) => enqueueResult).toList(),
         'reset' => 0,
         'platformVersion' => '34',
-        'allTasks' => <dynamic>[],
+        'allTasks' => () {
+          lastAllTasksCall = call;
+          return <dynamic>[];
+        }(),
         'taskForId' => null,
         'popResumeData' || 'popStatusUpdates' || 'popProgressUpdates' => '{}',
         _ => null,
@@ -130,6 +134,7 @@ void main() {
   setUp(() {
     enqueueResult = true;
     lastEnqueueCall = null;
+    lastAllTasksCall = null;
     updateNotificationCalls.clear();
     FileDownloader().destroy();
   });
@@ -162,6 +167,8 @@ void main() {
 
     test('failure on task with retries schedules retry via backoff', () async {
       final downloader = FileDownloader().downloaderForTesting;
+      downloader.handlesRetriesNativelyForTesting = false;
+      addTearDown(() => downloader.handlesRetriesNativelyForTesting = null);
       final statuses = <TaskStatus>[];
       final subscription = FileDownloader().updates.listen((update) {
         if (update is TaskStatusUpdate) statuses.add(update.status);
@@ -196,6 +203,8 @@ void main() {
           groupNotificationId: 'retry-group-notif',
         );
         final downloader = FileDownloader().downloaderForTesting;
+        downloader.handlesRetriesNativelyForTesting = false;
+        addTearDown(() => downloader.handlesRetriesNativelyForTesting = null);
         final statuses = <TaskStatus>[];
         final subscription = FileDownloader().updates.listen((update) {
           if (update is TaskStatusUpdate) statuses.add(update.status);
@@ -227,6 +236,42 @@ void main() {
             jsonDecode(args[1] as String) as Map<String, dynamic>;
         expect(sentConfig['groupNotificationId'], equals('retry-group-notif'));
         expect(args[2], equals(TaskStatus.canceled.index));
+        await subscription.cancel();
+      },
+    );
+
+    test(
+      'native mode passes waitingToRetry through and forwards allTasks filter',
+      () async {
+        final downloader = FileDownloader().downloaderForTesting;
+        expect(downloader.handlesRetriesNatively, isTrue);
+        final statuses = <TaskStatus>[];
+        final subscription = FileDownloader().updates.listen((update) {
+          if (update is TaskStatusUpdate) statuses.add(update.status);
+        });
+        final task = DownloadTask(
+          url: 'https://example.com/file.bin',
+          group: 'native-retry-group',
+          retries: 2,
+        );
+        downloader.processStatusUpdate(
+          TaskStatusUpdate(
+            task.copyWith(retriesRemaining: 1),
+            TaskStatus.waitingToRetry,
+          ),
+        );
+        await Future.delayed(const Duration(milliseconds: 50));
+        expect(statuses, equals([TaskStatus.waitingToRetry]));
+        expect(downloader.tasksWaitingToRetry, isEmpty);
+
+        await FileDownloader().allTasks(
+          group: 'native-retry-group',
+          includeTasksWaitingToRetry: false,
+        );
+        expect(
+          lastAllTasksCall?.arguments,
+          equals(['native-retry-group', false]),
+        );
         await subscription.cancel();
       },
     );

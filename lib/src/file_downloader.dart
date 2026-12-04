@@ -975,28 +975,32 @@ interface class FileDownloader {
               .where((record) => record.task.group.startsWith('$namespace.'))
               .toList(growable: false)
         : allDatabaseTasks;
-    // find missing enqueued/running tasks
-    final enqueuedOrRunningDatabaseTasks = databaseTasks
-        .where(
-          (record) => const [
+    // find missing enqueued, running, or natively-retried waitingToRetry tasks
+    final activeStatuses = _downloader.handlesRetriesNatively
+        ? const [
             TaskStatus.enqueued,
             TaskStatus.running,
-          ].contains(record.status),
-        )
+            TaskStatus.waitingToRetry,
+          ]
+        : const [TaskStatus.enqueued, TaskStatus.running];
+    final activeDatabaseTasks = databaseTasks
+        .where((record) => activeStatuses.contains(record.status))
         .map((record) => withoutNamespacedGroup(record.task))
         .toSet();
     final nativeTasks = Set<Task>.from(await allTasks(allGroups: true));
-    missingTasks.addAll(enqueuedOrRunningDatabaseTasks.difference(nativeTasks));
-    // find missing tasks waiting to retry
-    missingTasks.addAll(
-      databaseTasks
-          .where(
-            (record) =>
-                record.status == TaskStatus.waitingToRetry &&
-                !_downloader.tasksWaitingToRetry.contains(record.task),
-          )
-          .map((record) => withoutNamespacedGroup(record.task)),
-    );
+    missingTasks.addAll(activeDatabaseTasks.difference(nativeTasks));
+    if (!_downloader.handlesRetriesNatively) {
+      // find missing tasks waiting to retry in Dart (Desktop)
+      missingTasks.addAll(
+        databaseTasks
+            .where(
+              (record) =>
+                  record.status == TaskStatus.waitingToRetry &&
+                  !_downloader.tasksWaitingToRetry.contains(record.task),
+            )
+            .map((record) => withoutNamespacedGroup(record.task)),
+      );
+    }
     final successfullyEnqueued = <Task>[];
     final failedToEnqueue = <Task>[];
     var startTime = DateTime.now();

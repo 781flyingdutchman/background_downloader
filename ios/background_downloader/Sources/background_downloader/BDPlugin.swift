@@ -45,6 +45,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     static var taskIdsThatCanResume = Set<String>() // taskIds that can resume
     static var taskIdsProgrammaticallyCanceledBeforeStart = Set<String>() // skips completion processing for these tasks
     static var taskIdsProgrammaticallyCanceledAfterStart = Set<String>() // skips error handling for these tasks
+    static var suppressedUrlSessionTaskIdentifiers = Set<Int>() // skips completion & cleanup for superseded delayed URLSessionTasks
     static var tasksToReEnqueue = Set<Task>() // for when WiFi requirement changes
     static var notificationConfigJsonStrings = [String:String]() // by taskId
     static var localResumeData = [String : String]() // locally stored to enable notification resume
@@ -307,6 +308,9 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         }
         let hq = BDPlugin.currentHoldingQueue()
         if hq == nil {
+            if let decodedTask = taskFrom(jsonString: taskJsonString) {
+                _ = await NativeRetry.cancelRetry(taskId: decodedTask.taskId, emitCanceled: false)
+            }
             postResult(result: result, value: await doEnqueue(taskJsonString: taskJsonString, notificationConfigJsonString: notificationConfigJsonString, resumeDataAsBase64String: resumeDataAsBase64String))
         } else {
             // add entry for HoldingQueue, after checks
@@ -322,6 +326,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 postResult(result: result, value: false)
                 return
             }
+            _ = await NativeRetry.cancelRetry(taskId: task.taskId, emitCanceled: false)
             os_log("Enqueueing task with id %@ to the HoldingQueue", log: log, type: .info, task.taskId)
             await hq?.add(
                 item: EnqueueItem(
@@ -379,6 +384,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                         results.append(false)
                         continue
                     }
+                    _ = await NativeRetry.cancelRetry(taskId: task.taskId, emitCanceled: false)
                     let hq = BDPlugin.currentHoldingQueue()
                     if hq == nil {
                         // Enqueue directly using doEnqueue
@@ -687,12 +693,10 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     
     /// Post [TaskStatus.enqueued] only if this was not already done when adding the task to the [holdingQueue]
     func postEnqueuedStatusIfNotAlreadyDone(task: Task, notificationConfigJsonString: String?, skipEnqueuedStatusUpdate: Bool = false) async {
-        let isHeld: Bool
         if skipEnqueuedStatusUpdate {
-            isHeld = true
-        } else {
-            isHeld = await BDPlugin.currentHoldingQueue()?.isEnqueued(task.taskId) ?? false
+            return
         }
+        let isHeld = await BDPlugin.currentHoldingQueue()?.isEnqueued(task.taskId) ?? false
         if !isHeld {
             processStatusUpdate(task: task, status: TaskStatus.enqueued)
         }
@@ -706,10 +710,17 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     private func methodReset(call: FlutterMethodCall, result: @escaping FlutterResult) async {
         let group = call.arguments as! String
         var counter = await LogicalTaskManager.shared.reset(group: group)
+        counter += await NativeRetry.resetGroup(group)
         let hq = BDPlugin.currentHoldingQueue()
         counter += await hq?.cancelAllTasks(group: group) ?? 0
         let tasksToCancel = await UrlSessionDelegate.getAllUrlSessionTasks(group: group)
         for urlSessionTask in tasksToCancel {
+            let isSuppressed = BDPlugin.propertyLock.withLock {
+                BDPlugin.suppressedUrlSessionTaskIdentifiers.contains(urlSessionTask.taskIdentifier)
+            }
+            if isSuppressed {
+                continue
+            }
             if let task = getTaskFrom(urlSessionTask: urlSessionTask) {
                 BDPlugin.removeTempUploadFile(taskId: task.taskId)
                 if logicalParentId(task: task) == nil {
@@ -733,13 +744,29 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     
     /// Returns a list with all tasks in progress, as a list of JSON strings, optionally filtered by [group]
     private func methodAllTasks(call: FlutterMethodCall, result: @escaping FlutterResult) async {
-        let group = call.arguments as? String
+        let group: String?
+        let includeWaitingToRetry: Bool
+        if let args = call.arguments as? [Any] {
+            group = args.first as? String
+            includeWaitingToRetry = args.count > 1 ? (args[1] as? Bool ?? true) : true
+        } else {
+            group = call.arguments as? String
+            includeWaitingToRetry = true
+        }
         var seenTaskIds = Set<String>()
         var tasksAsListOfJsonStrings = [String]()
         for logicalJson in LogicalTaskManager.shared.allTasksJsonStrings(group: group) {
             if let task = taskFrom(jsonString: logicalJson),
                seenTaskIds.insert(task.taskId).inserted {
                 tasksAsListOfJsonStrings.append(logicalJson)
+            }
+        }
+        let retryTaskIds = NativeRetry.allTaskIds()
+        if includeWaitingToRetry {
+            for retryTask in NativeRetry.allTasks(group: group) where logicalParentId(task: retryTask) == nil {
+                if seenTaskIds.insert(retryTask.taskId).inserted, let json = jsonStringFor(task: retryTask) {
+                    tasksAsListOfJsonStrings.append(json)
+                }
             }
         }
         let hq = BDPlugin.currentHoldingQueue()
@@ -752,9 +779,11 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         }
         UrlSessionDelegate.createUrlSession()
         if let urlSessionTasks = await UrlSessionDelegate.urlSession?.allTasks {
-            for urlSessionTask in urlSessionTasks where urlSessionTask.state == .running || urlSessionTask.state == .suspended {
+            let suppressedIds = BDPlugin.propertyLock.withLock { BDPlugin.suppressedUrlSessionTaskIdentifiers }
+            for urlSessionTask in urlSessionTasks where (urlSessionTask.state == .running || urlSessionTask.state == .suspended) && !suppressedIds.contains(urlSessionTask.taskIdentifier) {
                 if let task = getTaskFrom(urlSessionTask: urlSessionTask),
                    logicalParentId(task: task) == nil,
+                   (includeWaitingToRetry || !retryTaskIds.contains(task.taskId)),
                    group == nil || task.group == group,
                    seenTaskIds.insert(task.taskId).inserted,
                    let json = jsonStringFor(task: task) {
@@ -786,16 +815,24 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             nonLogicalIds.append(id)
         }
         if !nonLogicalIds.isEmpty {
-            let hq = BDPlugin.currentHoldingQueue()
-            let taskIdsRemovedFromHoldingQueue = await hq?.cancelTasksWithIds(nonLogicalIds) ?? []
-            let taskIdsRemaining = nonLogicalIds.filter({ !taskIdsRemovedFromHoldingQueue.contains($0) })
-            let tasksToCancel = await UrlSessionDelegate.getAllUrlSessionTasks().filter({
-                guard let task = getTaskFrom(urlSessionTask: $0) else { return false }
-                return taskIdsRemaining.contains(task.taskId)
-            })
-            tasksToCancel.forEach({$0.cancel()})
-            // cancel all ParallelDownloadTasks (they would not have shown up in tasksToCancel)
-            taskIdsRemaining.forEach { ParallelDownloader.getDownload(for: $0)?.cancelTask() }
+            var remainingIds = [String]()
+            for id in nonLogicalIds {
+                if !(await NativeRetry.cancelRetry(taskId: id, emitCanceled: true)) {
+                    remainingIds.append(id)
+                }
+            }
+            if !remainingIds.isEmpty {
+                let hq = BDPlugin.currentHoldingQueue()
+                let taskIdsRemovedFromHoldingQueue = await hq?.cancelTasksWithIds(remainingIds) ?? []
+                let taskIdsRemaining = remainingIds.filter({ !taskIdsRemovedFromHoldingQueue.contains($0) })
+                let tasksToCancel = await UrlSessionDelegate.getAllUrlSessionTasks().filter({
+                    guard let task = getTaskFrom(urlSessionTask: $0) else { return false }
+                    return taskIdsRemaining.contains(task.taskId)
+                })
+                tasksToCancel.forEach({$0.cancel()})
+                // cancel all ParallelDownloadTasks (they would not have shown up in tasksToCancel)
+                taskIdsRemaining.forEach { ParallelDownloader.getDownload(for: $0)?.cancelTask() }
+            }
         }
         result(true)
     }
@@ -807,6 +844,12 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         let taskId = call.arguments as! String
         if let logicalJson = LogicalTaskManager.shared.taskJsonString(forId: taskId) {
             result(logicalJson)
+            return
+        }
+        if let retryTask = NativeRetry.taskForId(taskId),
+           logicalParentId(task: retryTask) == nil,
+           let json = jsonStringFor(task: retryTask) {
+            result(json)
             return
         }
         let hq = BDPlugin.currentHoldingQueue()
@@ -866,6 +909,9 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     func pauseSingleTask(taskId: String) async -> Bool {
         if LogicalTaskManager.shared.hasTask(taskId: taskId) {
             return await LogicalTaskManager.shared.pause(taskId: taskId)
+        }
+        if NativeRetry.has(taskId: taskId) {
+            return false
         }
         if await BDPlugin.currentHoldingQueue()?.pauseTask(taskId: taskId) == true {
             return true
