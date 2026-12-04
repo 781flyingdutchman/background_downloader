@@ -63,9 +63,10 @@ class const TransferProgressBar({
                       ? switch (status) {
                           .complete => '100%',
                           .canceled => null,
-                          _ => progress != null && progress >= 0.0
-                              ? '${(progress * 100).toStringAsFixed(0)}%'
-                              : null,
+                          _ =>
+                            progress != null && progress >= 0.0
+                                ? '${(progress * 100).toStringAsFixed(0)}%'
+                                : null,
                         }
                       : null;
                   final indicatorValue = switch (status) {
@@ -76,7 +77,8 @@ class const TransferProgressBar({
                     .enqueued || .running || .waitingToRetry =>
                       progress != null && progress >= 0.0 ? progress : null,
                   };
-                  final hasMetrics = speedText != null || percentageText != null;
+                  final hasMetrics =
+                      speedText != null || percentageText != null;
 
                   return Column(
                     mainAxisSize: MainAxisSize.min,

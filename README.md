@@ -2,7 +2,7 @@
 
 A robust, multi-platform background file transfer plugin for Flutter supporting background downloads, uploads, and data tasks across iOS, Android, MacOS, Windows, and Linux.
 
-Uses native `URLSession` on iOS, `WorkManager` (`TaskWorker`) / `JobScheduler` (`UIDTJobService`) on Android, and Dart isolates on desktop (macOS, Windows, Linux). On iOS and Android, transfers continue even when your app is in the background or terminated by the OS.
+Uses native `URLSession` on iOS, `WorkManager` (`TaskWorker`) / `JobScheduler` (`UIDTJobService`) on Android, and Dart isolates on desktop (macOS, Windows, Linux). On iOS and Android, transfers continue even when your app is in the background or terminated by the OS. Extensible for complex protocols (e.g. HLS) via `LogicalTask` and composable through [task chaining](doc/lifecycle.md#chaining--dependent-tasks-startaftertaskids).
 
 ---
 

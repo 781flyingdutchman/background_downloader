@@ -145,11 +145,7 @@ final class LogicalTaskCoordinator {
       await _persistRecord(current);
       emitStatusUpdate(TaskStatusUpdate(current.task, TaskStatus.running));
       updateNotification?.call(current.task, TaskStatus.running);
-      await _dispatchAndProcess(
-        current,
-        factory(),
-        LogicalTaskEventType.start,
-      );
+      await _dispatchAndProcess(current, factory(), LogicalTaskEventType.start);
     });
     return true;
   }

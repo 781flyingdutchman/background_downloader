@@ -1109,9 +1109,7 @@ void main() {
           await tester.pumpWidget(
             MaterialApp(
               home: MediaQuery(
-                data: const MediaQueryData(
-                  textScaler: TextScaler.linear(1.5),
-                ),
+                data: const MediaQueryData(textScaler: TextScaler.linear(1.5)),
                 child: Scaffold(
                   body: SizedBox(
                     width: width,
@@ -1144,8 +1142,10 @@ void main() {
           ),
         );
 
-        LinearProgressIndicator indicator() => tester
-            .widget<LinearProgressIndicator>(find.byType(LinearProgressIndicator));
+        LinearProgressIndicator indicator() =>
+            tester.widget<LinearProgressIndicator>(
+              find.byType(LinearProgressIndicator),
+            );
 
         // Enqueued without numeric progress is indeterminate (value == null)
         expect(transfer.status, equals(TaskStatus.enqueued));
@@ -1281,15 +1281,15 @@ void main() {
             .toList();
         expect(refreshCenters, hasLength(3));
         expect(find.byIcon(Icons.replay), findsNothing);
-        final notFoundX =
-            tester.getCenter(find.byIcon(Icons.refresh).at(0)).dx;
+        final notFoundX = tester.getCenter(find.byIcon(Icons.refresh).at(0)).dx;
         final failedX = tester.getCenter(find.byIcon(Icons.refresh).at(1)).dx;
-        final canceledX =
-            tester.getCenter(find.byIcon(Icons.refresh).at(2)).dx;
-        final pausedX =
-            tester.getCenter(find.byIcon(Icons.play_circle_outline)).dx;
-        final runningX =
-            tester.getCenter(find.byIcon(Icons.pause_circle_outline)).dx;
+        final canceledX = tester.getCenter(find.byIcon(Icons.refresh).at(2)).dx;
+        final pausedX = tester
+            .getCenter(find.byIcon(Icons.play_circle_outline))
+            .dx;
+        final runningX = tester
+            .getCenter(find.byIcon(Icons.pause_circle_outline))
+            .dx;
 
         expect(notFoundX, equals(checkX));
         expect(failedX, equals(checkX));

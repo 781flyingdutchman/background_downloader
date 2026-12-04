@@ -1,5 +1,11 @@
 ## 9.7.0
 
+Introduction of native SQLite backed storage improves reliability and made it possible to introduce new, complex features:
+* Logical tasks for building complex multi-step protocols on top of the downloader. Example protocol implementations now included through explicit import: HLS and MPEG-DASH
+* Optional callback task for running Dart code (unrelated to downloading or uploading) which is powerful if combined with
+  * Scheduled tasks, scheduled to run at an `earliestStartTime`
+  * Dependent/chained tasks, that won't run until `startAfterTaskIds` tasks have finished, potentially with a `TaskStatus` condition defined in `startAfterRequires`. These are great for running tasks in a specific order, with conditions (e.g. for a clean-up after all downloads succeeded)
+
 ### Added
 * **All:** Introduce **Logical Tasks** (`LogicalTask` & `LogicalTaskHandler`) — pure-Dart multi-step protocol extensions orchestrated by native/desktop engines, including headless background isolate wake-ups when suspended or killed on iOS and Android:
   * Unified lifecycle (`onStart`, `onSubTaskStatusUpdate`, `onSubTaskResumeData`, `onPause`, `onResume`, `onCancel`) with automatic `TaskStatus.enqueued` → `TaskStatus.running` transitions, per-task persisted JSON state, scratch working directories, weighted progress aggregation, and automatic native sub-task retries
