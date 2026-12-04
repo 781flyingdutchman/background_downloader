@@ -5,7 +5,7 @@
 A `LogicalTask` acts as a protocol-agnostic parent task:
 * **Dart owns protocol logic** via a registered `LogicalTaskHandler` (for example, fetching and parsing a manifest, choosing variants, scheduling child sub-tasks, and stitching or post-processing outputs).
 * **Native / Desktop owns execution** of all child sub-tasks (`DownloadTask`, `UploadTask`, `DataTask`, etc.), including background scheduling, `HoldingQueue` concurrency, automatic native retries with exponential backoff, weighted progress aggregation, system notifications, and relaunching a headless background Dart isolate if the app is suspended or killed on iOS or Android.
-* **Unified caller API**: Callers interact with a `LogicalTask` just like any other `Task`—through [`FileDownloader().transfers.start`](transfers.md), `FileDownloader().execute`, `FileDownloader().enqueue`, pause/resume/cancel, notifications, and database tracking.
+* **Unified caller API**: Callers interact with a `LogicalTask` just like any other `Task`—through [`FileDownloader().transfers.start`](transfers.md), `FileDownloader().enqueue`, pause/resume/cancel, notifications, and database tracking.
 
 ---
 
@@ -14,7 +14,7 @@ A `LogicalTask` acts as a protocol-agnostic parent task:
 `background_downloader` ships with built-in, opt-in HLS (`.m3u8`) support implemented on top of `LogicalTask`.
 
 > [!NOTE]
-> HLS support lives in a separate library entry point: `package:background_downloader/hls.dart`. Apps that only import `package:background_downloader/background_downloader.dart` pay **zero code-size cost** via Dart tree-shaking.
+> HLS support lives in a separate library entry point: `package:background_downloader/hls.dart`. Apps that only import `package:background_downloader/background_downloader.dart` will not have access to HLS.
 
 ### Complete HLS Download Example
 
@@ -103,7 +103,7 @@ Additional `HlsDownloadTask.create` options:
 `background_downloader` also ships with zero-dependency, opt-in MPEG-DASH (`.mpd`) support implemented on top of `LogicalTask`.
 
 > [!NOTE]
-> DASH support lives in a separate library entry point: `package:background_downloader/dash.dart`. Apps that do not import `dash.dart` pay **zero code-size cost** via Dart tree-shaking.
+> DASH support lives in a separate library entry point: `package:background_downloader/dash.dart`. Apps that do not import `dash.dart` will not have access to MPEG-DASH.
 
 ### Complete MPEG-DASH Download Example
 
@@ -343,4 +343,4 @@ To make background execution reliable:
    }
    ```
 5. **Respect background execution time budgets**: Individual handler callbacks run synchronously in background wake-ups (iOS imposes ~30 seconds per wake-up), so keep Dart work concise (parsing playlists, inspecting files, concatenating segments) and delegate all network I/O to child `Task`s.
-6. **Platform availability**: Supported on **iOS**, **Android**, **macOS**, **Windows**, and **Linux** (not implemented on Web). On desktop platforms, tasks run while the application process is active.
+6. **Platform availability**: Supported on **iOS**, **Android**, **macOS**, **Windows**, and **Linux**. On desktop platforms, tasks run while the application process is active.

@@ -18,5 +18,7 @@ void main() {
     // Verify buttons
     expect(find.text('Start (getOrStart)'), findsOneWidget);
     expect(find.text('start'), findsOneWidget);
+    expect(find.text('Download HLS Video (LogicalTask)'), findsOneWidget);
+    expect(find.text('Download'), findsOneWidget);
   });
 }

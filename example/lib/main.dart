@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:background_downloader/background_downloader.dart';
+import 'package:background_downloader/hls.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:logging/logging.dart';
 
@@ -29,6 +30,9 @@ class _MyAppState extends State<MyApp> {
   bool loadAndOpenInProgress = false;
   bool loadABunchInProgress = false;
   String batchProgressMessage = '';
+  late final Future<void> _downloaderReady;
+  bool hlsInProgress = false;
+  String hlsStatusMessage = '';
 
   @override
   void initState() {
@@ -109,7 +113,7 @@ class _MyAppState extends State<MyApp> {
     // Calling FileDownloader().start(autoCleanDatabase: true) enables persistent tracking,
     // automatically handles tasks completed while suspended, reschedules killed tasks,
     // and cleans up old completed records.
-    _initDownloaderAndResumeTransfers();
+    _downloaderReady = _initDownloaderAndResumeTransfers();
   }
 
   /// Initializes the downloader and picks up any transfers that are still in progress
@@ -123,10 +127,13 @@ class _MyAppState extends State<MyApp> {
   /// for any non-final tasks. This re-attaches a `Transfer` handle and automatically populates
   /// `FileDownloader().transfers.notifier` so your UI instantly reflects running transfers.
   Future<void> _initDownloaderAndResumeTransfers() async {
-    // 1. Start downloader with autoCleanDatabase: true
+    // 1. Register the built-in HLS LogicalTaskHandler before starting/resuming
+    await registerHlsLogicalTaskHandler();
+
+    // 2. Start downloader with autoCleanDatabase: true
     await FileDownloader().start(autoCleanDatabase: true);
 
-    // 2. Query persistent database for active tasks from previous sessions
+    // 3. Query persistent database for active tasks from previous sessions
     final records = await FileDownloader().database.allRecords();
     for (final record in records) {
       if (record.status.isNotFinalState) {
@@ -342,6 +349,89 @@ class _MyAppState extends State<MyApp> {
     }
   }
 
+  /// Downloads a public HLS (`.m3u8`) video stream using the built-in
+  /// [HlsDownloadTask] (`LogicalTask` for the `'hls'` protocol).
+  ///
+  /// Demonstrates:
+  /// - Importing `package:background_downloader/hls.dart` and registering the
+  ///   built-in handler via [registerHlsLogicalTaskHandler].
+  /// - Using [HlsDownloadTask.create] to download a multi-variant VOD master
+  ///   playlist (Big Buck Bunny, Blender Foundation open movie hosted by Mux),
+  ///   select a bitrate variant, download segments concurrently with weighted
+  ///   progress, and write a rewritten local `.m3u8` playlist.
+  /// - Tracking live progress and Pause/Resume controls in `Tracked Transfers`,
+  ///   while awaiting `transfer.file` for the local `.m3u8` output.
+  Future<void> processDownloadHls() async {
+    if (hlsInProgress) return;
+    setState(() {
+      hlsInProgress = true;
+      hlsStatusMessage = 'Downloading HLS playlist & segments...';
+    });
+
+    Transfer? transfer;
+    try {
+      await _downloaderReady;
+      await getPermission(PermissionType.notifications);
+      final task = HlsDownloadTask.create(
+        url: 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8',
+        filename: 'big_buck_bunny.m3u8',
+        directory: 'hls/big_buck_bunny',
+        variantSelection: HlsVariantSelection.lowestBandwidth,
+        maxConcurrentSegments: 4,
+        outputMode: HlsOutputMode.localPlaylist,
+        subTaskRetries: 2,
+        allowPause: true,
+        updates: Updates.statusAndProgress,
+        displayName: 'Big Buck Bunny (HLS)',
+      );
+
+      transfer = await FileDownloader().transfers.start(task);
+      final file = await transfer.file;
+
+      final outputFiles = await file.parent
+          .list()
+          .where((entity) => entity is File)
+          .cast<File>()
+          .toList();
+      final segmentFiles = outputFiles.where(
+        (f) => f.uri.pathSegments.last.startsWith('big_buck_bunny_seg_'),
+      );
+      var totalBytes = await file.length();
+      for (final seg in segmentFiles) {
+        totalBytes += await seg.length();
+      }
+      final segmentCount = segmentFiles.length;
+      final totalMb = (totalBytes / (1024 * 1024)).toStringAsFixed(1);
+
+      log.info(
+        'HLS download complete: ${file.path} '
+        '($segmentCount segments, $totalMb MB)',
+      );
+      if (mounted) {
+        setState(() {
+          hlsStatusMessage =
+              'Saved ${file.uri.pathSegments.last} + $segmentCount segments ($totalMb MB)';
+        });
+      }
+    } catch (e) {
+      log.warning('HLS download error: $e');
+      if (mounted) {
+        setState(() {
+          hlsStatusMessage = switch (transfer?.status) {
+            TaskStatus.canceled => '',
+            _ => 'HLS download failed: $e',
+          };
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          hlsInProgress = false;
+        });
+      }
+    }
+  }
+
   /// Process destination directory picker on mobile using UriDownloadTask and transfers.start.
   Future<void> processPickDirectory() async {
     final uri = await FileDownloader().uri.pickDirectory();
@@ -404,6 +494,7 @@ class _MyAppState extends State<MyApp> {
                 setState(() {
                   mainTransfer = null;
                   batchProgressMessage = '';
+                  hlsStatusMessage = '';
                 });
               },
             ),
@@ -607,7 +698,7 @@ class _MyAppState extends State<MyApp> {
               const SizedBox(height: 16),
 
               // ---------------------------------------------------------------
-              // SECTION 3: Other Transfer Flows (Load & Open, Batch, URI)
+              // SECTION 3: Other Transfer Flows (Load & Open, Batch, HLS, URI)
               // ---------------------------------------------------------------
               Card(
                 elevation: 1,
@@ -691,8 +782,33 @@ class _MyAppState extends State<MyApp> {
                               : const Text('Start 5'),
                         ),
                       ),
+                      const Divider(),
 
-                      // Workflow 3: URI Directory Picker (Mobile only)
+                      // Workflow 3: HLS Video Download (LogicalTask)
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text(
+                          'Download HLS Video (LogicalTask)',
+                          style: TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        subtitle: Text(
+                          hlsStatusMessage.isNotEmpty ? hlsStatusMessage : 'Downloads Big Buck Bunny (.m3u8) via HlsDownloadTask',
+                        ),
+                        trailing: ElevatedButton(
+                          onPressed: hlsInProgress ? null : processDownloadHls,
+                          child: hlsInProgress
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Text('Download'),
+                        ),
+                      ),
+
+                      // Workflow 4: URI Directory Picker (Mobile only)
                       if (onMobile) ...[
                         const Divider(),
                         ListTile(
@@ -756,6 +872,7 @@ class _MyAppState extends State<MyApp> {
                                   setState(() {
                                     mainTransfer = null;
                                     batchProgressMessage = '';
+                                    hlsStatusMessage = '';
                                   });
                                 },
                                 child: const Text('Clear All'),
