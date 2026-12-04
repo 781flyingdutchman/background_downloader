@@ -1,3 +1,30 @@
+## 9.7.0
+
+### Added
+* **All:** Introduce **Logical Tasks** (`LogicalTask` & `LogicalTaskHandler`) — pure-Dart multi-step protocol extensions orchestrated by native/desktop engines, including headless background isolate wake-ups when suspended or killed on iOS and Android:
+  * Unified lifecycle (`onStart`, `onSubTaskStatusUpdate`, `onSubTaskResumeData`, `onPause`, `onResume`, `onCancel`) with automatic `TaskStatus.enqueued` → `TaskStatus.running` transitions, per-task persisted JSON state, scratch working directories, weighted progress aggregation, and automatic native sub-task retries
+  * Opt-in **HLS (`.m3u8`)** support via `package:background_downloader/hls.dart` (`HlsDownloadTask`, `registerHlsLogicalTaskHandler`): VOD master/media playlists, variant selection, `#EXT-X-KEY`/`#EXT-X-MAP`/`#EXT-X-BYTERANGE`, and `localPlaylist`/`stitchSegments` output modes
+  * Opt-in **MPEG-DASH (`.mpd`)** support via `package:background_downloader/dash.dart` (`DashDownloadTask`, `registerDashLogicalTaskHandler`): `SegmentTemplate`/`SegmentTimeline`/`SegmentList`/`SegmentBase`, multi-track video+audio selection, and `localManifest`/`stitchSegments` output modes
+  * Opt-in **CallbackTask** support via `package:background_downloader/callback_task.dart` (`CallbackTask`, `registerCallbackLogicalTaskHandler`): run top-level `@pragma('vm:entry-point')` Dart functions now or at a scheduled time and return results via `TaskStatusUpdate.responseBody` / `transfer.result`
+* **All:** Add **Scheduled Tasks** via `TaskOptions.earliestStartTime` for best-effort "not before" deferred execution of `DownloadTask`, `UploadTask`, `DataTask`, `LogicalTask`, and `CallbackTask`:
+  * **Android:** Persisted in `NativeStore` and triggered by a `WorkManager` delayed `ScheduledTaskWorker` (survives app termination and reboots)
+  * **iOS:** Persisted in `NativeStore` and scheduled via `URLSessionTask.earliestBeginDate` (using a zero-byte canceled sentinel `URLSessionDownloadTask` for `LogicalTask` wake-ups)
+  * **Desktop:** Scheduled with an in-process Dart `Timer` while the app process is running
+  * Full integration with `allTasks`, `taskForId`, `cancel`, `reset`, `pause`/`resume`, and `HoldingQueue`
+* **Example:** Add live HLS (`HlsDownloadTask`) download workflow and 1-minute scheduled `CallbackTask` workflow to `example/lib/main.dart`
+
+### Changed
+* **Android, iOS:** Replace legacy `SharedPreferences`/`UserDefaults` task storage with a unified, WAL-mode **SQLite `NativeStore`** (with automatic one-time migration), significantly improving background execution reliability, crash resilience, and concurrency safety across persisted status/progress updates, resume data, temp upload files, `HoldingQueue`, `LogicalTask`s, retries, and scheduled tasks
+* **Android, iOS:** Refactor `HoldingQueue` onto persistent SQLite `NativeStore` storage and fix queue concurrency and lifecycle bugs
+* **Android, iOS:** Move task retry orchestration to native (`NativeRetry` backed by `WorkManager` on Android and `URLSessionTask.earliestBeginDate` on iOS) so retries survive app suspension and termination reliably
+* **Android, iOS:** Harden pre- and post-execution native callbacks (`beforeTaskStart`, `onTaskStart`, `onTaskFinished`, `onAuth`) for suspended and killed apps
+
+### Fixed
+* **All:** Prevent `TransferProgressBar` horizontal overflow and add `TransferListTile.contentPadding`
+
+### Docs
+* Add `doc/logical_tasks.md` covering `LogicalTask`, HLS, MPEG-DASH, and `CallbackTask`, and document `TaskOptions.earliestStartTime` platform behavior and limitations in `doc/lifecycle.md` and `doc/topic_index.md`
+
 ## 9.6.8
 
 ### Security

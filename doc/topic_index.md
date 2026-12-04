@@ -18,7 +18,7 @@ Use this index to find documentation for specific topics and keywords.
 *   **Cache directory**: [Configuration](CONFIG.md#android-when-to-use-the-cache-directory) - correct usage on Android
 *   **Cancel**: [Transfers](transfers.md#action-methods) and [Lifecycle](lifecycle.md#canceling-pausing-and-resuming-tasks) - canceling transfers and tasks
 *   **Callbacks**: [Database & Monitoring](database.md#option-2-using-callbacks) - using callbacks for status updates
-*   **CallbackTask**: [Logical Tasks (CallbackTask)](logical_tasks.md#6-scheduled--background-dart-callbacks-callbacktask) - running scheduled or background Dart callbacks via `LogicalTask`
+*   **CallbackTask**: [Logical Tasks (CallbackTask)](logical_tasks.md#3-running-scheduled--background-dart-callbacks-callbacktask) - running scheduled or background Dart callbacks via `LogicalTask`
 *   **Central monitoring**: [Database & Monitoring](database.md) - monitoring all tasks in one place
 *   **Cleanup**: [Database & Monitoring](database.md#automated-database-cleanup) - managing database size
 *   **Configuration**: [Configuration](CONFIG.md) - global settings
@@ -62,7 +62,7 @@ Use this index to find documentation for specific topics and keywords.
 *   **Listeners**: [Database & Monitoring](database.md#option-1-using-an-event-listener) - streaming status updates
 *   **Localization**: [Configuration](CONFIG.md#ios-localization) - translating notification buttons
 *   **LogicalTask**: [Logical Tasks (HLS & DASH)](logical_tasks.md) - pure-Dart multi-step protocol extensions
-*   **LogicalTaskHandler**: [Logical Tasks (HLS & DASH)](logical_tasks.md#3-building-a-custom-logicaltask-extension) - implementing custom protocol handlers
+*   **LogicalTaskHandler**: [Logical Tasks (HLS, DASH & CallbackTask)](logical_tasks.md#4-building-a-custom-logicaltask-extension) - implementing custom protocol handlers
 
 ## M
 *   **M3U8**: [Logical Tasks (HLS & DASH)](logical_tasks.md#1-downloading-hls-m3u8-streams) - opt-in HLS playlist downloading
@@ -89,7 +89,7 @@ Use this index to find documentation for specific topics and keywords.
 *   **Post**: [Parameters](parameters.md#post) - sending data with requests
 *   **Priority**: [Parameters](parameters.md#priority) - task priority and UIDT
 *   **Progress updates**: [Status & Progress Updates](status_updates.md) - how task status and progress is communicated
-*   **Protocol extensions**: [Logical Tasks (HLS & DASH)](logical_tasks.md#3-building-a-custom-logicaltask-extension) - custom Dart protocols with `LogicalTask`
+*   **Protocol extensions**: [Logical Tasks (HLS, DASH & CallbackTask)](logical_tasks.md#4-building-a-custom-logicaltask-extension) - custom Dart protocols with `LogicalTask`
 *   **Proxy**: [Configuration](CONFIG.md#http-proxy) - setting a network proxy
 
 ## Q
@@ -102,7 +102,7 @@ Use this index to find documentation for specific topics and keywords.
 
 ## S
 *   **Scoping / FileDownloader.scoped**: [Transfers](transfers.md#7-scoping-with-filedownloaderscoped) - isolated namespaces for packages and modules
-*   **Scheduled execution (`earliestStartTime`)**: [Lifecycle](lifecycle.md#scheduled-execution-earlieststarttime) and [CallbackTask](logical_tasks.md#6-scheduled--background-dart-callbacks-callbacktask) - deferring task execution until a specific date/time
+*   **Scheduled execution (`earliestStartTime`)**: [Lifecycle](lifecycle.md#scheduled-execution-earlieststarttime) and [CallbackTask](logical_tasks.md#3-running-scheduled--background-dart-callbacks-callbacktask) - deferring task execution until a specific date/time
 *   **Shared storage**: [File Storage & Locations](storage.md#shared-and-scoped-storage) - Photos, Downloads, etc.
 *   **Server suggested filename**: [Downloads](downloads.md#5-server-suggested-filenames) - using names from headers
 *   **Stall timeout**: [Transfers](transfers.md#9-network-aware-offline-resilience--stall-watchdog) - watchdog timeout for inactive transfers

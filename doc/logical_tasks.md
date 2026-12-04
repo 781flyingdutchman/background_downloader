@@ -164,7 +164,100 @@ Future<void> downloadDashVideo() async {
 
 ---
 
-## 3. Building a Custom `LogicalTask` Extension
+## 3. Running Scheduled & Background Dart Callbacks (`CallbackTask`)
+
+`background_downloader` also ships with a built-in, opt-in **`callback` protocol** implemented on top of `LogicalTask`. It lets you run a top-level or static Dart function immediately in the background or at/after a scheduled `earliestStartTime`—without creating any download or upload sub-tasks—and return results cleanly to your app.
+
+> [!NOTE]
+> `CallbackTask` lives in a separate library entry point: `package:background_downloader/callback_task.dart`. Apps that only import `package:background_downloader/background_downloader.dart` pay zero code-size cost via Dart tree-shaking.
+
+### Complete `CallbackTask` Example
+
+```dart
+import 'package:background_downloader/background_downloader.dart';
+import 'package:background_downloader/callback_task.dart';
+
+// 1. Define a top-level (or static) callback annotated with @pragma('vm:entry-point')
+@pragma('vm:entry-point')
+Future<TaskStatusUpdate?> runScheduledJob(LogicalTaskContext context) async {
+  final data = CallbackTask.dataOf(context);
+  final jobId = data['jobId'] as String? ?? 'unknown';
+
+  // Perform short-lived work (must finish within iOS ~30s background wake-up budget)
+  final summary = await performCleanup(jobId);
+
+  // Return null to complete with TaskStatus.complete, or return a final
+  // TaskStatusUpdate to pass responseBody / headers / statusCode back to the app.
+  return TaskStatusUpdate(
+    context.task,
+    TaskStatus.complete,
+    null,
+    summary,
+  );
+}
+
+Future<void> scheduleCallbackJob() async {
+  // 2. Register the built-in CallbackTask handler at startup.
+  //    Pass registerPlugins: true if your callback uses other Flutter plugins
+  //    when running in a background/headless isolate.
+  await registerCallbackLogicalTaskHandler(registerPlugins: true);
+
+  // 3. Activate database tracking (recommended for the Transfer API)
+  await FileDownloader().start(autoCleanDatabase: true);
+
+  // 4. Create and start (or enqueue) a CallbackTask
+  final task = CallbackTask.create(
+    callback: runScheduledJob,
+    earliestStartTime: DateTime.now().add(const Duration(minutes: 30)),
+    data: const {'jobId': 'cleanup-1'},
+    displayName: 'Scheduled Cleanup',
+    updates: Updates.statusAndProgress,
+  );
+
+  // Await completion directly without polling—even if the callback ran in a
+  // background isolate, responseBody is delivered back to the main app:
+  final transfer = await FileDownloader().transfers.start(task);
+  final result = await transfer.result;
+  print('Callback finished (${result.status}): ${result.responseBody}');
+}
+```
+
+You can also run a `CallbackTask` with `FileDownloader().enqueue(task)` (listening via `FileDownloader().updates` or group callbacks) or `FileDownloader().execute(task)`.
+
+### How the `'callback'` Protocol Works
+
+1. **`CallbackTask.create`** converts your `callback` function into a `CallbackHandle` raw handle via `PluginUtilities.getCallbackHandle` (requiring a top-level or static `@pragma('vm:entry-point')` function) and stores it alongside your optional JSON-encodable `data` map in `LogicalTask.protocolData` under `protocol: callbackProtocol` (`'callback'`). If `earliestStartTime` is supplied, it is stored in `TaskOptions.earliestStartTime`.
+2. **Enqueuing & Scheduling**: When enqueued, `TaskStatus.enqueued` is emitted immediately. If `earliestStartTime` is in the future, the task stays in `TaskStatus.enqueued` until the platform triggers it:
+   * **Android**: `WorkManager` `ScheduledTaskWorker` with `initialDelay` (survives app kills and reboots).
+   * **iOS**: A zero-byte sentinel `URLSessionDownloadTask` with `earliestBeginDate` that triggers `willBeginDelayedRequest` and is immediately canceled before transferring any bytes.
+   * **Desktop**: An in-process Dart `Timer` while the app process remains running.
+3. **Execution (`onStart`)**: Right before `CallbackLogicalTaskHandler.onStart(context)` resolves and invokes your `CallbackTaskFunction`, the engine emits `TaskStatus.running`.
+4. **Finalization**: Because no child sub-tasks are spawned, returning from your callback immediately finalizes the `LogicalTask`, emits progress `1.0` (on completion) and the final `TaskStatusUpdate` (including any `responseBody`, `responseHeaders`, `responseStatusCode`, or `exception`), updates any notification, and cleans up persisted state.
+
+### Return Value & Outcome Behavior
+
+| `CallbackTaskFunction` Return / Outcome | Resulting Parent `TaskStatus` | Notes |
+| :--- | :--- | :--- |
+| `null` | `TaskStatus.complete` | Emits progress `1.0` and completes cleanly |
+| Final `TaskStatusUpdate` (`complete`, `notFound`, `failed`, `canceled`) | Matches `update.status` | Preserves `responseBody`, `responseHeaders`, `responseStatusCode`, and `exception` |
+| Non-final `TaskStatusUpdate` (`enqueued`, `running`, `paused`, `waitingToRetry`) | `TaskStatus.failed` | Converted to a `TaskException` so the task never stalls in a non-final state |
+| Uncaught error or exception | `TaskStatus.failed` | Caught by the dispatcher and reported via `TaskException` |
+
+### `CallbackTask.create` Parameters & Helpers
+
+* **`callback`** *(required)*: Top-level or static `CallbackTaskFunction` (`Future<TaskStatusUpdate?> Function(LogicalTaskContext)`) marked `@pragma('vm:entry-point')`.
+* **`earliestStartTime`**: Optional `DateTime` deferred via `TaskOptions.earliestStartTime` (overrides `options?.earliestStartTime` if both are supplied).
+* **`data`**: Optional JSON-encodable `Map<String, dynamic>` passed to the callback; read it inside your callback with `CallbackTask.dataOf(context)` (or on an instance via `callbackTask.data`).
+* **Standard `Task` options**: Supports `options`, `metaData`, `displayName`, `group`, `updates`, `requiresWiFi`, `priority`, `notificationConfig`, `url`, `taskId`, `filename`, `directory`, and `baseDirectory`. `allowPause` is `false` because a running Dart callback cannot be paused mid-execution (you can still cancel a scheduled `CallbackTask` via `cancelTaskWithId` or `reset` before `earliestStartTime`).
+
+> [!IMPORTANT]
+> **Platform & background notes:**
+> * If your callback calls other Flutter plugins in a background isolate, pass `registerPlugins: true` to `registerCallbackLogicalTaskHandler` (and on iOS, set `BDPlugin.setPluginRegistrantCallback` in `AppDelegate.swift`).
+> * See [Scheduled Execution (`earliestStartTime`)](lifecycle.md#scheduled-execution-earlieststarttime) for iOS network-reachability, `resourceTimeout` (default 4 hours), ~30-second background wake-up budget, Android Doze, and Desktop running-app constraints.
+
+---
+
+## 4. Building a Custom `LogicalTask` Extension
 
 You can implement your own protocol handler by subclassing `LogicalTaskHandler`, exposing a top-level or static factory marked `@pragma('vm:entry-point')`, and registering it with `FileDownloader().registerLogicalTaskHandler`.
 
@@ -281,7 +374,7 @@ final mergedFile = await transfer.file;
 
 ---
 
-## 4. Core API & Behavior Reference
+## 5. Core API & Behavior Reference
 
 ### `LogicalTask`
 
@@ -329,14 +422,14 @@ Each handler callback returns a `LogicalTaskResponse` describing the next action
 
 ---
 
-## 5. Background & Killed-App Execution
+## 6. Background & Killed-App Execution
 
 When a sub-task finishes on iOS or Android while your app is killed or suspended, the native layer wakes up, launches a headless background Dart isolate if needed, invokes your registered `LogicalTaskHandlerFactory`, executes any returned commands, and updates notifications and persisted state.
 
 To make background execution reliable:
 1. **Mark factories with `@pragma('vm:entry-point')`**: Every `LogicalTaskHandlerFactory` passed to `registerLogicalTaskHandler` must be a top-level or static function annotated with `@pragma('vm:entry-point')` so AOT tree-shaking preserves it in release builds.
 2. **Keep handlers self-contained**: Do not depend on UI state or main-isolate singletons. Store all cross-step state in `context.state`, and resolve directories with `context.workingDirectory` / `context.filePath`.
-3. **Opt-in plugin registration (`registerPlugins`)**: By default (`registerPlugins: false`), the headless background engine only registers `background_downloader` for faster wake-up and lower memory usage. If your handler calls other Flutter plugins (e.g. `flutter_secure_storage`), pass `registerPlugins: true` to `registerLogicalTaskHandler`, `registerHlsLogicalTaskHandler`, or `registerDashLogicalTaskHandler`.
+3. **Opt-in plugin registration (`registerPlugins`)**: By default (`registerPlugins: false`), the headless background engine only registers `background_downloader` for faster wake-up and lower memory usage. If your handler calls other Flutter plugins (e.g. `flutter_secure_storage`), pass `registerPlugins: true` to `registerLogicalTaskHandler`, `registerHlsLogicalTaskHandler`, `registerDashLogicalTaskHandler`, or `registerCallbackLogicalTaskHandler`.
 4. **iOS `AppDelegate.swift` setup**: Forward `application(_:handleEventsForBackgroundURLSession:completionHandler:)` to `BDPlugin.handleEventsForBackgroundURLSession(identifier:completionHandler:)`. If you use `registerPlugins: true`, also register `BDPlugin.setPluginRegistrantCallback` (see [Lifecycle & Native Callbacks](lifecycle.md#authentication-and-pre--and-post-execution-callbacks)):
    ```swift
    BDPlugin.setPluginRegistrantCallback { registry in
@@ -345,53 +438,3 @@ To make background execution reliable:
    ```
 5. **Respect background execution time budgets**: Individual handler callbacks run synchronously in background wake-ups (iOS imposes ~30 seconds per wake-up), so keep Dart work concise (parsing playlists, inspecting files, concatenating segments) and delegate all network I/O to child `Task`s.
 6. **Platform availability**: Supported on **iOS**, **Android**, **macOS**, **Windows**, and **Linux**. On desktop platforms, tasks run while the application process is active.
-
----
-
-## 6. Scheduled & Background Dart Callbacks (`CallbackTask`)
-
-If you simply want to run a Dart function now or at a scheduled future time (for example, 30 minutes from now) using `LogicalTask`'s background wake-up infrastructure, `background_downloader` ships with an opt-in `CallbackTask` protocol.
-
-> [!NOTE]
-> `CallbackTask` lives in a separate library entry point: `package:background_downloader/callback_task.dart`. Apps that only import `package:background_downloader/background_downloader.dart` pay zero code-size cost.
-
-### Example
-
-```dart
-import 'package:background_downloader/background_downloader.dart';
-import 'package:background_downloader/callback_task.dart';
-
-@pragma('vm:entry-point')
-Future<TaskStatusUpdate?> runScheduledJob(LogicalTaskContext context) async {
-  final data = CallbackTask.dataOf(context);
-  // Perform short-lived work (must finish within iOS ~30s background wake-up budget)
-  final result = await doSomeWork(data['jobId'] as String?);
-
-  // Return null to complete with TaskStatus.complete, or return a final
-  // TaskStatusUpdate to supply a responseBody/status or fail explicitly.
-  return TaskStatusUpdate(
-    context.task,
-    TaskStatus.complete,
-    null,
-    result,
-  );
-}
-
-Future<void> scheduleJob() async {
-  // Pass registerPlugins: true if your callback uses other Flutter plugins
-  await registerCallbackLogicalTaskHandler(registerPlugins: true);
-
-  final task = CallbackTask.create(
-    callback: runScheduledJob,
-    earliestStartTime: DateTime.now().add(const Duration(minutes: 30)),
-    data: const {'jobId': 'cleanup-1'},
-  );
-  await FileDownloader().enqueue(task);
-}
-```
-
-### Lifecycle & Platform Notes
-
-* **Status progression**: A `CallbackTask` transitions `TaskStatus.enqueued` → `TaskStatus.running` (just before `callback` begins executing) → `TaskStatus.complete` (or `TaskStatus.failed` if `callback` throws, returns a non-final status, or fails).
-* **Return values**: Returning `null` completes the task with `TaskStatus.complete`. Returning a final `TaskStatusUpdate` (`complete`, `notFound`, `failed`, or `canceled`) completes/fails the task with that update. Returning a non-final status fails the task so it never stalls.
-* **Scheduled limitations**: See [Scheduled Execution (`earliestStartTime`)](lifecycle.md#scheduled-execution-earlieststarttime) for iOS (network reachability, `resourceTimeout`, ~30s wake-up budget) and Desktop (app must remain running) behavior.

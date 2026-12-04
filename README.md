@@ -50,7 +50,7 @@ print('Downloaded to: ${file.path}');
 - **Notification Tap Integration**: React directly to user notification taps per transfer via `transfer.notificationTapNotifier` or open downloaded files automatically with `tapOpensFile: true`.
 - **Scoping & Isolation**: Modularize downloads in plugins or sub-features with isolated namespaces using [`FileDownloader.scoped('my_feature')`](doc/transfers.md#7-scoping-with-filedownloaderscoped).
 - **Network Resilience**: Automatic offline holding and resume, plus configurable stall detection (`stallTimeout`).
-- **Extensible Logical Tasks (HLS & MPEG-DASH)**: Build multi-step background protocols purely in Dart via [`LogicalTask`](doc/logical_tasks.md), including opt-in HLS (`.m3u8`) and MPEG-DASH (`.mpd`) downloaders.
+- **Extensible Logical Tasks (HLS, MPEG-DASH & CallbackTask)**: Build multi-step background protocols purely in Dart via [`LogicalTask`](doc/logical_tasks.md), including opt-in HLS (`.m3u8`), MPEG-DASH (`.mpd`), and scheduled/background Dart callbacks ([`CallbackTask`](doc/logical_tasks.md#3-running-scheduled--background-dart-callbacks-callbacktask) with `TaskOptions.earliestStartTime`).
 
 See the **[Transfers Guide](doc/transfers.md)** for complete details and examples.
 
@@ -117,7 +117,7 @@ Check the **[Topic Index](doc/topic_index.md)** or specific guides:
 * **[Transfers & High-Level API](doc/transfers.md)**: `Transfer` handles, reactive notifiers, UI widgets, batches, and scoping.
 * **[Downloads](doc/downloads.md)**: Normal and parallel chunked downloads.
 * **[Uploads](doc/uploads.md)**: Multipart, binary, and multi-file uploads.
-* **[Logical Tasks (HLS & DASH)](doc/logical_tasks.md)**: Pure-Dart multi-step protocol extensions and opt-in HLS (`.m3u8`) & MPEG-DASH (`.mpd`) downloading.
+* **[Logical Tasks (HLS, DASH & CallbackTask)](doc/logical_tasks.md)**: Pure-Dart multi-step protocol extensions and opt-in HLS (`.m3u8`), MPEG-DASH (`.mpd`), and scheduled `CallbackTask` execution.
 * **[Notifications](doc/notifications.md)**: Native progress and completion notifications.
 * **[Database & Central Monitoring](doc/database.md)**: Event streams, callbacks, and persistent database tracking.
 * **[Status & Progress Updates](doc/status_updates.md)**: Status lifecycles and progress events.
