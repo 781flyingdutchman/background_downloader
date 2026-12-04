@@ -54,6 +54,7 @@ internal object NativeStoreNamespaces {
     const val NOTIFICATION_TAPS = "notification_taps"
     const val LOGICAL_TASKS = "logical_tasks"
     const val RETRY_TASKS = "retry_tasks"
+    const val SCHEDULED_TASKS = "scheduled_tasks"
 }
 
 internal interface KeyValueStore {

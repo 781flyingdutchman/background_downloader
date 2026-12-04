@@ -2056,7 +2056,7 @@ final class DataTask extends Task {
 /// [LogicalTaskHandler] for [protocol].
 ///
 /// Native/Desktop platforms treat a [LogicalTask] as a protocol-agnostic parent
-/// task: they route lifecycle events (`enqueue`, `pause`, `resume`, `cancel`,
+/// task: they route lifecycle events (`start`, `pause`, `resume`, `cancel`,
 /// sub-task updates) to the Dart handler, and execute the resulting
 /// sub-task commands in the background even when the app is suspended or killed.
 final class LogicalTask extends Task {

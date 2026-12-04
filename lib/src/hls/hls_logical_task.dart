@@ -9,6 +9,7 @@ import '../logical_task/logical_task_context.dart';
 import '../logical_task/logical_task_handler.dart';
 import '../logical_task/logical_task_models.dart';
 import '../models.dart';
+import '../options/task_options.dart';
 import '../task.dart';
 import '../utils.dart';
 import 'm3u8_parser.dart';
@@ -67,6 +68,7 @@ extension type const HlsDownloadTask(LogicalTask task) implements LogicalTask {
     String displayName = '',
     bool allowPause = true,
     int priority = 5,
+    TaskOptions? options,
     TaskNotificationConfig? notificationConfig,
     Duration? stallTimeout,
     HlsVariantSelection variantSelection = HlsVariantSelection.highestBandwidth,
@@ -91,6 +93,7 @@ extension type const HlsDownloadTask(LogicalTask task) implements LogicalTask {
          displayName: displayName,
          allowPause: allowPause,
          priority: priority,
+         options: options,
          notificationConfig: notificationConfig,
          stallTimeout: stallTimeout,
          protocolData: {
@@ -115,7 +118,7 @@ final class HlsLogicalTaskHandler extends LogicalTaskHandler {
   static const _manifestWeight = 0.03;
 
   @override
-  Future<LogicalTaskResponse> onEnqueue(LogicalTaskContext context) async {
+  Future<LogicalTaskResponse> onStart(LogicalTaskContext context) async {
     final task = context.task;
     if (!isValidHttpUrl(task.url)) {
       return LogicalTaskResponse.fail(

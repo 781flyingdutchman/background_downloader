@@ -126,7 +126,7 @@ final class LogicalTaskManager: @unchecked Sendable {
     static let shared = LogicalTaskManager()
 
     private static let logicalTasksSubdir = "background_downloader/logical_tasks"
-    private static let eventEnqueue = 0
+    private static let eventStart = 0
     private static let eventPause = 1
     private static let eventResume = 2
     private static let eventCancel = 3
@@ -231,9 +231,17 @@ final class LogicalTaskManager: @unchecked Sendable {
         }
     }
 
+    func hasHandler(for protocolName: String) -> Bool {
+        return handlerInfo(for: protocolName) != nil
+    }
+
     // MARK: - Public Lifecycle API
 
-    func enqueue(taskJsonString: String, notificationConfigJsonString: String?) async -> Bool {
+    func enqueue(
+        taskJsonString: String,
+        notificationConfigJsonString: String?,
+        skipEnqueuedStatusUpdate: Bool = false
+    ) async -> Bool {
         guard let task = taskFrom(jsonString: taskJsonString),
               let protocolName = task.protocolName,
               !protocolName.isEmpty
@@ -283,9 +291,11 @@ final class LogicalTaskManager: @unchecked Sendable {
             }
             processCanResume(task: task, taskCanResume: true)
         }
-        processStatusUpdate(task: task, status: .enqueued)
-        await registerEnqueue(task: task, notificationConfigJsonString: notificationConfigJsonString, success: true)
-        updateLogicalNotification(task: task, status: .enqueued, notificationConfigJsonString: notificationConfigJsonString)
+        if !skipEnqueuedStatusUpdate {
+            processStatusUpdate(task: task, status: .enqueued)
+            await registerEnqueue(task: task, notificationConfigJsonString: notificationConfigJsonString, success: true)
+            updateLogicalNotification(task: task, status: .enqueued, notificationConfigJsonString: notificationConfigJsonString)
+        }
 
         await submitAndWait(taskId: task.taskId) { [weak self] in
             guard let self else { return }
@@ -294,7 +304,16 @@ final class LogicalTaskManager: @unchecked Sendable {
             guard let current = self.getOrLoadRecord(taskId: task.taskId),
                   !isFinalState(status: current.status)
             else { return }
-            await self.dispatchAndProcess(record: current, eventType: Self.eventEnqueue)
+            let currentTask = current.decodedTask() ?? task
+            current.status = .running
+            _ = self.persistRecord(current)
+            processStatusUpdate(task: currentTask, status: .running)
+            updateLogicalNotification(
+                task: currentTask,
+                status: .running,
+                notificationConfigJsonString: current.notificationConfigJsonString
+            )
+            await self.dispatchAndProcess(record: current, eventType: Self.eventStart)
         }
         return true
     }
@@ -677,7 +696,7 @@ final class LogicalTaskManager: @unchecked Sendable {
             registerPlugins: info.registerPlugins
         ) else {
             os_log("No response from LogicalTaskHandler for %@ (event %d)", log: log, type: .error, record.taskId, eventType)
-            if eventType == Self.eventEnqueue, let parentTask = record.decodedTask() {
+            if eventType == Self.eventStart, let parentTask = record.decodedTask() {
                 await finalizeRecord(
                     record,
                     statusUpdate: TaskStatusUpdate(
@@ -686,7 +705,7 @@ final class LogicalTaskManager: @unchecked Sendable {
                         exception: TaskException(
                             type: .general,
                             httpResponseCode: -1,
-                            description: "LogicalTaskHandler failed to respond on enqueue"
+                            description: "LogicalTaskHandler failed to respond on start"
                         )
                     ),
                     emitProgressSentinel: true
@@ -883,6 +902,7 @@ final class LogicalTaskManager: @unchecked Sendable {
             ?? (response["status"] as? NSNumber)?.intValue
 
         if let statusOrdinal, let targetStatus = TaskStatus(rawValue: statusOrdinal) {
+            let previousStatus = record.status
             record.status = targetStatus
             let statusUpdate = buildStatusUpdate(
                 parentTask: parentTask,
@@ -899,21 +919,23 @@ final class LogicalTaskManager: @unchecked Sendable {
                 return
             } else {
                 _ = persistRecord(record)
-                processStatusUpdate(
-                    task: parentTask,
-                    status: targetStatus,
-                    taskException: statusUpdate.exception,
-                    responseBody: statusUpdate.responseBody,
-                    responseHeaders: statusUpdate.responseHeaders,
-                    responseStatusCode: statusUpdate.responseStatusCode,
-                    mimeType: statusUpdate.mimeType,
-                    charSet: statusUpdate.charSet
-                )
-                updateLogicalNotification(
-                    task: parentTask,
-                    status: targetStatus,
-                    notificationConfigJsonString: record.notificationConfigJsonString
-                )
+                if !(targetStatus == .running && previousStatus == .running && statusUpdateDict == nil) {
+                    processStatusUpdate(
+                        task: parentTask,
+                        status: targetStatus,
+                        taskException: statusUpdate.exception,
+                        responseBody: statusUpdate.responseBody,
+                        responseHeaders: statusUpdate.responseHeaders,
+                        responseStatusCode: statusUpdate.responseStatusCode,
+                        mimeType: statusUpdate.mimeType,
+                        charSet: statusUpdate.charSet
+                    )
+                    updateLogicalNotification(
+                        task: parentTask,
+                        status: targetStatus,
+                        notificationConfigJsonString: record.notificationConfigJsonString
+                    )
+                }
                 return
             }
         }

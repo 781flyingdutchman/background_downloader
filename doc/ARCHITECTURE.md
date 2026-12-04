@@ -117,7 +117,7 @@ Parallel downloads (chunked downloads) are implemented differently per platform 
 `LogicalTask` enables pure-Dart multi-step protocol extensions without native protocol code:
 
 *   **Dart**: `LogicalTask`, `LogicalTaskHandler`, `LogicalTaskContext`, `LogicalTaskResponse`, and `LogicalSubTaskRequest`.
-*   **Android**: `LogicalTaskManager.kt` persists per-task JSON state, routes lifecycle events (`enqueue`, `pause`, `resume`, `cancel`, sub-task completions/resume data) to the registered Dart `@pragma('vm:entry-point')` factory (spawning a headless background FlutterEngine when killed), runs sub-tasks with native retries and weighted progress aggregation, and updates notifications.
+*   **Android**: `LogicalTaskManager.kt` persists per-task JSON state, routes lifecycle events (`start`, `pause`, `resume`, `cancel`, sub-task completions/resume data) to the registered Dart `@pragma('vm:entry-point')` factory (spawning a headless background FlutterEngine when killed), runs sub-tasks with native retries and weighted progress aggregation, and updates notifications.
 *   **iOS**: `LogicalTaskManager.swift` provides the matching background `URLSession` coordinator, state persistence, weighted progress aggregation, and headless background FlutterEngine invocation.
 *   **Desktop**: `LogicalTaskCoordinator` runs the same coordinator state machine directly in Dart alongside `DesktopDownloader`.
 

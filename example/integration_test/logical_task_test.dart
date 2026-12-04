@@ -20,7 +20,7 @@ LogicalTaskHandler _twoPhaseTestHandlerFactory() => _TwoPhaseTestHandler();
 
 final class _TwoPhaseTestHandler extends LogicalTaskHandler {
   @override
-  Future<LogicalTaskResponse> onEnqueue(LogicalTaskContext context) async {
+  Future<LogicalTaskResponse> onStart(LogicalTaskContext context) async {
     final data = context.task.protocolData;
     final url1 = data['url1'] as String;
     final subTaskRetries = (data['subTaskRetries'] as num?)?.toInt() ?? 0;

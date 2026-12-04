@@ -23,8 +23,10 @@ final _log = Logger('LogicalTaskHandler');
 /// [LogicalTaskContext.filePath] instead of app singletons or plugins (unless
 /// `registerPlugins: true` was passed during registration).
 abstract class LogicalTaskHandler {
-  /// Called when a [LogicalTask] for this protocol is enqueued.
-  Future<LogicalTaskResponse> onEnqueue(LogicalTaskContext context);
+  /// Called when a [LogicalTask] for this protocol begins executing,
+  /// immediately after [TaskStatus.running] has been emitted (which may occur
+  /// after [TaskOptions.earliestStartTime] or after [TaskStatus.enqueued]).
+  Future<LogicalTaskResponse> onStart(LogicalTaskContext context);
 
   /// Called when a child sub-task reaches a final state (`complete`,
   /// `failed`, `canceled`, `notFound`) or `paused`.
@@ -103,7 +105,7 @@ Future<LogicalTaskResponse> dispatchLogicalTaskEvent(
       await context.workingDirectory.create(recursive: true);
     }
     final response = await switch (event.eventType) {
-      .enqueue => handler.onEnqueue(context),
+      .start => handler.onStart(context),
       .pause => handler.onPause(context),
       .resume => handler.onResume(context),
       .cancel => handler.onCancel(context),

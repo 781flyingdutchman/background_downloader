@@ -14,7 +14,7 @@ LogicalTaskHandler _throwingHandlerFactory() => _ThrowingTestHandler();
 
 final class _TwoPhaseTestHandler extends LogicalTaskHandler {
   @override
-  Future<LogicalTaskResponse> onEnqueue(LogicalTaskContext context) async {
+  Future<LogicalTaskResponse> onStart(LogicalTaskContext context) async {
     context.state['phase'] = 1;
     context.state['statusUpdatesSeen'] = 0;
     final sub1 = DownloadTask(
@@ -77,7 +77,7 @@ final class _TwoPhaseTestHandler extends LogicalTaskHandler {
 
 final class _ThrowingTestHandler extends LogicalTaskHandler {
   @override
-  Future<LogicalTaskResponse> onEnqueue(LogicalTaskContext context) async =>
+  Future<LogicalTaskResponse> onStart(LogicalTaskContext context) async =>
       LogicalTaskResponse(
         tasksToEnqueue: [
           LogicalSubTaskRequest(
@@ -158,7 +158,7 @@ void main() {
       );
       final eventJson = {
         'protocol': 'p',
-        'eventType': LogicalTaskEventType.enqueue.index,
+        'eventType': LogicalTaskEventType.start.index,
         'logicalTask': jsonEncode(task.toJson()),
         'state': {'step': 1},
         'activeSubTaskIds': ['sub-a'],

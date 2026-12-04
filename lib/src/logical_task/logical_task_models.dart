@@ -15,7 +15,7 @@ typedef LogicalTaskHandlerFactory = LogicalTaskHandler Function();
 /// The lifecycle event type sent from the platform runner to a
 /// [LogicalTaskHandler].
 enum LogicalTaskEventType {
-  enqueue,
+  start,
   pause,
   resume,
   cancel,
@@ -211,6 +211,29 @@ final class const LogicalTaskResponse({
   /// Optional error reported when the handler throws an uncaught exception.
   final TaskException? error,
 }) {
+  /// Convenience factory for completing the parent [LogicalTask] cleanly.
+  factory LogicalTaskResponse.complete(
+    LogicalTask task, {
+    String? responseBody,
+    Map<String, String>? responseHeaders,
+    int? responseStatusCode,
+    String? mimeType,
+    String? charSet,
+    bool cancelAllSubTasks = false,
+  }) => LogicalTaskResponse(
+    cancelAllSubTasks: cancelAllSubTasks,
+    statusUpdate: TaskStatusUpdate(
+      task,
+      TaskStatus.complete,
+      null,
+      responseBody,
+      responseHeaders,
+      responseStatusCode,
+      mimeType,
+      charSet,
+    ),
+  );
+
   /// Convenience factory for failing the parent [LogicalTask] cleanly.
   factory LogicalTaskResponse.fail(
     LogicalTask task,

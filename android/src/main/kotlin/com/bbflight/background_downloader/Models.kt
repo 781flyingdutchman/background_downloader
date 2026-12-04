@@ -86,7 +86,8 @@ class TaskOptions(
     private val onTaskStartRawHandle: Long? = null,
     private val onTaskFinishedRawHandle: Long? = null,
     var auth: Auth? = null,
-    val subTaskOptions: SubTaskOptions? = null
+    val subTaskOptions: SubTaskOptions? = null,
+    val earliestStartTime: Long? = null
 ) {
 
     fun hasBeforeStartCallback(): Boolean = beforeTaskStartRawHandle != null
@@ -101,7 +102,8 @@ class TaskOptions(
             onTaskStartRawHandle = onTaskStartRawHandle,
             onTaskFinishedRawHandle = onTaskFinishedRawHandle,
             auth = auth,
-            subTaskOptions = subTaskOptions
+            subTaskOptions = subTaskOptions,
+            earliestStartTime = earliestStartTime
         )
 }
 

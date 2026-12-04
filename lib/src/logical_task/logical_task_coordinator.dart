@@ -98,7 +98,10 @@ final class LogicalTaskCoordinator {
   LogicalTask? taskForId(String taskId) => _records[taskId]?.task;
 
   /// Enqueues [task] if a handler is registered for [task.protocol].
-  Future<bool> enqueue(LogicalTask task) async {
+  Future<bool> enqueue(
+    LogicalTask task, {
+    bool skipEnqueuedStatusUpdate = false,
+  }) async {
     final factory = _factories[task.protocol];
     if (factory == null) {
       _log.warning(
@@ -125,8 +128,10 @@ final class LogicalTaskCoordinator {
     );
     _records[task.taskId] = record;
     await _persistRecord(record);
-    emitStatusUpdate(TaskStatusUpdate(task, TaskStatus.enqueued));
-    updateNotification?.call(task, TaskStatus.enqueued);
+    if (!skipEnqueuedStatusUpdate) {
+      emitStatusUpdate(TaskStatusUpdate(task, TaskStatus.enqueued));
+      updateNotification?.call(task, TaskStatus.enqueued);
+    }
     if (task.allowPause) {
       emitCanResume(task, true);
     }
@@ -136,10 +141,14 @@ final class LogicalTaskCoordinator {
       if (current == null || current.status.isFinalState) {
         return;
       }
+      current.status = TaskStatus.running;
+      await _persistRecord(current);
+      emitStatusUpdate(TaskStatusUpdate(current.task, TaskStatus.running));
+      updateNotification?.call(current.task, TaskStatus.running);
       await _dispatchAndProcess(
         current,
         factory(),
-        LogicalTaskEventType.enqueue,
+        LogicalTaskEventType.start,
       );
     });
     return true;
@@ -632,6 +641,7 @@ final class LogicalTaskCoordinator {
 
     final targetStatus = response.statusUpdate?.status ?? response.status;
     if (targetStatus != null) {
+      final previousStatus = record.status;
       final statusUpdate =
           response.statusUpdate ?? TaskStatusUpdate(record.task, targetStatus);
       record.status = targetStatus;
@@ -643,16 +653,23 @@ final class LogicalTaskCoordinator {
         );
         return;
       } else {
+        final shouldEmitStatus =
+            !(targetStatus == TaskStatus.running &&
+                previousStatus == TaskStatus.running &&
+                response.statusUpdate == null);
         if (targetStatus == TaskStatus.paused) {
           emitProgressUpdate(TaskProgressUpdate(record.task, progressPaused));
         } else if (targetStatus == TaskStatus.running &&
-            response.progress == null) {
+            response.progress == null &&
+            shouldEmitStatus) {
           emitProgressUpdate(
             TaskProgressUpdate(record.task, record.baseProgress),
           );
         }
-        emitStatusUpdate(statusUpdate);
-        updateNotification?.call(record.task, targetStatus);
+        if (shouldEmitStatus) {
+          emitStatusUpdate(statusUpdate);
+          updateNotification?.call(record.task, targetStatus);
+        }
       }
     }
 

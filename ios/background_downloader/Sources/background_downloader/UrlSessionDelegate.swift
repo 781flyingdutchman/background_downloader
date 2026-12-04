@@ -37,11 +37,18 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
     
     /// Called before the task starts, and may continue, cancel or modify the original request, based on native callbacks in the [TaskOptions] of the task
     public func urlSession(_ session: URLSession, task: URLSessionTask, willBeginDelayedRequest request: URLRequest) async -> (URLSession.DelayedRequestDisposition, URLRequest?) {
+        if NativeScheduled.logicalSentinelTaskId(from: task.taskDescription) != nil {
+            await NativeScheduled.handleLogicalSentinelWake(urlSessionTask: task)
+            return (.cancel, nil)
+        }
         guard let bgdTask = getTaskFrom(urlSessionTask: task)
         else {
             return (.continueLoading, nil)
         }
         if !(await NativeRetry.handleDelayedTaskStart(urlSessionTask: task, task: bgdTask)) {
+            return (.cancel, nil)
+        }
+        if !(await NativeScheduled.handleDelayedTaskStart(urlSessionTask: task, task: bgdTask)) {
             return (.cancel, nil)
         }
         let expectedAllowsCellular = !taskRequiresWiFi(task: bgdTask)
@@ -151,6 +158,10 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         task: URLSessionTask,
         didCompleteWithError error: Error?
     ) {
+        if NativeScheduled.logicalSentinelTaskId(from: task.taskDescription) != nil {
+            NativeScheduled.handleLogicalSentinelCompleted(urlSessionTask: task, error: error)
+            return
+        }
         guard let bgdTask = getTaskFrom(urlSessionTask: task) else { // refers to "our" task, not a URLSessionTask
             os_log("Could not find task related to urlSessionTask %d", log: log, type: .error, task.taskIdentifier)
             return
@@ -198,6 +209,7 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
             // case the error has been handled already)
             if !taskWasProgramaticallyCanceledAfterStart {
                 NativeRetry.consumeFallbackIfNeeded(task: bgdTask)
+                NativeScheduled.consumeFallbackIfNeeded(task: bgdTask)
                 // check if we have resume data, and if so, process it
                 let userInfo = (error! as NSError).userInfo
                 let resumeData = userInfo[NSURLSessionDownloadTaskResumeData] as? Data
@@ -283,6 +295,7 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         })
         if progressInfo == nil {
             NativeRetry.consumeFallbackIfNeeded(task: task)
+            NativeScheduled.consumeFallbackIfNeeded(task: task)
             // first 'didWriteData' call, so send 'running' status update and show notification
             os_log("Starting/resuming taskId %@", log: log, type: .info, task.taskId)
             processStatusUpdate(task: task, status: TaskStatus.running)
@@ -389,6 +402,7 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         })
         if progressInfo == nil {
             NativeRetry.consumeFallbackIfNeeded(task: task)
+            NativeScheduled.consumeFallbackIfNeeded(task: task)
             // first call to this method: send 'running' status update
             processStatusUpdate(task: task, status: TaskStatus.running)
             processProgressUpdate(task: task, progress: 0.0)
@@ -416,6 +430,7 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
             os_log("Could not find task associated urlSessionTask %d, or did not get HttpResponse", log: log,  type: .info, downloadTask.taskIdentifier)
             return}
         NativeRetry.consumeFallbackIfNeeded(task: task)
+        NativeScheduled.consumeFallbackIfNeeded(task: task)
         let responseHeaders = response.allHeaderFields
         let taskId = task.taskId
         var (mimeType, charSet) = BDPlugin.propertyLock.withLock({

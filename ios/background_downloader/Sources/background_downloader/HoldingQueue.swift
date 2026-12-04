@@ -442,10 +442,11 @@ actor HoldingQueue {
             return
         }
         let retryIds = NativeRetry.allTaskIds()
+        let scheduledIds = NativeScheduled.allTaskIds()
         let sessionTasks: [Task] = urlSessionTasks
             .filter { $0.state != .completed }
             .compactMap { getTaskFrom(urlSessionTask: $0) }
-            .filter { !retryIds.contains($0.taskId) }
+            .filter { !retryIds.contains($0.taskId) && !scheduledIds.contains($0.taskId) }
         var seenIds = Set<String>()
         taskIdsHoldingSlot.removeAll()
         concurrent = 0

@@ -416,7 +416,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
          * underlying network, so VPNs running over Wi-Fi are allowed while VPNs over cellular
          * still do not satisfy the request
          */
-        private fun wifiNetworkRequest(): NetworkRequest =
+        internal fun wifiNetworkRequest(): NetworkRequest =
             NetworkRequest.Builder()
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
@@ -472,6 +472,9 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             }
             val regularIdsToCancel = mutableListOf<String>()
             for (taskId in regularIds) {
+                if (NativeScheduled.cancelScheduled(context, taskId, emitCanceled = true)) {
+                    continue
+                }
                 if (!NativeRetry.cancelRetry(context, taskId, emitCanceled = true)) {
                     regularIdsToCancel.add(taskId)
                 }
@@ -860,6 +863,16 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             pausedTaskIds.remove(task.taskId) // reset flag from an earlier pause
             val notificationConfigJsonString = args[1] as String?
             if (task.isLogicalTask()) {
+                NativeScheduled.cancelScheduled(applicationContext, task.taskId, emitCanceled = false)
+                if (NativeScheduled.computeDelayMillis(task) != null) {
+                    return@withContext NativeScheduled.schedule(
+                        applicationContext,
+                        task,
+                        notificationConfigJsonString,
+                        PreferenceManager.getDefaultSharedPreferences(applicationContext),
+                        plugin = this@BDPlugin
+                    )
+                }
                 return@withContext LogicalTaskManager.enqueue(
                     applicationContext,
                     task,
@@ -898,6 +911,16 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                 return@withContext false
             }
             NativeRetry.cancelRetry(applicationContext, task.taskId, emitCanceled = false)
+            NativeScheduled.cancelScheduled(applicationContext, task.taskId, emitCanceled = false)
+            if (!isResume && NativeScheduled.computeDelayMillis(task) != null) {
+                return@withContext NativeScheduled.schedule(
+                    applicationContext,
+                    task,
+                    notificationConfigJsonString,
+                    PreferenceManager.getDefaultSharedPreferences(applicationContext),
+                    plugin = this@BDPlugin
+                )
+            }
             // enqueue or add to HoldingQueue
             val hq = ensureHoldingQueue(applicationContext)
             if (hq == null) {
@@ -955,6 +978,19 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                     val notificationConfigJsonString =
                         notificationConfig?.let { bdJson.encodeToString(it) }
                     if (task.isLogicalTask()) {
+                        NativeScheduled.cancelScheduled(applicationContext, task.taskId, emitCanceled = false)
+                        if (NativeScheduled.computeDelayMillis(task) != null) {
+                            results.add(
+                                NativeScheduled.schedule(
+                                    applicationContext,
+                                    task,
+                                    notificationConfigJsonString,
+                                    PreferenceManager.getDefaultSharedPreferences(applicationContext),
+                                    plugin = plugin
+                                )
+                            )
+                            continue
+                        }
                         results.add(
                             LogicalTaskManager.enqueue(
                                 applicationContext,
@@ -991,6 +1027,19 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                         }
                         pausedTaskIds.remove(task.taskId) // reset flag from an earlier pause
                         NativeRetry.cancelRetry(applicationContext, task.taskId, emitCanceled = false)
+                        NativeScheduled.cancelScheduled(applicationContext, task.taskId, emitCanceled = false)
+                        if (NativeScheduled.computeDelayMillis(task) != null) {
+                            results.add(
+                                NativeScheduled.schedule(
+                                    applicationContext,
+                                    task,
+                                    notificationConfigJsonString,
+                                    PreferenceManager.getDefaultSharedPreferences(applicationContext),
+                                    plugin = plugin
+                                )
+                            )
+                            continue
+                        }
                         // Enqueue or add to HoldingQueue
                         val hq = ensureHoldingQueue(applicationContext)
                         success = if (hq == null) {
@@ -1045,8 +1094,9 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
         val group = call.arguments as String
         val logicalCount = LogicalTaskManager.reset(applicationContext, group)
         val retryCount = NativeRetry.resetGroup(applicationContext, group)
+        val scheduledCount = NativeScheduled.resetGroup(applicationContext, group)
         withHoldingQueueLock(applicationContext) { hq ->
-            var counter = logicalCount + retryCount + (hq?.cancelAllTasks(applicationContext, group) ?: 0)
+            var counter = logicalCount + retryCount + scheduledCount + (hq?.cancelAllTasks(applicationContext, group) ?: 0)
             val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
             val tasksMap = NativeStore.getInstance(applicationContext).getAllTasks()
             val workManager = WorkManager.getInstance(applicationContext)
@@ -1142,6 +1192,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                 else -> null to true
             }
             val logicalTasks = LogicalTaskManager.allTasks(applicationContext, group)
+            val scheduledTasks = NativeScheduled.allTasks(applicationContext, group)
             val retryTasks = if (includeWaitingToRetry) {
                 NativeRetry.allTasks(applicationContext, group)
             } else {
@@ -1153,6 +1204,11 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                 for (logicalTask in logicalTasks) {
                     if (seenTaskIds.add(logicalTask.taskId)) {
                         tasksAsListOfJsonStrings.add(bdJson.encodeToString(logicalTask))
+                    }
+                }
+                for (scheduledTask in scheduledTasks) {
+                    if (scheduledTask.logicalParentId() == null && seenTaskIds.add(scheduledTask.taskId)) {
+                        tasksAsListOfJsonStrings.add(bdJson.encodeToString(scheduledTask))
                     }
                 }
                 for (retryTask in retryTasks) {
@@ -1284,6 +1340,11 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             if (logicalTask != null) {
                 return@withContext bdJson.encodeToString(logicalTask)
             }
+            val scheduledTask = NativeScheduled.taskForId(applicationContext, taskId)
+                ?.takeIf { it.logicalParentId() == null }
+            if (scheduledTask != null) {
+                return@withContext bdJson.encodeToString(scheduledTask)
+            }
             val retryTask = NativeRetry.taskForId(applicationContext, taskId)
                 ?.takeIf { it.logicalParentId() == null }
             if (retryTask != null) {
@@ -1307,6 +1368,8 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             val taskId = call.arguments as String
             if (LogicalTaskManager.hasTask(applicationContext, taskId)) {
                 LogicalTaskManager.pause(applicationContext, taskId)
+            } else if (NativeScheduled.hasTask(applicationContext, taskId)) {
+                NativeScheduled.pauseScheduled(applicationContext, taskId)
             } else if (NativeRetry.hasTask(applicationContext, taskId)) {
                 false
             } else {
@@ -1330,6 +1393,8 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                 if (taskId is String) {
                     if (LogicalTaskManager.hasTask(applicationContext, taskId)) {
                         LogicalTaskManager.pause(applicationContext, taskId)
+                    } else if (NativeScheduled.hasTask(applicationContext, taskId)) {
+                        NativeScheduled.pauseScheduled(applicationContext, taskId)
                     } else if (NativeRetry.hasTask(applicationContext, taskId)) {
                         false
                     } else {

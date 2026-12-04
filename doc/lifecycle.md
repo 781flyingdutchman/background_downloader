@@ -200,6 +200,34 @@ Callback with signature`Future<Task?> Function(Task original)`, called just befo
 ### OnTaskFinished
 Callback with signature `Future<void> Function(TaskStatusUpdate taskStatusUpdate)`, called when the task has reached a final state (regardless of outcome). Your callback receives the final `TaskStatusUpdate` and can act on that.
 
+### Scheduled Execution (`earliestStartTime`)
+
+You can defer execution of a `Task` (including `DownloadTask`, `UploadTask`, `DataTask`, and `LogicalTask` / `CallbackTask`) until at or after a specific date and time using `TaskOptions(earliestStartTime: ...)`:
+
+```dart
+final task = DownloadTask(
+  url: 'https://example.com/archive.zip',
+  filename: 'archive.zip',
+  options: TaskOptions(
+    earliestStartTime: DateTime.now().add(const Duration(minutes: 30)),
+  ),
+);
+await FileDownloader().enqueue(task);
+```
+
+While waiting for `earliestStartTime`, the task remains in `TaskStatus.enqueued`, appears in `allTasks()` / `taskForId()`, and can be canceled, reset, or (for eligible `DownloadTask`s) paused. If `earliestStartTime` is in the past at enqueue time, the task executes immediately.
+
+> [!IMPORTANT]
+> **Platform behavior & limitations for `earliestStartTime`:**
+> * **Best-effort ("not before") scheduling**: The OS may delay execution past `earliestStartTime` based on battery, Doze mode, or network heuristics. It is not an exact real-time alarm.
+> * **iOS**:
+>   * Uses `URLSessionTask.earliestBeginDate` (and a lightweight sentinel `URLSessionDownloadTask` for `LogicalTask`s, which is canceled before any bytes are transferred).
+>   * **Requires network reachability** to wake up and start (even for a `LogicalTask` / `CallbackTask` that makes no HTTP requests).
+>   * Must begin (and for single-request tasks, complete) within the session's `resourceTimeout` ([`Config.resourceTimeout`](CONFIG.md#ios-timeouts), default 4 hours). If an error (such as `resourceTimeout`) occurs before the scheduled wake-up, the task fails with `TaskStatus.failed`.
+>   * Not supported for `ParallelDownloadTask` (`chunks > 1`), which ignores `earliestStartTime` and starts immediately.
+> * **Android**: Uses a `WorkManager` `OneTimeWorkRequest` with `initialDelay`. Survives app termination and device reboots, subject to Android Doze/battery optimization. Not supported for `ParallelDownloadTask`.
+> * **Desktop (macOS, Windows, Linux)**: Uses an in-process Dart `Timer`, so scheduled tasks only execute while the application process remains running. Not supported for `ParallelDownloadTask`.
+
 ### Authorization
 
 The `Auth` object (which can be set as the `auth` property in `TaskOptions`) contains several properties that can optionally be set:

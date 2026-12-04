@@ -59,6 +59,26 @@ class TaskOptions {
   /// Internal options for sub-tasks belonging to a [LogicalTask]
   final SubTaskOptions? subTaskOptions;
 
+  /// Optional earliest UTC date/time at or after which the task should start
+  /// executing (best-effort "not before" scheduling).
+  ///
+  /// When set to a time in the future, the task remains in [TaskStatus.enqueued]
+  /// until at or after [earliestStartTime]:
+  /// - **iOS**: uses `URLSessionTask.earliestBeginDate` (and a lightweight
+  ///   sentinel `URLSessionDownloadTask` for [LogicalTask]). Requires network
+  ///   reachability to wake and must complete within the session's
+  ///   `resourceTimeout` (default 4 hours). Pre-start sentinel errors fail the
+  ///   task.
+  /// - **Android**: uses a `WorkManager` `OneTimeWorkRequest` with an initial
+  ///   delay (subject to OS Doze/battery optimization).
+  /// - **Desktop**: uses an in-process Dart `Timer`, so it only executes while
+  ///   the app process remains running.
+  ///
+  /// Not supported for [ParallelDownloadTask] (tasks with `chunks > 1` ignore
+  /// [earliestStartTime] and start immediately). If [earliestStartTime] is in
+  /// the past at enqueue time, the task starts immediately.
+  final DateTime? earliestStartTime;
+
   /// Constructor for [TaskOptions], containing "native" callbacks:
   ///
   /// * `beforeTaskStart`: a callback called before a task starts executing.
@@ -74,13 +94,17 @@ class TaskOptions {
   /// * `auth`: an [Auth] object that facilitates management of authorization
   ///    tokens and refresh tokens, and includes an `onAuth` callback similar to
   ///    `onTaskStart`
+  /// * `earliestStartTime`: optional earliest date/time at or after which the
+  ///    task should begin executing
   TaskOptions({
     BeforeTaskStartCallback? beforeTaskStart,
     OnTaskStartCallback? onTaskStart,
     OnTaskFinishedCallback? onTaskFinished,
     this.auth,
     this.subTaskOptions,
-  }) : _beforeTaskStartRawHandle = beforeTaskStart != null
+    DateTime? earliestStartTime,
+  }) : earliestStartTime = earliestStartTime?.toUtc(),
+       _beforeTaskStartRawHandle = beforeTaskStart != null
            ? PluginUtilities.getCallbackHandle(beforeTaskStart)?.toRawHandle()
            : null,
        _onTaskStartRawHandle = onTaskStart != null
@@ -109,6 +133,7 @@ class TaskOptions {
     this._onTaskFinishedRawHandle, {
     required this.auth,
     required this.subTaskOptions,
+    required this.earliestStartTime,
   });
 
   static String _notTopLevel(String callbackName) =>
@@ -125,6 +150,12 @@ class TaskOptions {
           ? SubTaskOptions.fromJson(
               Map<String, dynamic>.from(json['subTaskOptions'] as Map),
             )
+          : null,
+      earliestStartTime = json['earliestStartTime'] != null
+          ? DateTime.fromMillisecondsSinceEpoch(
+              (json['earliestStartTime'] as num).toInt(),
+              isUtc: true,
+            )
           : null;
 
   /// Returns a copy of this [TaskOptions] with optional overrides
@@ -132,6 +163,8 @@ class TaskOptions {
     Auth? auth,
     SubTaskOptions? subTaskOptions,
     bool clearSubTaskOptions = false,
+    DateTime? earliestStartTime,
+    bool clearEarliestStartTime = false,
   }) => TaskOptions._raw(
     _beforeTaskStartRawHandle,
     _onTaskStartRawHandle,
@@ -140,6 +173,9 @@ class TaskOptions {
     subTaskOptions: clearSubTaskOptions
         ? null
         : (subTaskOptions ?? this.subTaskOptions),
+    earliestStartTime: clearEarliestStartTime
+        ? null
+        : (earliestStartTime?.toUtc() ?? this.earliestStartTime),
   );
 
   /// Returns the [BeforeTaskStartCallback] registered with this [TaskOptions], or null
@@ -179,5 +215,7 @@ class TaskOptions {
     'onTaskFinishedRawHandle': _onTaskFinishedRawHandle,
     'auth': auth?.toJson(),
     if (subTaskOptions != null) 'subTaskOptions': subTaskOptions!.toJson(),
+    if (earliestStartTime != null)
+      'earliestStartTime': earliestStartTime!.toUtc().millisecondsSinceEpoch,
   };
 }

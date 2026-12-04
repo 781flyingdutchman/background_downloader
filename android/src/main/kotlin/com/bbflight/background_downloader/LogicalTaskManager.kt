@@ -135,7 +135,7 @@ private class LogicalNotificationContext(
 object LogicalTaskManager {
     private const val TAG = "LogicalTaskManager"
     private const val LOGICAL_TASKS_SUBDIR = "background_downloader/logical_tasks"
-    private const val EVENT_ENQUEUE = 0
+    private const val EVENT_START = 0
     private const val EVENT_PAUSE = 1
     private const val EVENT_RESUME = 2
     private const val EVENT_CANCEL = 3
@@ -226,12 +226,17 @@ object LogicalTaskManager {
         return records.map { it.task }.filter { group == null || it.group == group }
     }
 
+    /** Returns true if a handler is registered for [protocol] */
+    fun hasHandler(context: Context, protocol: String): Boolean =
+        getHandlerRegistration(context, protocol) != null
+
     /** Enqueues a [LogicalTask] */
     suspend fun enqueue(
         context: Context,
         task: Task,
         notificationConfigJsonString: String?,
-        plugin: BDPlugin? = null
+        plugin: BDPlugin? = null,
+        skipEnqueuedStatusUpdate: Boolean = false
     ): Boolean {
         val appContext = context.applicationContext ?: context
         val protocol = task.protocol
@@ -268,15 +273,17 @@ object LogicalTaskManager {
         persistRecord(appContext, record)
 
         val prefs = PreferenceManager.getDefaultSharedPreferences(appContext)
-        TaskRunner.processStatusUpdate(record.task, TaskStatus.enqueued, prefs, context = appContext)
-        NotificationService.registerEnqueue(
-            EnqueueItem(
-                context = appContext,
-                task = record.task,
-                notificationConfigJsonString = notificationConfigJsonString
-            ),
-            success = true
-        )
+        if (!skipEnqueuedStatusUpdate) {
+            TaskRunner.processStatusUpdate(record.task, TaskStatus.enqueued, prefs, context = appContext)
+            NotificationService.registerEnqueue(
+                EnqueueItem(
+                    context = appContext,
+                    task = record.task,
+                    notificationConfigJsonString = notificationConfigJsonString
+                ),
+                success = true
+            )
+        }
         if (record.task.allowPause) {
             TaskRunner.processCanResume(record.task, true)
         }
@@ -284,7 +291,11 @@ object LogicalTaskManager {
         mutexFor(task.taskId).withLock {
             val current = getOrLoadRecord(appContext, task.taskId) ?: return@withLock
             if (current.status.isFinalState()) return@withLock
-            dispatchAndProcess(appContext, current, registration, EVENT_ENQUEUE)
+            current.status = TaskStatus.running
+            persistRecord(appContext, current)
+            TaskRunner.processStatusUpdate(current.task, TaskStatus.running, prefs, context = appContext)
+            updateParentNotification(appContext, current, TaskStatus.running, current.baseProgress)
+            dispatchAndProcess(appContext, current, registration, EVENT_START)
         }
         return true
     }
@@ -730,6 +741,7 @@ object LogicalTaskManager {
         val targetStatus = response.statusUpdate?.taskStatus
             ?: response.status?.let { TaskStatus.entries[it] }
         if (targetStatus != null) {
+            val previousStatus = record.status
             val statusUpdate = response.statusUpdate ?: TaskStatusUpdate(
                 task = record.task,
                 taskStatus = targetStatus,
@@ -750,25 +762,33 @@ object LogicalTaskManager {
                 )
                 return
             } else {
+                val shouldEmitStatus = !(targetStatus == TaskStatus.running &&
+                    previousStatus == TaskStatus.running &&
+                    response.statusUpdate == null)
                 if (targetStatus == TaskStatus.paused) {
                     TaskRunner.processProgressUpdate(record.task, -5.0, prefs, context = context)
                     updateParentNotification(context, record, TaskStatus.paused, record.baseProgress)
-                } else if (targetStatus == TaskStatus.running && response.progress == null) {
+                } else if (targetStatus == TaskStatus.running &&
+                    response.progress == null &&
+                    shouldEmitStatus
+                ) {
                     TaskRunner.processProgressUpdate(record.task, record.baseProgress, prefs, context = context)
                     updateParentNotification(context, record, TaskStatus.running, record.baseProgress)
                 }
-                TaskRunner.processStatusUpdate(
-                    record.task,
-                    statusUpdate.taskStatus,
-                    prefs,
-                    taskException = statusUpdate.exception,
-                    responseBody = statusUpdate.responseBody,
-                    responseHeaders = statusUpdate.responseHeaders,
-                    responseStatusCode = statusUpdate.responseStatusCode,
-                    mimeType = statusUpdate.mimeType,
-                    charSet = statusUpdate.charSet,
-                    context = context
-                )
+                if (shouldEmitStatus) {
+                    TaskRunner.processStatusUpdate(
+                        record.task,
+                        statusUpdate.taskStatus,
+                        prefs,
+                        taskException = statusUpdate.exception,
+                        responseBody = statusUpdate.responseBody,
+                        responseHeaders = statusUpdate.responseHeaders,
+                        responseStatusCode = statusUpdate.responseStatusCode,
+                        mimeType = statusUpdate.mimeType,
+                        charSet = statusUpdate.charSet,
+                        context = context
+                    )
+                }
             }
         }
 

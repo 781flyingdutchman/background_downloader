@@ -17,6 +17,7 @@ enum NativeStoreNamespace: String {
     case tempUploadFiles = "temp_upload_files"
     case logicalTasks = "logical_tasks"
     case retryTasks = "retry_tasks"
+    case scheduledTasks = "scheduled_tasks"
 }
 
 struct HoldingQueueItemMeta {

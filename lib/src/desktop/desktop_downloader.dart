@@ -43,6 +43,7 @@ final class DesktopDownloader._internal() extends BaseDownloader {
   static final DesktopDownloader _singleton = DesktopDownloader._internal();
   final _queue = PriorityQueue<Task>();
   final _running = Queue<Task>(); // subset that is running
+  final _scheduledTasks = <String, (Task, Timer)>{};
   final _resume = <Task>{};
   final _subTaskResumeData = <String, ResumeData>{};
   final _isolateSendPorts =
@@ -132,13 +133,38 @@ final class DesktopDownloader._internal() extends BaseDownloader {
     if (!_validateTaskUrls(task)) {
       return false;
     }
+    _scheduledTasks.remove(task.taskId)?.$2.cancel();
     await super.enqueue(task);
+    final earliest = task.options?.earliestStartTime;
+    final delay = earliest?.difference(DateTime.now().toUtc());
     if (task is LogicalTask) {
+      if (delay != null && delay > Duration.zero) {
+        if (!_logicalTaskCoordinator.hasHandler(task.protocol)) {
+          _log.warning(
+            'No LogicalTaskHandler registered for protocol "${task.protocol}" '
+            '(taskId: ${task.taskId})',
+          );
+          return false;
+        }
+        _scheduleTask(task, delay);
+        return true;
+      }
       final enqueued = await _logicalTaskCoordinator.enqueue(task);
       if (!enqueued) {
         clearCanResumeTask(task);
       }
       return enqueued;
+    }
+    if (!_resume.contains(task) && delay != null && delay > Duration.zero) {
+      if (task is ParallelDownloadTask) {
+        _log.warning(
+          'earliestStartTime is not supported for ParallelDownloadTask '
+          '${task.taskId}; starting immediately',
+        );
+      } else {
+        _scheduleTask(task, delay);
+        return true;
+      }
     }
     for (final existing
         in _queue.unorderedElements
@@ -150,6 +176,50 @@ final class DesktopDownloader._internal() extends BaseDownloader {
     processStatusUpdate(TaskStatusUpdate(task, TaskStatus.enqueued));
     _advanceQueue();
     return true;
+  }
+
+  void _scheduleTask(Task task, Duration delay) {
+    processStatusUpdate(TaskStatusUpdate(task, TaskStatus.enqueued));
+    final timer = Timer(
+      delay,
+      () => unawaited(_fireScheduledTask(task.taskId)),
+    );
+    _scheduledTasks[task.taskId] = (task, timer);
+  }
+
+  Future<void> _fireScheduledTask(String taskId) async {
+    final entry = _scheduledTasks.remove(taskId);
+    if (entry == null) {
+      return;
+    }
+    final task = entry.$1;
+    if (task is LogicalTask) {
+      final ok = await _logicalTaskCoordinator.enqueue(
+        task,
+        skipEnqueuedStatusUpdate: true,
+      );
+      if (!ok) {
+        clearCanResumeTask(task);
+        processStatusUpdate(
+          TaskStatusUpdate(
+            task,
+            TaskStatus.failed,
+            TaskException(
+              'Could not start scheduled LogicalTask ${task.taskId}',
+            ),
+          ),
+        );
+      }
+      return;
+    }
+    for (final existing
+        in _queue.unorderedElements
+            .where((e) => e.taskId == task.taskId)
+            .toList()) {
+      _queue.remove(existing);
+    }
+    _queue.add(task);
+    _advanceQueue();
   }
 
   @override
@@ -486,6 +556,12 @@ final class DesktopDownloader._internal() extends BaseDownloader {
   Future<int> reset(String group) async {
     final retryAndPausedTaskCount = await super.reset(group);
     final logicalCount = await _logicalTaskCoordinator.reset(group);
+    final scheduledIds = _scheduledTasks.values
+        .map((entry) => entry.$1)
+        .where(
+          (task) => task.group == group && task.options?.subTaskOptions == null,
+        )
+        .map((task) => task.taskId);
     final inQueueIds = _queue.unorderedElements
         .where(
           (task) => task.group == group && task.options?.subTaskOptions == null,
@@ -496,7 +572,7 @@ final class DesktopDownloader._internal() extends BaseDownloader {
           (task) => task.group == group && task.options?.subTaskOptions == null,
         )
         .map((task) => task.taskId);
-    final taskIds = [...inQueueIds, ...runningIds];
+    final taskIds = [...scheduledIds, ...inQueueIds, ...runningIds];
     if (taskIds.isNotEmpty) {
       await cancelTasksWithIds(taskIds);
     }
@@ -527,19 +603,33 @@ final class DesktopDownloader._internal() extends BaseDownloader {
       return [
         ...filteredSuperTasks,
         ...logicalTasks,
+        ..._scheduledTasks.values
+            .map((entry) => entry.$1)
+            .where((task) => task.options?.subTaskOptions == null),
         ..._queue.unorderedElements.where(
           (task) => task.options?.subTaskOptions == null,
         ),
         ..._running.where((task) => task.options?.subTaskOptions == null),
       ];
     }
+    final scheduled = _scheduledTasks.values
+        .map((entry) => entry.$1)
+        .where(
+          (task) => task.group == group && task.options?.subTaskOptions == null,
+        );
     final inQueue = _queue.unorderedElements.where(
       (task) => task.group == group && task.options?.subTaskOptions == null,
     );
     final running = _running.where(
       (task) => task.group == group && task.options?.subTaskOptions == null,
     );
-    return [...filteredSuperTasks, ...logicalTasks, ...inQueue, ...running];
+    return [
+      ...filteredSuperTasks,
+      ...logicalTasks,
+      ...scheduled,
+      ...inQueue,
+      ...running,
+    ];
   }
 
   /// Cancels ongoing platform tasks whose taskId is in the list provided
@@ -561,6 +651,15 @@ final class DesktopDownloader._internal() extends BaseDownloader {
     }
     if (regularIds.isEmpty) {
       return allCanceled;
+    }
+    for (final id in regularIds) {
+      final scheduled = _scheduledTasks.remove(id);
+      if (scheduled != null) {
+        scheduled.$2.cancel();
+        processStatusUpdate(
+          TaskStatusUpdate(scheduled.$1, TaskStatus.canceled),
+        );
+      }
     }
     final inQueue = _queue.unorderedElements
         .where((task) => regularIds.contains(task.taskId))
@@ -590,6 +689,11 @@ final class DesktopDownloader._internal() extends BaseDownloader {
     if (logicalTask != null) {
       return logicalTask;
     }
+    final scheduledTask = _scheduledTasks[taskId]?.$1;
+    if (scheduledTask != null &&
+        scheduledTask.options?.subTaskOptions == null) {
+      return scheduledTask;
+    }
     final task = await super.taskForId(taskId);
     if (task != null && task.options?.subTaskOptions == null) {
       return task;
@@ -618,7 +722,23 @@ final class DesktopDownloader._internal() extends BaseDownloader {
   @override
   Future<bool> pause(Task task) async {
     if (task is LogicalTask) {
+      if (_scheduledTasks.containsKey(task.taskId)) {
+        return false;
+      }
       return _logicalTaskCoordinator.pause(task.taskId);
+    }
+    final scheduledEntry = _scheduledTasks[task.taskId];
+    if (scheduledEntry != null) {
+      final scheduledTask = scheduledEntry.$1;
+      if (scheduledTask is DownloadTask &&
+          scheduledTask.allowPause &&
+          scheduledTask.post == null) {
+        _scheduledTasks.remove(task.taskId)?.$2.cancel();
+        await setResumeData(ResumeData(scheduledTask, ''));
+        processStatusUpdate(TaskStatusUpdate(scheduledTask, TaskStatus.paused));
+        return true;
+      }
+      return false;
     }
     final sendPort = _isolateSendPorts[task];
     if (sendPort != null) {

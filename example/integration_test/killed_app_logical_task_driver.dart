@@ -34,8 +34,8 @@ LogicalTaskHandler killedAppLogicalTaskHandlerFactory() =>
 
 final class _KilledAppLogicalTaskHandler extends LogicalTaskHandler {
   @override
-  Future<LogicalTaskResponse> onEnqueue(LogicalTaskContext context) async {
-    print('killedAppLogical onEnqueue for ${context.task.taskId} in pid=$pid');
+  Future<LogicalTaskResponse> onStart(LogicalTaskContext context) async {
+    print('killedAppLogical onStart for ${context.task.taskId} in pid=$pid');
     await _postCallbackEvent({
       'event': 'logical_enqueue',
       'taskId': context.task.taskId,

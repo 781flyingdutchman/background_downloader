@@ -64,4 +64,32 @@ void main() {
       throwsA(isA<AssertionError>()),
     );
   });
+
+  test('earliestStartTime JSON round-trip and copyWith', () {
+    final bare = TaskOptions();
+    expect(bare.earliestStartTime, isNull);
+    expect(bare.toJson().containsKey('earliestStartTime'), isFalse);
+
+    final localTime = DateTime(2027, 3, 15, 14, 30, 45, 123);
+    final withSchedule = TaskOptions(earliestStartTime: localTime);
+    expect(withSchedule.earliestStartTime, equals(localTime.toUtc()));
+    expect(withSchedule.earliestStartTime!.isUtc, isTrue);
+
+    final json = withSchedule.toJson();
+    expect(
+      json['earliestStartTime'],
+      equals(localTime.toUtc().millisecondsSinceEpoch),
+    );
+
+    final decoded = TaskOptions.fromJson(json);
+    expect(decoded.earliestStartTime, equals(localTime.toUtc()));
+    expect(decoded.earliestStartTime!.isUtc, isTrue);
+
+    final nextTime = DateTime.utc(2027, 4, 1, 8, 0, 0);
+    final updated = decoded.copyWith(earliestStartTime: nextTime);
+    expect(updated.earliestStartTime, equals(nextTime));
+
+    final cleared = updated.copyWith(clearEarliestStartTime: true);
+    expect(cleared.earliestStartTime, isNull);
+  });
 }

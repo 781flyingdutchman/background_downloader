@@ -18,6 +18,7 @@ Use this index to find documentation for specific topics and keywords.
 *   **Cache directory**: [Configuration](CONFIG.md#android-when-to-use-the-cache-directory) - correct usage on Android
 *   **Cancel**: [Transfers](transfers.md#action-methods) and [Lifecycle](lifecycle.md#canceling-pausing-and-resuming-tasks) - canceling transfers and tasks
 *   **Callbacks**: [Database & Monitoring](database.md#option-2-using-callbacks) - using callbacks for status updates
+*   **CallbackTask**: [Logical Tasks (CallbackTask)](logical_tasks.md#6-scheduled--background-dart-callbacks-callbacktask) - running scheduled or background Dart callbacks via `LogicalTask`
 *   **Central monitoring**: [Database & Monitoring](database.md) - monitoring all tasks in one place
 *   **Cleanup**: [Database & Monitoring](database.md#automated-database-cleanup) - managing database size
 *   **Configuration**: [Configuration](CONFIG.md) - global settings
@@ -35,6 +36,7 @@ Use this index to find documentation for specific topics and keywords.
 *   **DownloadTask**: [Downloads](downloads.md#downloadtask) - creating a download task
 
 ## E
+*   **earliestStartTime**: [Lifecycle](lifecycle.md#scheduled-execution-earlieststarttime) - scheduling tasks to start at or after a specific date/time
 *   **Enqueue**: [Database & Monitoring](database.md) - starting background tasks
 *   **External storage**: [Configuration](CONFIG.md#android-external-storage) - using SD cards on Android
 
@@ -100,6 +102,7 @@ Use this index to find documentation for specific topics and keywords.
 
 ## S
 *   **Scoping / FileDownloader.scoped**: [Transfers](transfers.md#7-scoping-with-filedownloaderscoped) - isolated namespaces for packages and modules
+*   **Scheduled execution (`earliestStartTime`)**: [Lifecycle](lifecycle.md#scheduled-execution-earlieststarttime) and [CallbackTask](logical_tasks.md#6-scheduled--background-dart-callbacks-callbacktask) - deferring task execution until a specific date/time
 *   **Shared storage**: [File Storage & Locations](storage.md#shared-and-scoped-storage) - Photos, Downloads, etc.
 *   **Server suggested filename**: [Downloads](downloads.md#5-server-suggested-filenames) - using names from headers
 *   **Stall timeout**: [Transfers](transfers.md#9-network-aware-offline-resilience--stall-watchdog) - watchdog timeout for inactive transfers

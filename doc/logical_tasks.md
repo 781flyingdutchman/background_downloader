@@ -183,7 +183,7 @@ LogicalTaskHandler twoPartHandlerFactory() => TwoPartMergeHandler();
 
 final class TwoPartMergeHandler extends LogicalTaskHandler {
   @override
-  Future<LogicalTaskResponse> onEnqueue(LogicalTaskContext context) async {
+  Future<LogicalTaskResponse> onStart(LogicalTaskContext context) async {
     context.state['phase'] = 1;
     final part1 = DownloadTask(
       taskId: '${context.task.taskId}_part1',
@@ -295,7 +295,7 @@ final mergedFile = await transfer.file;
 
 | Method | When Called | Default Behavior |
 | :--- | :--- | :--- |
-| `onEnqueue(context)` | When the `LogicalTask` is enqueued | *(required override)* |
+| `onStart(context)` | When the `LogicalTask` begins executing, immediately after `TaskStatus.running` is emitted (after `TaskStatus.enqueued` and any `earliestStartTime` delay) | *(required override)* |
 | `onSubTaskStatusUpdate(context, update)` | When a child sub-task finishes (`complete`, `failed`, `canceled`, `notFound`) or `paused` | *(required override)* |
 | `onSubTaskResumeData(context, resumeData)` | When a child sub-task emits `ResumeData` | Returns empty `LogicalTaskResponse` |
 | `onPause(context)` | When the caller pauses the parent `LogicalTask` | Pauses all active sub-tasks & sets parent status `TaskStatus.paused` |
@@ -318,6 +318,7 @@ Each handler callback returns a `LogicalTaskResponse` describing the next action
 * `pauseAllSubTasks` / `resumeAllSubTasks` / `cancelAllSubTasks`: Bulk sub-task controls.
 * `status` / `statusUpdate`: Update parent status (`statusUpdate` carries exception, HTTP response code, headers, or body).
 * `progress`, `expectedFileSize`, `networkSpeed`, `timeRemaining`, `canResume`: Explicit progress/metadata updates for the parent task.
+* `LogicalTaskResponse.complete(task, ...)`: Convenience constructor that completes the parent task with `TaskStatus.complete` (and optional `responseBody`, `responseHeaders`, `responseStatusCode`, etc.).
 * `LogicalTaskResponse.fail(task, exception)`: Convenience constructor that sets `cancelAllSubTasks: true` and fails the parent task with `exception`.
 
 ### Weighted Progress, Native Retries, and Error Handling
@@ -344,3 +345,53 @@ To make background execution reliable:
    ```
 5. **Respect background execution time budgets**: Individual handler callbacks run synchronously in background wake-ups (iOS imposes ~30 seconds per wake-up), so keep Dart work concise (parsing playlists, inspecting files, concatenating segments) and delegate all network I/O to child `Task`s.
 6. **Platform availability**: Supported on **iOS**, **Android**, **macOS**, **Windows**, and **Linux**. On desktop platforms, tasks run while the application process is active.
+
+---
+
+## 6. Scheduled & Background Dart Callbacks (`CallbackTask`)
+
+If you simply want to run a Dart function now or at a scheduled future time (for example, 30 minutes from now) using `LogicalTask`'s background wake-up infrastructure, `background_downloader` ships with an opt-in `CallbackTask` protocol.
+
+> [!NOTE]
+> `CallbackTask` lives in a separate library entry point: `package:background_downloader/callback_task.dart`. Apps that only import `package:background_downloader/background_downloader.dart` pay zero code-size cost.
+
+### Example
+
+```dart
+import 'package:background_downloader/background_downloader.dart';
+import 'package:background_downloader/callback_task.dart';
+
+@pragma('vm:entry-point')
+Future<TaskStatusUpdate?> runScheduledJob(LogicalTaskContext context) async {
+  final data = CallbackTask.dataOf(context);
+  // Perform short-lived work (must finish within iOS ~30s background wake-up budget)
+  final result = await doSomeWork(data['jobId'] as String?);
+
+  // Return null to complete with TaskStatus.complete, or return a final
+  // TaskStatusUpdate to supply a responseBody/status or fail explicitly.
+  return TaskStatusUpdate(
+    context.task,
+    TaskStatus.complete,
+    null,
+    result,
+  );
+}
+
+Future<void> scheduleJob() async {
+  // Pass registerPlugins: true if your callback uses other Flutter plugins
+  await registerCallbackLogicalTaskHandler(registerPlugins: true);
+
+  final task = CallbackTask.create(
+    callback: runScheduledJob,
+    earliestStartTime: DateTime.now().add(const Duration(minutes: 30)),
+    data: const {'jobId': 'cleanup-1'},
+  );
+  await FileDownloader().enqueue(task);
+}
+```
+
+### Lifecycle & Platform Notes
+
+* **Status progression**: A `CallbackTask` transitions `TaskStatus.enqueued` → `TaskStatus.running` (just before `callback` begins executing) → `TaskStatus.complete` (or `TaskStatus.failed` if `callback` throws, returns a non-final status, or fails).
+* **Return values**: Returning `null` completes the task with `TaskStatus.complete`. Returning a final `TaskStatusUpdate` (`complete`, `notFound`, `failed`, or `canceled`) completes/fails the task with that update. Returning a non-final status fails the task so it never stalls.
+* **Scheduled limitations**: See [Scheduled Execution (`earliestStartTime`)](lifecycle.md#scheduled-execution-earlieststarttime) for iOS (network reachability, `resourceTimeout`, ~30s wake-up budget) and Desktop (app must remain running) behavior.
