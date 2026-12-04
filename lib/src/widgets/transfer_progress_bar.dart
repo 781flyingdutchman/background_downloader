@@ -55,6 +55,18 @@ class const TransferProgressBar({
                     holdReason,
                     theme,
                   );
+                  final speedText =
+                      showSpeed && speed > 0 && status == TaskStatus.running
+                      ? _formatSpeed(speed)
+                      : null;
+                  final percentageText = showPercentage
+                      ? (status == TaskStatus.complete
+                            ? '100%'
+                            : (progress != null && progress >= 0.0
+                                  ? '${(progress * 100).toStringAsFixed(0)}%'
+                                  : null))
+                      : null;
+                  final hasMetrics = speedText != null || percentageText != null;
 
                   return Column(
                     mainAxisSize: MainAxisSize.min,
@@ -77,52 +89,81 @@ class const TransferProgressBar({
                           ),
                         ),
                       ),
-                      if (showPercentage || showStatusText || showSpeed) ...[
+                      if (showStatusText || hasMetrics) ...[
                         const SizedBox(height: 4),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            if (showStatusText)
-                              Text(
-                                _statusLabel(status, holdReason),
-                                style: effectiveTextStyle.copyWith(
-                                  color: effectiveColor,
-                                  fontWeight: FontWeight.w500,
-                                ),
-                              ),
-                            Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                if (showSpeed &&
-                                    speed > 0 &&
-                                    status == TaskStatus.running) ...[
-                                  Text(
-                                    _formatSpeed(speed),
+                        LayoutBuilder(
+                          builder: (context, constraints) {
+                            final statusWidget = showStatusText
+                                ? Text(
+                                    _statusLabel(status, holdReason),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
                                     style: effectiveTextStyle.copyWith(
-                                      color: theme.colorScheme.onSurfaceVariant,
+                                      color: effectiveColor,
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  )
+                                : null;
+                            final metrics = hasMetrics
+                                ? Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      if (speedText != null)
+                                        Text(
+                                          speedText,
+                                          maxLines: 1,
+                                          style: effectiveTextStyle.copyWith(
+                                            color: theme
+                                                .colorScheme
+                                                .onSurfaceVariant,
+                                          ),
+                                        ),
+                                      if (speedText != null &&
+                                          percentageText != null)
+                                        const SizedBox(width: 6),
+                                      if (percentageText != null)
+                                        Text(
+                                          percentageText,
+                                          maxLines: 1,
+                                          style: effectiveTextStyle.copyWith(
+                                            fontWeight: FontWeight.bold,
+                                          ),
+                                        ),
+                                    ],
+                                  )
+                                : null;
+                            final bounded = constraints.hasBoundedWidth;
+
+                            return Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                if (statusWidget != null)
+                                  if (bounded)
+                                    Expanded(child: statusWidget)
+                                  else
+                                    statusWidget,
+                                if (statusWidget != null && metrics != null)
+                                  const SizedBox(width: 6),
+                                if (metrics != null)
+                                  ConstrainedBox(
+                                    constraints: BoxConstraints(
+                                      maxWidth: statusWidget != null && bounded
+                                          ? (constraints.maxWidth - 6).clamp(
+                                                  0.0,
+                                                  double.infinity,
+                                                ) *
+                                                0.65
+                                          : constraints.maxWidth,
+                                    ),
+                                    child: FittedBox(
+                                      fit: BoxFit.scaleDown,
+                                      alignment: AlignmentDirectional.centerEnd,
+                                      child: metrics,
                                     ),
                                   ),
-                                  const SizedBox(width: 8),
-                                ],
-                                if (showPercentage) ...[
-                                  if (status == TaskStatus.complete)
-                                    Text(
-                                      '100%',
-                                      style: effectiveTextStyle.copyWith(
-                                        fontWeight: FontWeight.bold,
-                                      ),
-                                    )
-                                  else if (progress != null && progress >= 0.0)
-                                    Text(
-                                      '${(progress * 100).toStringAsFixed(0)}%',
-                                      style: effectiveTextStyle.copyWith(
-                                        fontWeight: FontWeight.bold,
-                                      ),
-                                    ),
-                                ],
                               ],
-                            ),
-                          ],
+                            );
+                          },
                         ),
                       ],
                     ],

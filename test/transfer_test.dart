@@ -1090,6 +1090,95 @@ void main() {
       expect(find.byType(TransferProgressBar), findsOneWidget);
       expect(find.byType(TransferButton), findsOneWidget);
     });
+
+    testWidgets(
+      'TransferProgressBar does not overflow under tight widths and large text scale',
+      (tester) async {
+        transfer.updateStatus(TaskStatusUpdate(task, TaskStatus.running));
+        transfer.updateProgress(
+          TaskProgressUpdate(
+            task,
+            1.0,
+            1024 * 1024,
+            12.3,
+            const Duration(seconds: 1),
+          ),
+        );
+
+        for (final width in [170.0, 100.0, 80.0]) {
+          await tester.pumpWidget(
+            MaterialApp(
+              home: MediaQuery(
+                data: const MediaQueryData(
+                  textScaler: TextScaler.linear(1.5),
+                ),
+                child: Scaffold(
+                  body: SizedBox(
+                    width: width,
+                    child: TransferProgressBar(transfer: transfer),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+          expect(tester.takeException(), isNull);
+          expect(find.text('Transferring'), findsOneWidget);
+          expect(find.text('12.3 MB/s'), findsOneWidget);
+          expect(find.text('100%'), findsOneWidget);
+        }
+
+        transfer.holdReasonNotifier.value = TransferHoldReason.offline;
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        expect(find.text('Waiting for network'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'TransferListTile does not overflow inside padded Card at 402px width',
+      (tester) async {
+        transfer.updateStatus(TaskStatusUpdate(task, TaskStatus.running));
+        transfer.updateProgress(
+          TaskProgressUpdate(
+            task,
+            1.0,
+            1024 * 1024,
+            12.3,
+            const Duration(seconds: 1),
+          ),
+        );
+
+        for (final padding in <EdgeInsetsGeometry?>[null, EdgeInsets.zero]) {
+          await tester.pumpWidget(
+            MaterialApp(
+              home: Scaffold(
+                body: SizedBox(
+                  width: 402.0,
+                  child: Padding(
+                    padding: const EdgeInsets.all(16.0),
+                    child: Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(16.0),
+                        child: TransferListTile(
+                          transfer: transfer,
+                          contentPadding: padding,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+          expect(tester.takeException(), isNull);
+          expect(find.text('Transferring'), findsOneWidget);
+          expect(find.text('12.3 MB/s'), findsOneWidget);
+          expect(find.text('100%'), findsOneWidget);
+        }
+      },
+    );
   });
 
   group('Issue 3: Transfer.resume() and allowCellular() fallbacks', () {

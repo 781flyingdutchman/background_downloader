@@ -22,6 +22,9 @@ class const TransferListTile({
   /// Optional callback invoked when the tile is tapped.
   final VoidCallback? onTap,
 
+  /// Optional padding around the [ListTile]'s contents.
+  final EdgeInsetsGeometry? contentPadding,
+
   /// Whether to show live network speed in the progress subtitle. Defaults to `true`.
   final bool showSpeed = true,
 
@@ -51,6 +54,7 @@ class const TransferListTile({
         ),
       ),
       trailing: trailing ?? TransferButton(transfer: transfer),
+      contentPadding: contentPadding,
       onTap: onTap,
     );
   }

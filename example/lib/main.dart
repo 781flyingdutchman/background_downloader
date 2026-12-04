@@ -516,6 +516,9 @@ class _MyAppState extends State<MyApp> {
                                 transfer: mainTransfer!,
                                 showSpeed: true,
                                 showPercentage: true,
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                ),
                               ),
 
                               // Reactive helper to override Wi-Fi restriction if held
@@ -801,6 +804,7 @@ class _MyAppState extends State<MyApp> {
                                 transfer: transfer,
                                 showSpeed: true,
                                 showPercentage: true,
+                                contentPadding: EdgeInsets.zero,
                               );
                             },
                           );
