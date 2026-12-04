@@ -92,4 +92,59 @@ void main() {
     final cleared = updated.copyWith(clearEarliestStartTime: true);
     expect(cleared.earliestStartTime, isNull);
   });
+
+  test(
+    'startAfterTaskIds and startAfterRequires serialization and validation',
+    () {
+      final options = TaskOptions(
+        startAfterTaskIds: ['taskA', 'taskB', 'taskA', ''],
+        startAfterRequires: TaskStatus.complete,
+      );
+      expect(options.startAfterTaskIds, equals(['taskA', 'taskB']));
+      expect(options.startAfterRequires, equals(TaskStatus.complete));
+
+      final jsonMap = options.toJson();
+      expect(jsonMap['startAfterTaskIds'], equals(['taskA', 'taskB']));
+      expect(jsonMap['startAfterRequires'], equals(TaskStatus.complete.index));
+
+      final decoded = TaskOptions.fromJson(jsonMap);
+      expect(decoded.startAfterTaskIds, equals(['taskA', 'taskB']));
+      expect(decoded.startAfterRequires, equals(TaskStatus.complete));
+
+      final emptyNormalized = TaskOptions(startAfterTaskIds: ['', '']);
+      expect(emptyNormalized.startAfterTaskIds, isNull);
+
+      final updated = decoded.copyWith(
+        startAfterTaskIds: ['taskC'],
+        startAfterRequires: TaskStatus.failed,
+      );
+      expect(updated.startAfterTaskIds, equals(['taskC']));
+      expect(updated.startAfterRequires, equals(TaskStatus.failed));
+
+      final clearedIds = updated.copyWith(clearStartAfterTaskIds: true);
+      expect(clearedIds.startAfterTaskIds, isNull);
+      expect(clearedIds.startAfterRequires, equals(TaskStatus.failed));
+
+      final clearedBoth = clearedIds.copyWith(clearStartAfterRequires: true);
+      expect(clearedBoth.startAfterTaskIds, isNull);
+      expect(clearedBoth.startAfterRequires, isNull);
+
+      expect(
+        () => TaskOptions(startAfterRequires: TaskStatus.running),
+        throwsArgumentError,
+      );
+      expect(
+        () => TaskOptions(startAfterRequires: TaskStatus.enqueued),
+        throwsArgumentError,
+      );
+      expect(
+        () => TaskOptions(startAfterRequires: TaskStatus.paused),
+        throwsArgumentError,
+      );
+      expect(
+        () => updated.copyWith(startAfterRequires: TaskStatus.waitingToRetry),
+        throwsArgumentError,
+      );
+    },
+  );
 }

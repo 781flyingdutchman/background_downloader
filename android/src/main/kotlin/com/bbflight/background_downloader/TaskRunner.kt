@@ -429,6 +429,9 @@ open class TaskRunner(
                 if (task.options?.hasOnFinishCallback() == true) {
                     Callbacks.invokeOnTaskFinishedCallback(context, taskStatusUpdate)
                 }
+                if (task.logicalParentId() == null) {
+                    NativeDependent.onTaskFinalStatus(context, task.taskId, modifiedStatus)
+                }
             }
         }
 

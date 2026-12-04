@@ -55,6 +55,8 @@ internal object NativeStoreNamespaces {
     const val LOGICAL_TASKS = "logical_tasks"
     const val RETRY_TASKS = "retry_tasks"
     const val SCHEDULED_TASKS = "scheduled_tasks"
+    const val DEPENDENT_TASKS = "dependent_tasks"
+    const val RECENT_COMPLETIONS = "recent_completions"
 }
 
 internal interface KeyValueStore {

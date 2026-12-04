@@ -309,6 +309,8 @@ struct TaskOptions : Codable, Hashable {
     var auth: Auth?
     var subTaskOptions: SubTaskOptions? = nil
     var earliestStartTime: Int64? = nil
+    var startAfterTaskIds: [String]? = nil
+    var startAfterRequires: Int? = nil
     
     /// Return a copy with [subTaskOptions] set
     func withSubTaskOptions(_ subTaskOptions: SubTaskOptions) -> TaskOptions {
@@ -318,7 +320,9 @@ struct TaskOptions : Codable, Hashable {
             onTaskFinishedRawHandle: onTaskFinishedRawHandle,
             auth: auth,
             subTaskOptions: subTaskOptions,
-            earliestStartTime: earliestStartTime
+            earliestStartTime: earliestStartTime,
+            startAfterTaskIds: startAfterTaskIds,
+            startAfterRequires: startAfterRequires
         )
     }
     

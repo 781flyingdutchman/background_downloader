@@ -79,6 +79,48 @@ class TaskOptions {
   /// the past at enqueue time, the task starts immediately.
   final DateTime? earliestStartTime;
 
+  /// Optional list of `taskId`s that must finish before this task starts
+  /// executing.
+  ///
+  /// Matching semantics for [startAfterRequires]:
+  /// - `null` (default): **all** listed prerequisites must reach any final
+  ///   state before this task starts.
+  /// - [TaskStatus.complete]: **all** listed prerequisites must finish with
+  ///   [TaskStatus.complete]. If any prerequisite ends otherwise, the dependent
+  ///   task is discarded / emits [TaskStatus.canceled].
+  /// - [TaskStatus.failed], [TaskStatus.notFound], or [TaskStatus.canceled]:
+  ///   waits until **all** listed prerequisites reach a final state, and then
+  ///   starts if **any** prerequisite ended with [startAfterRequires] (otherwise
+  ///   discards / emits [TaskStatus.canceled]).
+  ///
+  /// While waiting on prerequisites, the task remains in [TaskStatus.enqueued].
+  ///
+  /// Additional behavior:
+  /// - **Recent completions (10-second window)**: If a prerequisite already
+  ///   finished within the last 10 seconds before enqueue, its recorded final
+  ///   status is used immediately. If a prerequisite is neither active nor in
+  ///   the 10-second recent-completions cache (or all prerequisites have already
+  ///   finished without satisfying [startAfterRequires]), `enqueue` rejects the
+  ///   dependent task and returns `false`.
+  /// - **Stale purge**: Dependent tasks waiting for longer than 24 hours are
+  ///   periodically purged (every 100 store accesses) and emit
+  ///   [TaskStatus.canceled].
+  /// - **Composes with [earliestStartTime]**: If both are set, the task waits
+  ///   until prerequisites finish with [startAfterRequires] satisfied and then
+  ///   defers until [earliestStartTime] if still in the future.
+  final List<String>? startAfterTaskIds;
+
+  /// Optional final [TaskStatus] condition applied across [startAfterTaskIds]
+  /// before this task may start.
+  ///
+  /// Must be a final state (`complete`, `failed`, `notFound`, or `canceled`),
+  /// or `null` to accept any final state:
+  /// - `complete`: all tasks in [startAfterTaskIds] must finish with `complete`.
+  /// - `failed` / `notFound` / `canceled`: waits for all tasks in
+  ///   [startAfterTaskIds] to finish, then runs if any finished with that status.
+  /// - `null`: all tasks in [startAfterTaskIds] must reach any final state.
+  final TaskStatus? startAfterRequires;
+
   /// Constructor for [TaskOptions], containing "native" callbacks:
   ///
   /// * `beforeTaskStart`: a callback called before a task starts executing.
@@ -96,6 +138,12 @@ class TaskOptions {
   ///    `onTaskStart`
   /// * `earliestStartTime`: optional earliest date/time at or after which the
   ///    task should begin executing
+  /// * `startAfterTaskIds`: optional list of prerequisite `taskId`s that must
+  ///    all finish before this task starts
+  /// * `startAfterRequires`: optional final [TaskStatus] condition for
+  ///    `startAfterTaskIds` (all must be `complete` if `complete`, any match once
+  ///    all finish for `failed`/`notFound`/`canceled`, or any final state if
+  ///    `null`)
   TaskOptions({
     BeforeTaskStartCallback? beforeTaskStart,
     OnTaskStartCallback? onTaskStart,
@@ -103,7 +151,10 @@ class TaskOptions {
     this.auth,
     this.subTaskOptions,
     DateTime? earliestStartTime,
+    List<String>? startAfterTaskIds,
+    this.startAfterRequires,
   }) : earliestStartTime = earliestStartTime?.toUtc(),
+       startAfterTaskIds = _normalizeStartAfterTaskIds(startAfterTaskIds),
        _beforeTaskStartRawHandle = beforeTaskStart != null
            ? PluginUtilities.getCallbackHandle(beforeTaskStart)?.toRawHandle()
            : null,
@@ -125,6 +176,26 @@ class TaskOptions {
       onTaskFinished == null || _onTaskFinishedRawHandle != null,
       _notTopLevel('onTaskFinished'),
     );
+    if (startAfterRequires != null && !startAfterRequires!.isFinalState) {
+      throw ArgumentError.value(
+        startAfterRequires,
+        'startAfterRequires',
+        'startAfterRequires must be a final TaskStatus (complete, failed, notFound, or canceled)',
+      );
+    }
+  }
+
+  static List<String>? _normalizeStartAfterTaskIds(List<String>? ids) {
+    if (ids == null || ids.isEmpty) {
+      return null;
+    }
+    final deduped = <String>{};
+    for (final id in ids) {
+      if (id.isNotEmpty) {
+        deduped.add(id);
+      }
+    }
+    return deduped.isEmpty ? null : List<String>.unmodifiable(deduped);
   }
 
   TaskOptions._raw(
@@ -134,6 +205,8 @@ class TaskOptions {
     required this.auth,
     required this.subTaskOptions,
     required this.earliestStartTime,
+    required this.startAfterTaskIds,
+    required this.startAfterRequires,
   });
 
   static String _notTopLevel(String callbackName) =>
@@ -156,6 +229,12 @@ class TaskOptions {
               (json['earliestStartTime'] as num).toInt(),
               isUtc: true,
             )
+          : null,
+      startAfterTaskIds = _normalizeStartAfterTaskIds(
+        (json['startAfterTaskIds'] as List?)?.cast<String>(),
+      ),
+      startAfterRequires = json['startAfterRequires'] != null
+          ? TaskStatus.values[(json['startAfterRequires'] as num).toInt()]
           : null;
 
   /// Returns a copy of this [TaskOptions] with optional overrides
@@ -165,18 +244,39 @@ class TaskOptions {
     bool clearSubTaskOptions = false,
     DateTime? earliestStartTime,
     bool clearEarliestStartTime = false,
-  }) => TaskOptions._raw(
-    _beforeTaskStartRawHandle,
-    _onTaskStartRawHandle,
-    _onTaskFinishedRawHandle,
-    auth: auth ?? this.auth,
-    subTaskOptions: clearSubTaskOptions
+    List<String>? startAfterTaskIds,
+    bool clearStartAfterTaskIds = false,
+    TaskStatus? startAfterRequires,
+    bool clearStartAfterRequires = false,
+  }) {
+    final resolvedRequires = clearStartAfterRequires
         ? null
-        : (subTaskOptions ?? this.subTaskOptions),
-    earliestStartTime: clearEarliestStartTime
-        ? null
-        : (earliestStartTime?.toUtc() ?? this.earliestStartTime),
-  );
+        : (startAfterRequires ?? this.startAfterRequires);
+    if (resolvedRequires != null && !resolvedRequires.isFinalState) {
+      throw ArgumentError.value(
+        resolvedRequires,
+        'startAfterRequires',
+        'startAfterRequires must be a final TaskStatus (complete, failed, notFound, or canceled)',
+      );
+    }
+    return TaskOptions._raw(
+      _beforeTaskStartRawHandle,
+      _onTaskStartRawHandle,
+      _onTaskFinishedRawHandle,
+      auth: auth ?? this.auth,
+      subTaskOptions: clearSubTaskOptions
+          ? null
+          : (subTaskOptions ?? this.subTaskOptions),
+      earliestStartTime: clearEarliestStartTime
+          ? null
+          : (earliestStartTime?.toUtc() ?? this.earliestStartTime),
+      startAfterTaskIds: clearStartAfterTaskIds
+          ? null
+          : (_normalizeStartAfterTaskIds(startAfterTaskIds) ??
+                this.startAfterTaskIds),
+      startAfterRequires: resolvedRequires,
+    );
+  }
 
   /// Returns the [BeforeTaskStartCallback] registered with this [TaskOptions], or null
   BeforeTaskStartCallback? get beforeTaskStartCallBack =>
@@ -217,5 +317,8 @@ class TaskOptions {
     if (subTaskOptions != null) 'subTaskOptions': subTaskOptions!.toJson(),
     if (earliestStartTime != null)
       'earliestStartTime': earliestStartTime!.toUtc().millisecondsSinceEpoch,
+    'startAfterTaskIds': ?startAfterTaskIds,
+    if (startAfterRequires != null)
+      'startAfterRequires': startAfterRequires!.index,
   };
 }

@@ -19,6 +19,7 @@ Use this index to find documentation for specific topics and keywords.
 *   **Cancel**: [Transfers](transfers.md#action-methods) and [Lifecycle](lifecycle.md#canceling-pausing-and-resuming-tasks) - canceling transfers and tasks
 *   **Callbacks**: [Database & Monitoring](database.md#option-2-using-callbacks) - using callbacks for status updates
 *   **CallbackTask**: [Logical Tasks (CallbackTask)](logical_tasks.md#3-running-scheduled--background-dart-callbacks-callbacktask) - running scheduled or background Dart callbacks via `LogicalTask`
+*   **Chaining tasks (`startAfterTaskIds`)**: [Lifecycle](lifecycle.md#chaining--dependent-tasks-startaftertaskids) - running tasks only after prerequisite tasks reach a final `TaskStatus`
 *   **Central monitoring**: [Database & Monitoring](database.md) - monitoring all tasks in one place
 *   **Cleanup**: [Database & Monitoring](database.md#automated-database-cleanup) - managing database size
 *   **Configuration**: [Configuration](CONFIG.md) - global settings
@@ -32,6 +33,7 @@ Use this index to find documentation for specific topics and keywords.
 *   **Database**: [Database & Monitoring](database.md) - persistent task tracking
 *   **DataTask**: [Requests](requests.md#datatask-scheduled-execution) - background server requests (no file)
 *   **Debug**: [Configuration](CONFIG.md#android-desktop-bypassing-https-tls-certificate-validation) - bypassing TLS for local testing
+*   **Dependent tasks (`startAfterTaskIds`)**: [Lifecycle](lifecycle.md#chaining--dependent-tasks-startaftertaskids) - multi-task fan-in, failure handlers, and post-transfer cleanup via `TaskOptions.startAfterTaskIds` and `startAfterRequires`
 *   **Directory**: [File Storage & Locations](storage.md) - specifying subdirectories
 *   **DownloadTask**: [Downloads](downloads.md#downloadtask) - creating a download task
 
@@ -103,6 +105,7 @@ Use this index to find documentation for specific topics and keywords.
 ## S
 *   **Scoping / FileDownloader.scoped**: [Transfers](transfers.md#7-scoping-with-filedownloaderscoped) - isolated namespaces for packages and modules
 *   **Scheduled execution (`earliestStartTime`)**: [Lifecycle](lifecycle.md#scheduled-execution-earlieststarttime) and [CallbackTask](logical_tasks.md#3-running-scheduled--background-dart-callbacks-callbacktask) - deferring task execution until a specific date/time
+*   **`startAfterTaskIds` / `startAfterRequires`**: [Lifecycle](lifecycle.md#chaining--dependent-tasks-startaftertaskids) - delaying task start until prerequisite tasks finish
 *   **Shared storage**: [File Storage & Locations](storage.md#shared-and-scoped-storage) - Photos, Downloads, etc.
 *   **Server suggested filename**: [Downloads](downloads.md#5-server-suggested-filenames) - using names from headers
 *   **Stall timeout**: [Transfers](transfers.md#9-network-aware-offline-resilience--stall-watchdog) - watchdog timeout for inactive transfers
@@ -114,6 +117,7 @@ Use this index to find documentation for specific topics and keywords.
 
 ## T
 *   **Task**: [Downloads](downloads.md) - base object for all operations
+*   **Task dependencies**: [Lifecycle](lifecycle.md#chaining--dependent-tasks-startaftertaskids) - chaining tasks and fan-in dependencies with `TaskOptions.startAfterTaskIds`
 *   **tempFilePath**: [Configuration](CONFIG.md#android-desktop-custom-temporary-directory-path) - configuring custom temporary directory path
 *   **Temporary directory**: [Configuration](CONFIG.md#android-desktop-custom-temporary-directory-path) and [File Storage](storage.md#the-basedirectory-enum) - managing temp storage
 *   **Timeout**: [Configuration](CONFIG.md#timeouts) - setting timeouts

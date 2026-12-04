@@ -139,7 +139,8 @@ enum NativeScheduled {
         task: Task,
         rawTaskJsonString: String,
         notificationConfigJsonString: String?,
-        earliestStartDate: Date
+        earliestStartDate: Date,
+        skipEnqueuedStatusUpdate: Bool = false
     ) async -> Bool {
         let isLogical = isLogicalTask(task: task)
         if isLogical {
@@ -207,13 +208,17 @@ enum NativeScheduled {
             sentinelTask.priority = 1 - Float(task.priority) / 10
             sentinelTask.earliestBeginDate = earliestStartDate
             sentinelTask.resume()
-            processStatusUpdate(task: task, status: .enqueued)
-            await registerEnqueue(task: task, notificationConfigJsonString: notificationConfigJsonString, success: true)
+            if !skipEnqueuedStatusUpdate {
+                processStatusUpdate(task: task, status: .enqueued)
+                await registerEnqueue(task: task, notificationConfigJsonString: notificationConfigJsonString, success: true)
+            }
             return true
         }
 
-        processStatusUpdate(task: task, status: .enqueued)
-        await registerEnqueue(task: task, notificationConfigJsonString: notificationConfigJsonString, success: true)
+        if !skipEnqueuedStatusUpdate {
+            processStatusUpdate(task: task, status: .enqueued)
+            await registerEnqueue(task: task, notificationConfigJsonString: notificationConfigJsonString, success: true)
+        }
 
         let ok = await BDPlugin.instance.doEnqueue(
             taskJsonString: rawTaskJsonString,

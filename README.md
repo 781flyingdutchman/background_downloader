@@ -51,6 +51,7 @@ print('Downloaded to: ${file.path}');
 - **Scoping & Isolation**: Modularize downloads in plugins or sub-features with isolated namespaces using [`FileDownloader.scoped('my_feature')`](doc/transfers.md#7-scoping-with-filedownloaderscoped).
 - **Network Resilience**: Automatic offline holding and resume, plus configurable stall detection (`stallTimeout`).
 - **Extensible Logical Tasks (HLS, MPEG-DASH & CallbackTask)**: Build multi-step background protocols purely in Dart via [`LogicalTask`](doc/logical_tasks.md), including opt-in HLS (`.m3u8`), MPEG-DASH (`.mpd`), and scheduled/background Dart callbacks ([`CallbackTask`](doc/logical_tasks.md#3-running-scheduled--background-dart-callbacks-callbacktask) with `TaskOptions.earliestStartTime`).
+- **Scheduled & Dependent Task Chaining**: Defer tasks with `TaskOptions.earliestStartTime`, or chain multi-step workflows (fan-in, cleanup callbacks, failure handlers) with [`TaskOptions.startAfterTaskIds` & `startAfterRequires`](doc/lifecycle.md#chaining--dependent-tasks-startaftertaskids).
 
 See the **[Transfers Guide](doc/transfers.md)** for complete details and examples.
 
@@ -122,7 +123,7 @@ Check the **[Topic Index](doc/topic_index.md)** or specific guides:
 * **[Database & Central Monitoring](doc/database.md)**: Event streams, callbacks, and persistent database tracking.
 * **[Status & Progress Updates](doc/status_updates.md)**: Status lifecycles and progress events.
 * **[File Storage & Locations](doc/storage.md)**: Scoped storage, app directories, moving files to Photos/Downloads.
-* **[Lifecycle & Queue Management](doc/lifecycle.md)**: Pausing, resuming, canceling, task queues, holding queues, and auth callbacks.
+* **[Lifecycle & Queue Management](doc/lifecycle.md)**: Pausing, resuming, canceling, scheduled execution (`earliestStartTime`), dependent task chaining (`startAfterTaskIds`), task queues, holding queues, and auth callbacks.
 * **[Permissions](doc/permissions.md)**: Android & iOS permissions setup.
 * **[Server Requests & Cookies](doc/requests.md)**: Immediate HTTP requests and cookie handling.
 * **[Optional Parameters](doc/parameters.md)**: Headers, retries, priority, metadata, hints, and timeouts.

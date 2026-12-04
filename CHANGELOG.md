@@ -11,7 +11,12 @@
   * **iOS:** Persisted in `NativeStore` and scheduled via `URLSessionTask.earliestBeginDate` (using a zero-byte canceled sentinel `URLSessionDownloadTask` for `LogicalTask` wake-ups)
   * **Desktop:** Scheduled with an in-process Dart `Timer` while the app process is running
   * Full integration with `allTasks`, `taskForId`, `cancel`, `reset`, `pause`/`resume`, and `HoldingQueue`
-* **Example:** Add live HLS (`HlsDownloadTask`) download workflow and 1-minute scheduled `CallbackTask` workflow to `example/lib/main.dart`
+* **All:** Add **Dependent / Chained Tasks** via `TaskOptions.startAfterTaskIds` and `TaskOptions.startAfterRequires` (also exposed directly on `CallbackTask.create`):
+  * Support multi-task fan-in, fan-out, and chaining (wait for all listed `taskId`s to finish: `TaskStatus.complete` requires all to complete, `null` accepts any final outcome, and `failed`/`notFound`/`canceled` waits for all to finish and runs if any matched), composable with `TaskOptions.earliestStartTime`
+  * Maintain a 10-second recent-completions window so fast-finishing prerequisites still satisfy immediately following enqueues, while missing, unsatisfied, or cyclic dependencies cleanly reject `enqueue()` with `false`
+  * Cancel waiting dependent tasks automatically when `startAfterRequires` is not satisfied (cascading downstream on `TaskStatus.complete` failure) and purge stale >24h dependent tasks every 100 store accesses
+  * Full integration across Android, iOS, and Desktop (`allTasks`, `taskForId`, `cancel`, `reset`, `pause`/`resume`, `HoldingQueue`, and `NativeStore`)
+* **Example:** Add live HLS (`HlsDownloadTask`) download workflow, 1-minute scheduled `CallbackTask` workflow, and multi-task dependent/chained workflow (`Step 1A` + `Step 1B` → `Step 2`) to `example/lib/main.dart`
 
 ### Changed
 * **Android, iOS:** Replace legacy `SharedPreferences`/`UserDefaults` task storage with a unified, WAL-mode **SQLite `NativeStore`** (with automatic one-time migration), significantly improving background execution reliability, crash resilience, and concurrency safety across persisted status/progress updates, resume data, temp upload files, `HoldingQueue`, `LogicalTask`s, retries, and scheduled tasks
@@ -23,7 +28,7 @@
 * **All:** Prevent `TransferProgressBar` horizontal overflow and add `TransferListTile.contentPadding`
 
 ### Docs
-* Add `doc/logical_tasks.md` covering `LogicalTask`, HLS, MPEG-DASH, and `CallbackTask`, and document `TaskOptions.earliestStartTime` platform behavior and limitations in `doc/lifecycle.md` and `doc/topic_index.md`
+* Add `doc/logical_tasks.md` covering `LogicalTask`, HLS, MPEG-DASH, and `CallbackTask`, and document `TaskOptions.earliestStartTime` and `startAfterTaskIds` / `startAfterRequires` in `doc/lifecycle.md`, `doc/topic_index.md`, and `README.md`
 
 ## 9.6.8
 

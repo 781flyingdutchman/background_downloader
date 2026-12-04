@@ -302,6 +302,26 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         if let decodedTask = taskFrom(jsonString: taskJsonString) {
             _ = await NativeRetry.cancelRetry(taskId: decodedTask.taskId, emitCanceled: false)
             _ = await NativeScheduled.cancelScheduled(taskId: decodedTask.taskId, emitCanceled: false)
+            _ = NativeDependent.cancelDependent(taskId: decodedTask.taskId, emitCanceled: false)
+            if !isResume {
+                switch await NativeDependent.evaluateDependencies(task: decodedTask) {
+                case .discard:
+                    postResult(result: result, value: false)
+                    return
+                case .wait(let remainingIds, let matchedAny):
+                    let ok = await NativeDependent.enqueueDependent(
+                        task: decodedTask,
+                        rawTaskJsonString: taskJsonString,
+                        notificationConfigJsonString: notificationConfigJsonString,
+                        remainingIds: remainingIds,
+                        initialMatchedAny: matchedAny
+                    )
+                    postResult(result: result, value: ok)
+                    return
+                case .startImmediately:
+                    break
+                }
+            }
             if isLogicalTask(task: decodedTask) {
                 let success: Bool
                 if !isResume, let earliestDate = NativeScheduled.shouldSchedule(task: decodedTask) {
@@ -383,6 +403,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                     let notificationConfigJsonString = notificationConfig != nil ? try? String(data: JSONEncoder().encode(notificationConfig), encoding: .utf8) : nil
                     if isLogicalTask(task: task) {
                         _ = await NativeScheduled.cancelScheduled(taskId: task.taskId, emitCanceled: false)
+                        _ = NativeDependent.cancelDependent(taskId: task.taskId, emitCanceled: false)
                         let rawJson: String?
                         if let rawTaskDicts,
                            rawTaskDicts.indices.contains(index),
@@ -393,6 +414,23 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                             rawJson = jsonStringFor(task: task)
                         }
                         if let rawJson {
+                            switch await NativeDependent.evaluateDependencies(task: task) {
+                            case .discard:
+                                results.append(false)
+                                continue
+                            case .wait(let remainingIds, let matchedAny):
+                                let ok = await NativeDependent.enqueueDependent(
+                                    task: task,
+                                    rawTaskJsonString: rawJson,
+                                    notificationConfigJsonString: notificationConfigJsonString,
+                                    remainingIds: remainingIds,
+                                    initialMatchedAny: matchedAny
+                                )
+                                results.append(ok)
+                                continue
+                            case .startImmediately:
+                                break
+                            }
                             let success: Bool
                             if let earliestDate = NativeScheduled.shouldSchedule(task: task) {
                                 success = await NativeScheduled.schedule(
@@ -417,6 +455,24 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                     }
                     _ = await NativeRetry.cancelRetry(taskId: task.taskId, emitCanceled: false)
                     _ = await NativeScheduled.cancelScheduled(taskId: task.taskId, emitCanceled: false)
+                    _ = NativeDependent.cancelDependent(taskId: task.taskId, emitCanceled: false)
+                    switch await NativeDependent.evaluateDependencies(task: task) {
+                    case .discard:
+                        results.append(false)
+                        continue
+                    case .wait(let remainingIds, let matchedAny):
+                        let ok = await NativeDependent.enqueueDependent(
+                            task: task,
+                            rawTaskJsonString: taskJsonString,
+                            notificationConfigJsonString: notificationConfigJsonString,
+                            remainingIds: remainingIds,
+                            initialMatchedAny: matchedAny
+                        )
+                        results.append(ok)
+                        continue
+                    case .startImmediately:
+                        break
+                    }
                     if let earliestDate = NativeScheduled.shouldSchedule(task: task) {
                         let success = await NativeScheduled.schedule(
                             task: task,
@@ -751,7 +807,8 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     /// Returns the number of tasks canceled
     private func methodReset(call: FlutterMethodCall, result: @escaping FlutterResult) async {
         let group = call.arguments as! String
-        var counter = await LogicalTaskManager.shared.reset(group: group)
+        var counter = NativeDependent.resetGroup(group)
+        counter += await LogicalTaskManager.shared.reset(group: group)
         counter += await NativeRetry.resetGroup(group)
         counter += await NativeScheduled.resetGroup(group)
         let hq = BDPlugin.currentHoldingQueue()
@@ -814,6 +871,13 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 tasksAsListOfJsonStrings.append(scheduledJson)
             }
         }
+        for dependentJson in NativeDependent.allTaskJsonStrings(group: group) {
+            if let task = taskFrom(jsonString: dependentJson),
+               logicalParentId(task: task) == nil,
+               seenTaskIds.insert(task.taskId).inserted {
+                tasksAsListOfJsonStrings.append(dependentJson)
+            }
+        }
         let retryTaskIds = NativeRetry.allTaskIds()
         if includeWaitingToRetry {
             for retryTask in NativeRetry.allTasks(group: group) where logicalParentId(task: retryTask) == nil {
@@ -862,6 +926,9 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         os_log("Canceling taskIds %@", log: log, type: .info, taskIds)
         var nonLogicalIds = [String]()
         for id in taskIds {
+            if NativeDependent.cancelDependent(taskId: id, emitCanceled: true) {
+                continue
+            }
             if await NativeScheduled.cancelScheduled(taskId: id, emitCanceled: true) {
                 continue
             }
@@ -906,6 +973,12 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
            let scheduledTask = taskFrom(jsonString: scheduledJson),
            logicalParentId(task: scheduledTask) == nil {
             result(scheduledJson)
+            return
+        }
+        if let dependentJson = NativeDependent.taskJsonString(forId: taskId),
+           let dependentTask = taskFrom(jsonString: dependentJson),
+           logicalParentId(task: dependentTask) == nil {
+            result(dependentJson)
             return
         }
         if let retryTask = NativeRetry.taskForId(taskId),
@@ -969,6 +1042,9 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     /// - Parameter taskId: The ID of the task to pause.
     /// - Returns: `true` if the pause was likely successful, `false` otherwise.
     func pauseSingleTask(taskId: String) async -> Bool {
+        if NativeDependent.has(taskId: taskId) {
+            return NativeDependent.pauseDependent(taskId: taskId)
+        }
         if NativeScheduled.has(taskId: taskId) {
             return await NativeScheduled.pauseScheduled(taskId: taskId)
         }

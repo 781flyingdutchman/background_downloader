@@ -66,8 +66,11 @@ extension type const CallbackTask(LogicalTask task) implements LogicalTask {
     };
   }
 
-  /// Creates a [CallbackTask] that invokes [callback] immediately or at/after
-  /// [earliestStartTime].
+  /// Creates a [CallbackTask] that invokes [callback] immediately, at/after
+  /// [earliestStartTime], and/or after [startAfterTaskIds] finish satisfying
+  /// [startAfterRequires] (all must be `complete`, any must match for
+  /// `failed`/`notFound`/`canceled` after all finish, or any final state if
+  /// `null`).
   ///
   /// [callback] must be a top-level or static function annotated with
   /// `@pragma('vm:entry-point')`.
@@ -75,11 +78,13 @@ extension type const CallbackTask(LogicalTask task) implements LogicalTask {
   /// Optional [data] must be JSON-encodable and is accessible inside [callback]
   /// via [CallbackTask.dataOf(context)].
   ///
-  /// If both [earliestStartTime] and [options] are provided,
-  /// [earliestStartTime] takes precedence via `options.copyWith(...)`.
+  /// If [earliestStartTime], [startAfterTaskIds], or [startAfterRequires] are
+  /// provided alongside [options], they are merged via `options.copyWith(...)`.
   factory CallbackTask.create({
     required CallbackTaskFunction callback,
     DateTime? earliestStartTime,
+    List<String>? startAfterTaskIds,
+    TaskStatus? startAfterRequires,
     Map<String, dynamic>? data,
     String url = '',
     String? taskId,
@@ -108,9 +113,15 @@ extension type const CallbackTask(LogicalTask task) implements LogicalTask {
         'marked with @pragma("vm:entry-point")',
       );
     }
-    final resolvedOptions = earliestStartTime != null
+    final hasOverrides =
+        earliestStartTime != null ||
+        startAfterTaskIds != null ||
+        startAfterRequires != null;
+    final resolvedOptions = hasOverrides
         ? (options ?? TaskOptions()).copyWith(
             earliestStartTime: earliestStartTime,
+            startAfterTaskIds: startAfterTaskIds,
+            startAfterRequires: startAfterRequires,
           )
         : options;
     return CallbackTask(

@@ -18,6 +18,8 @@ enum NativeStoreNamespace: String {
     case logicalTasks = "logical_tasks"
     case retryTasks = "retry_tasks"
     case scheduledTasks = "scheduled_tasks"
+    case dependentTasks = "dependent_tasks"
+    case recentCompletions = "recent_completions"
 }
 
 struct HoldingQueueItemMeta {

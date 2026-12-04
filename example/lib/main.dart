@@ -63,6 +63,8 @@ class _MyAppState extends State<MyApp> {
   String hlsStatusMessage = '';
   bool callbackInProgress = false;
   String callbackStatusMessage = '';
+  bool dependentInProgress = false;
+  String dependentStatusMessage = '';
   final _scaffoldMessengerKey = GlobalKey<ScaffoldMessengerState>();
 
   @override
@@ -539,6 +541,100 @@ class _MyAppState extends State<MyApp> {
     }
   }
 
+  /// Demonstrates multi-task dependencies (`startAfterTaskIds` and `startAfterRequires`).
+  ///
+  /// Starts two concurrent downloads (`Step 1A` and `Step 1B`) and immediately
+  /// enqueues `Step 2`, which stays queued until both `Step 1A` and `Step 1B`
+  /// finish with `TaskStatus.complete` (or is canceled if either fails/cancels).
+  Future<void> processDependentTasks() async {
+    if (dependentInProgress) return;
+    setState(() {
+      dependentInProgress = true;
+      dependentStatusMessage = 'Starting Step 1A & Step 1B; Step 2 waiting...';
+    });
+
+    final suffix = Random().nextInt(10000);
+    final task1a = DownloadTask(
+      url: 'https://storage.googleapis.com/approachcharts/test/5MB-test.ZIP',
+      filename: 'Step_1A_$suffix.zip',
+      displayName: 'Step 1A',
+      updates: Updates.statusAndProgress,
+    );
+    final task1b = DownloadTask(
+      url: downloadWithError
+          ? 'https://storage.googleapis.com/approachcharts/test/does_not_exist.zip'
+          : 'https://storage.googleapis.com/approachcharts/test/5MB-test.ZIP',
+      filename: 'Step_1B_$suffix.zip',
+      displayName: 'Step 1B',
+      updates: Updates.statusAndProgress,
+    );
+    final task2 = DownloadTask(
+      url: 'https://storage.googleapis.com/approachcharts/test/5MB-test.ZIP',
+      filename: 'Step_2_Final_$suffix.zip',
+      displayName: 'Step 2 (Waits for 1A & 1B)',
+      updates: Updates.statusAndProgress,
+      options: TaskOptions(
+        startAfterTaskIds: [task1a.taskId, task1b.taskId],
+        startAfterRequires: TaskStatus.complete,
+      ),
+    );
+
+    Transfer? transfer2;
+    void onStep2StatusChanged() {
+      final status = transfer2?.status;
+      if (!mounted || status == null) return;
+      final message = switch (status) {
+        TaskStatus.enqueued => 'Step 2 queued, waiting for Step 1A & Step 1B',
+        TaskStatus.running => 'Prerequisites complete — running Step 2...',
+        TaskStatus.complete =>
+          'All steps complete! Step 2 finished after 1A & 1B.',
+        TaskStatus.canceled =>
+          'Step 2 canceled (prerequisite did not complete)',
+        _ => 'Step 2 status: ${status.name}',
+      };
+      setState(() {
+        dependentStatusMessage = message;
+      });
+    }
+
+    try {
+      await Future.wait([
+        FileDownloader().transfers.start(task1a),
+        FileDownloader().transfers.start(task1b),
+      ]);
+      transfer2 = await FileDownloader().transfers.start(task2);
+      transfer2.statusNotifier.addListener(onStep2StatusChanged);
+      onStep2StatusChanged();
+
+      final result = await transfer2.result;
+      if (!mounted) return;
+      final snackMessage = switch (result.status) {
+        TaskStatus.complete => 'Dependent Step 2 completed after 1A & 1B!',
+        TaskStatus.canceled => 'Dependent Step 2 canceled because a prerequisite failed or canceled.',
+        _ => 'Dependent Step 2 ended with ${result.status.name}',
+      };
+      setState(() {
+        dependentStatusMessage = snackMessage;
+      });
+      _scaffoldMessengerKey.currentState?.showSnackBar(
+        SnackBar(content: Text(snackMessage)),
+      );
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          dependentStatusMessage = 'Dependent tasks error: $e';
+        });
+      }
+    } finally {
+      transfer2?.statusNotifier.removeListener(onStep2StatusChanged);
+      if (mounted) {
+        setState(() {
+          dependentInProgress = false;
+        });
+      }
+    }
+  }
+
   /// Process destination directory picker on mobile using UriDownloadTask and transfers.start.
   Future<void> processPickDirectory() async {
     final uri = await FileDownloader().uri.pickDirectory();
@@ -604,6 +700,7 @@ class _MyAppState extends State<MyApp> {
                   batchProgressMessage = '';
                   hlsStatusMessage = '';
                   callbackStatusMessage = '';
+                  dependentStatusMessage = '';
                 });
               },
             ),
@@ -946,6 +1043,34 @@ class _MyAppState extends State<MyApp> {
                         ),
                       ),
 
+                      // Workflow 5: Chained / Dependent Tasks
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text(
+                          'Chained / Dependent Tasks',
+                          style: TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        subtitle: Text(
+                          dependentStatusMessage.isNotEmpty
+                              ? dependentStatusMessage
+                              : 'Starts Step 1A & Step 1B concurrently, then runs Step 2 via startAfterTaskIds',
+                        ),
+                        trailing: ElevatedButton(
+                          onPressed: dependentInProgress
+                              ? null
+                              : processDependentTasks,
+                          child: dependentInProgress
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Text('Run Chain'),
+                        ),
+                      ),
+
                       // Workflow 4: URI Directory Picker (Mobile only)
                       if (onMobile) ...[
                         const Divider(),
@@ -1012,6 +1137,7 @@ class _MyAppState extends State<MyApp> {
                                     batchProgressMessage = '';
                                     hlsStatusMessage = '';
                                     callbackStatusMessage = '';
+                                    dependentStatusMessage = '';
                                   });
                                 },
                                 child: const Text('Clear All'),

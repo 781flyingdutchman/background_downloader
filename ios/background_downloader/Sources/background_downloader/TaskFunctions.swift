@@ -695,6 +695,7 @@ func processStatusUpdate(
                 }
             }
         }
+        NativeDependent.onTaskFinalStatus(taskId: task.taskId, status: status)
     }
 }
 

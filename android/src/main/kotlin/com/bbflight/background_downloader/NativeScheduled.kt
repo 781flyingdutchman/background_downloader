@@ -133,7 +133,8 @@ internal object NativeScheduled {
         task: Task,
         notificationConfigJsonString: String?,
         prefs: SharedPreferences,
-        plugin: BDPlugin? = null
+        plugin: BDPlugin? = null,
+        skipEnqueuedStatusUpdate: Boolean = false
     ): Boolean {
         val appContext = context.applicationContext
         if (task.isLogicalTask()) {
@@ -191,20 +192,22 @@ internal object NativeScheduled {
         if (notificationConfigJsonString != null) {
             BDPlugin.notificationConfigJsonStrings[item.task.taskId] = notificationConfigJsonString
         }
-        TaskRunner.processStatusUpdate(
-            item.task,
-            TaskStatus.enqueued,
-            prefs,
-            context = appContext
-        )
-        NotificationService.registerEnqueue(
-            EnqueueItem(
-                context = appContext,
-                task = item.task,
-                notificationConfigJsonString = notificationConfigJsonString
-            ),
-            success = true
-        )
+        if (!skipEnqueuedStatusUpdate) {
+            TaskRunner.processStatusUpdate(
+                item.task,
+                TaskStatus.enqueued,
+                prefs,
+                context = appContext
+            )
+            NotificationService.registerEnqueue(
+                EnqueueItem(
+                    context = appContext,
+                    task = item.task,
+                    notificationConfigJsonString = notificationConfigJsonString
+                ),
+                success = true
+            )
+        }
         return true
     }
 

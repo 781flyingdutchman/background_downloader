@@ -457,6 +457,9 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             val logicalIds = mutableListOf<String>()
             val regularIds = mutableListOf<String>()
             for (taskId in taskIds) {
+                if (NativeDependent.cancelDependent(context, taskId, emitCanceled = true)) {
+                    continue
+                }
                 if (LogicalTaskManager.hasTask(context, taskId)) {
                     logicalIds.add(taskId)
                 } else {
@@ -864,6 +867,19 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             val notificationConfigJsonString = args[1] as String?
             if (task.isLogicalTask()) {
                 NativeScheduled.cancelScheduled(applicationContext, task.taskId, emitCanceled = false)
+                NativeDependent.cancelDependent(applicationContext, task.taskId, emitCanceled = false)
+                when (val decision = NativeDependent.evaluateDependencies(applicationContext, task)) {
+                    EnqueueDependencyDecision.Discard -> return@withContext false
+                    is EnqueueDependencyDecision.Wait -> return@withContext NativeDependent.enqueueDependent(
+                        applicationContext,
+                        task,
+                        notificationConfigJsonString,
+                        decision.remainingIds,
+                        initialMatchedAny = decision.matchedAny,
+                        plugin = this@BDPlugin
+                    )
+                    EnqueueDependencyDecision.StartImmediately -> {}
+                }
                 if (NativeScheduled.computeDelayMillis(task) != null) {
                     return@withContext NativeScheduled.schedule(
                         applicationContext,
@@ -912,6 +928,21 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             }
             NativeRetry.cancelRetry(applicationContext, task.taskId, emitCanceled = false)
             NativeScheduled.cancelScheduled(applicationContext, task.taskId, emitCanceled = false)
+            NativeDependent.cancelDependent(applicationContext, task.taskId, emitCanceled = false)
+            if (!isResume) {
+                when (val decision = NativeDependent.evaluateDependencies(applicationContext, task)) {
+                    EnqueueDependencyDecision.Discard -> return@withContext false
+                    is EnqueueDependencyDecision.Wait -> return@withContext NativeDependent.enqueueDependent(
+                        applicationContext,
+                        task,
+                        notificationConfigJsonString,
+                        decision.remainingIds,
+                        initialMatchedAny = decision.matchedAny,
+                        plugin = this@BDPlugin
+                    )
+                    EnqueueDependencyDecision.StartImmediately -> {}
+                }
+            }
             if (!isResume && NativeScheduled.computeDelayMillis(task) != null) {
                 return@withContext NativeScheduled.schedule(
                     applicationContext,
@@ -979,6 +1010,27 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                         notificationConfig?.let { bdJson.encodeToString(it) }
                     if (task.isLogicalTask()) {
                         NativeScheduled.cancelScheduled(applicationContext, task.taskId, emitCanceled = false)
+                        NativeDependent.cancelDependent(applicationContext, task.taskId, emitCanceled = false)
+                        when (val decision = NativeDependent.evaluateDependencies(applicationContext, task)) {
+                            EnqueueDependencyDecision.Discard -> {
+                                results.add(false)
+                                continue
+                            }
+                            is EnqueueDependencyDecision.Wait -> {
+                                results.add(
+                                    NativeDependent.enqueueDependent(
+                                        applicationContext,
+                                        task,
+                                        notificationConfigJsonString,
+                                        decision.remainingIds,
+                                        initialMatchedAny = decision.matchedAny,
+                                        plugin = plugin
+                                    )
+                                )
+                                continue
+                            }
+                            EnqueueDependencyDecision.StartImmediately -> {}
+                        }
                         if (NativeScheduled.computeDelayMillis(task) != null) {
                             results.add(
                                 NativeScheduled.schedule(
@@ -1028,6 +1080,27 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                         pausedTaskIds.remove(task.taskId) // reset flag from an earlier pause
                         NativeRetry.cancelRetry(applicationContext, task.taskId, emitCanceled = false)
                         NativeScheduled.cancelScheduled(applicationContext, task.taskId, emitCanceled = false)
+                        NativeDependent.cancelDependent(applicationContext, task.taskId, emitCanceled = false)
+                        when (val decision = NativeDependent.evaluateDependencies(applicationContext, task)) {
+                            EnqueueDependencyDecision.Discard -> {
+                                results.add(false)
+                                continue
+                            }
+                            is EnqueueDependencyDecision.Wait -> {
+                                results.add(
+                                    NativeDependent.enqueueDependent(
+                                        applicationContext,
+                                        task,
+                                        notificationConfigJsonString,
+                                        decision.remainingIds,
+                                        initialMatchedAny = decision.matchedAny,
+                                        plugin = plugin
+                                    )
+                                )
+                                continue
+                            }
+                            EnqueueDependencyDecision.StartImmediately -> {}
+                        }
                         if (NativeScheduled.computeDelayMillis(task) != null) {
                             results.add(
                                 NativeScheduled.schedule(
@@ -1092,11 +1165,12 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
      */
     private suspend fun methodReset(call: MethodCall): Int = withContext(defaultScope.coroutineContext) {
         val group = call.arguments as String
+        val dependentCount = NativeDependent.resetGroup(applicationContext, group)
         val logicalCount = LogicalTaskManager.reset(applicationContext, group)
         val retryCount = NativeRetry.resetGroup(applicationContext, group)
         val scheduledCount = NativeScheduled.resetGroup(applicationContext, group)
         withHoldingQueueLock(applicationContext) { hq ->
-            var counter = logicalCount + retryCount + scheduledCount + (hq?.cancelAllTasks(applicationContext, group) ?: 0)
+            var counter = dependentCount + logicalCount + retryCount + scheduledCount + (hq?.cancelAllTasks(applicationContext, group) ?: 0)
             val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
             val tasksMap = NativeStore.getInstance(applicationContext).getAllTasks()
             val workManager = WorkManager.getInstance(applicationContext)
@@ -1193,6 +1267,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             }
             val logicalTasks = LogicalTaskManager.allTasks(applicationContext, group)
             val scheduledTasks = NativeScheduled.allTasks(applicationContext, group)
+            val dependentTasks = NativeDependent.allTasks(applicationContext, group)
             val retryTasks = if (includeWaitingToRetry) {
                 NativeRetry.allTasks(applicationContext, group)
             } else {
@@ -1209,6 +1284,11 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                 for (scheduledTask in scheduledTasks) {
                     if (scheduledTask.logicalParentId() == null && seenTaskIds.add(scheduledTask.taskId)) {
                         tasksAsListOfJsonStrings.add(bdJson.encodeToString(scheduledTask))
+                    }
+                }
+                for (dependentTask in dependentTasks) {
+                    if (dependentTask.logicalParentId() == null && seenTaskIds.add(dependentTask.taskId)) {
+                        tasksAsListOfJsonStrings.add(bdJson.encodeToString(dependentTask))
                     }
                 }
                 for (retryTask in retryTasks) {
@@ -1345,6 +1425,11 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             if (scheduledTask != null) {
                 return@withContext bdJson.encodeToString(scheduledTask)
             }
+            val dependentTask = NativeDependent.taskForId(applicationContext, taskId)
+                ?.takeIf { it.logicalParentId() == null }
+            if (dependentTask != null) {
+                return@withContext bdJson.encodeToString(dependentTask)
+            }
             val retryTask = NativeRetry.taskForId(applicationContext, taskId)
                 ?.takeIf { it.logicalParentId() == null }
             if (retryTask != null) {
@@ -1366,7 +1451,9 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
     private suspend fun methodPause(call: MethodCall): Boolean =
         withContext(defaultScope.coroutineContext) {
             val taskId = call.arguments as String
-            if (LogicalTaskManager.hasTask(applicationContext, taskId)) {
+            if (NativeDependent.hasTask(applicationContext, taskId)) {
+                NativeDependent.pauseDependent(applicationContext, taskId)
+            } else if (LogicalTaskManager.hasTask(applicationContext, taskId)) {
                 LogicalTaskManager.pause(applicationContext, taskId)
             } else if (NativeScheduled.hasTask(applicationContext, taskId)) {
                 NativeScheduled.pauseScheduled(applicationContext, taskId)
@@ -1391,7 +1478,9 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             val hq = ensureHoldingQueue(applicationContext)
             taskIds.map { taskId ->
                 if (taskId is String) {
-                    if (LogicalTaskManager.hasTask(applicationContext, taskId)) {
+                    if (NativeDependent.hasTask(applicationContext, taskId)) {
+                        NativeDependent.pauseDependent(applicationContext, taskId)
+                    } else if (LogicalTaskManager.hasTask(applicationContext, taskId)) {
                         LogicalTaskManager.pause(applicationContext, taskId)
                     } else if (NativeScheduled.hasTask(applicationContext, taskId)) {
                         NativeScheduled.pauseScheduled(applicationContext, taskId)

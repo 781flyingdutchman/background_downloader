@@ -247,8 +247,19 @@ You can also run a `CallbackTask` with `FileDownloader().enqueue(task)` (listeni
 
 * **`callback`** *(required)*: Top-level or static `CallbackTaskFunction` (`Future<TaskStatusUpdate?> Function(LogicalTaskContext)`) marked `@pragma('vm:entry-point')`.
 * **`earliestStartTime`**: Optional `DateTime` deferred via `TaskOptions.earliestStartTime` (overrides `options?.earliestStartTime` if both are supplied).
+* **`startAfterTaskIds` & `startAfterRequires`**: Optional list of prerequisite `taskId`s and final `TaskStatus` condition forwarded to `TaskOptions` (`TaskStatus.complete` requires all to succeed, `null` accepts any final outcome across all, and `failed`/`notFound`/`canceled` waits for all to finish and runs if any matched) — see [Chaining & Dependent Tasks (`startAfterTaskIds`)](lifecycle.md#chaining--dependent-tasks-startaftertaskids).
 * **`data`**: Optional JSON-encodable `Map<String, dynamic>` passed to the callback; read it inside your callback with `CallbackTask.dataOf(context)` (or on an instance via `callbackTask.data`).
 * **Standard `Task` options**: Supports `options`, `metaData`, `displayName`, `group`, `updates`, `requiresWiFi`, `priority`, `notificationConfig`, `url`, `taskId`, `filename`, `directory`, and `baseDirectory`. `allowPause` is `false` because a running Dart callback cannot be paused mid-execution (you can still cancel a scheduled `CallbackTask` via `cancelTaskWithId` or `reset` before `earliestStartTime`).
+
+```dart
+final cleanupTask = CallbackTask.create(
+  callback: runCleanup,
+  data: {'folder': 'exports'},
+  startAfterTaskIds: [download1.taskId, download2.taskId],
+  startAfterRequires: TaskStatus.complete, // or null for any final status
+);
+await FileDownloader().enqueue(cleanupTask);
+```
 
 > [!IMPORTANT]
 > **Platform & background notes:**

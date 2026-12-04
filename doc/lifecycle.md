@@ -228,6 +228,72 @@ While waiting for `earliestStartTime`, the task remains in `TaskStatus.enqueued`
 > * **Android**: Uses a `WorkManager` `OneTimeWorkRequest` with `initialDelay`. Survives app termination and device reboots, subject to Android Doze/battery optimization. Not supported for `ParallelDownloadTask`.
 > * **Desktop (macOS, Windows, Linux)**: Uses an in-process Dart `Timer`, so scheduled tasks only execute while the application process remains running. Not supported for `ParallelDownloadTask`.
 
+### Chaining & Dependent Tasks (`startAfterTaskIds`)
+
+To delay a task until one or more earlier tasks finish—for example, running a follow-up upload, an aggregation step, or a post-download cleanup [`CallbackTask`](logical_tasks.md#3-running-scheduled--background-dart-callbacks-callbacktask)—set `startAfterTaskIds` (and optionally `startAfterRequires`) on [`TaskOptions`](https://pub.dev/documentation/background_downloader/latest/background_downloader/TaskOptions-class.html):
+
+* **`startAfterTaskIds`**: A list of prerequisite `taskId` strings. **Every** listed prerequisite must finish before the dependent task is eligible to start (supporting fan-in from multiple concurrent prerequisites, fan-out where several tasks share a prerequisite, and multi-step chains).
+* **`startAfterRequires`**: An optional final [`TaskStatus`](https://pub.dev/documentation/background_downloader/latest/background_downloader/TaskStatus.html) (`TaskStatus.complete`, `TaskStatus.failed`, `TaskStatus.notFound`, or `TaskStatus.canceled`; passing a non-final status throws `ArgumentError`). Its behavior adapts to the outcome you are matching:
+  * **`TaskStatus.complete`** *(ALL match, fail-fast)*: **all** prerequisites must finish with `TaskStatus.complete`. If any prerequisite ends with a different final status, a waiting dependent task immediately transitions to `TaskStatus.canceled` (which also cascades to downstream dependents).
+  * **`null`** *(ALL finish, any status — default)*: waits until **all** prerequisites reach any final status, then runs unconditionally.
+  * **`TaskStatus.failed` / `TaskStatus.notFound` / `TaskStatus.canceled`** *(ANY match, wait for all)*: waits until **all** prerequisites have finished (preventing cleanup or rollback from colliding with still-running sibling tasks), and then runs if **any** prerequisite ended with that status; if all prerequisites finish without matching it, the dependent task transitions to `TaskStatus.canceled`. (To react to multiple failure outcomes separately, enqueue one dependent task for each status.)
+
+```dart
+final step1a = DownloadTask(
+  url: 'https://example.com/part1.zip',
+  filename: 'part1.zip',
+  updates: Updates.statusAndProgress,
+);
+final step1b = DownloadTask(
+  url: 'https://example.com/part2.zip',
+  filename: 'part2.zip',
+  updates: Updates.statusAndProgress,
+);
+
+// Runs only after BOTH step1a and step1b finish with TaskStatus.complete
+final step2 = DownloadTask(
+  url: 'https://example.com/manifest.json',
+  filename: 'manifest.json',
+  updates: Updates.statusAndProgress,
+  options: TaskOptions(
+    startAfterTaskIds: [step1a.taskId, step1b.taskId],
+    startAfterRequires: TaskStatus.complete,
+  ),
+);
+
+// Runs after BOTH finish, if EITHER step1a or step1b ended with TaskStatus.failed
+final rollback = CallbackTask.create(
+  callback: myRollbackCallback, // top-level @pragma('vm:entry-point')
+  data: {'job': 'rollback_partial_batch'},
+  startAfterTaskIds: [step1a.taskId, step1b.taskId],
+  startAfterRequires: TaskStatus.failed,
+);
+
+await FileDownloader().enqueueAll([step1a, step1b, step2, rollback]);
+```
+
+You can also set `startAfterRequires: null` on a [`CallbackTask`](logical_tasks.md#3-running-scheduled--background-dart-callbacks-callbacktask) to execute unconditional cleanup after all prerequisites reach any final state:
+
+```dart
+final cleanup = CallbackTask.create(
+  callback: myCleanupCallback, // top-level @pragma('vm:entry-point')
+  data: {'job': 'post_download_cleanup'},
+  startAfterTaskIds: [step1a.taskId, step1b.taskId],
+  startAfterRequires: null, // run after any final outcome
+);
+await FileDownloader().enqueue(cleanup);
+```
+
+**Execution rules & edge cases:**
+
+* **10-second recent-completions window**: Engines keep finished top-level task statuses for 10 seconds. At enqueue time, each prerequisite in `startAfterTaskIds` must either be currently active (including queued, retrying, scheduled, or waiting) or present in the 10-second recent-completions cache.
+  * If all prerequisites have already finished within the last 10 seconds and satisfy `startAfterRequires`, the dependent task launches immediately.
+  * If any prerequisite cannot be found in either active tasks or the 10-second cache, forms a dependency cycle, fails the fail-fast check for `TaskStatus.complete`, or all prerequisites have finished without matching a `failed`/`notFound`/`canceled` requirement, `enqueue()` returns `false` and the task is discarded with no status update.
+* **Composing with `earliestStartTime`**: Both `startAfterTaskIds` and `earliestStartTime` can be set on the same `TaskOptions`. Once all prerequisites finish with matching status, execution still waits if `earliestStartTime` is still in the future.
+* **24-hour stale expiration**: Waiting dependent tasks older than 24 hours are automatically purged and emitted as `TaskStatus.canceled`. To minimize storage overhead, expiration checks run periodically (once every 100 store accesses).
+* **Paused prerequisites**: A paused prerequisite (`TaskStatus.paused`) does not count as finished; waiting dependent tasks remain queued until that prerequisite resumes and reaches a final state (or are canceled/expired).
+* **Not supported for `ParallelDownloadTask`**: Because a `ParallelDownloadTask` fans out internally into chunk subtasks, dependency options should be placed on top-level tasks rather than individual parallel subtasks.
+
 ### Authorization
 
 The `Auth` object (which can be set as the `auth` property in `TaskOptions`) contains several properties that can optionally be set:
