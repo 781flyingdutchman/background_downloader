@@ -142,7 +142,6 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
         val notificationConfigJsonStrings =
             Collections.synchronizedMap(mutableMapOf<String, String>()) // by taskId
         var forceFailPostOnBackgroundChannel = false
-        val prefsLock = ReentrantReadWriteLock()
         val remainingBytesToDownload =
             ConcurrentHashMap<String, Long>() // <taskId, size>
         var haveLoggedProxyMessage = false
@@ -256,13 +255,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
 
             val taskRequiresWifi = taskRequiresWifi(task)
             // Persist Task before scheduling so workers/UIDT/reset can always find it
-            prefsLock.write {
-                val tasksMap = getTaskMap(prefs)
-                tasksMap[task.taskId] = task
-                prefs.edit {
-                    putString(keyTasksMap, bdJson.encodeToString(tasksMap))
-                }
-            }
+            NativeStore.getInstance(context).putTask(task)
 
             var success = false
             if (useJobScheduler) {
@@ -406,14 +399,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                 }
                 return true
             }
-            prefsLock.write {
-                val tasksMap = getTaskMap(prefs)
-                if (tasksMap.remove(task.taskId) != null) {
-                    prefs.edit {
-                        putString(keyTasksMap, bdJson.encodeToString(tasksMap))
-                    }
-                }
-            }
+            NativeStore.getInstance(context).deleteTask(task.taskId)
             return false
         }
 
@@ -569,13 +555,12 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             }
             // send cancel update and remove notification
             val prefs = PreferenceManager.getDefaultSharedPreferences(context)
-            val tasksMap = getTaskMap(prefs)
+            val task = NativeStore.getInstance(context).getTask(taskId)
             for (workInfo in workInfos) {
                 // skip WorkInfos of earlier runs, whose slot was already released
                 if (!workInfo.state.isFinished) {
                     // send cancellation update for tasks that have not yet finished
                     // and remove associated notification
-                    val task = tasksMap[taskId]
                     if (task != null) {
                         canceledTaskIds.add(task.taskId)
                         val releaseSlot = releaseSlotAtCancel(workInfo.id.toString())
@@ -749,12 +734,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                 false
             }
             if (allWorkInfos.isEmpty() && !hasPendingJobs) {
-                prefsLock.write {
-                    // remove persistent storage if no jobs found at all
-                    prefs.edit {
-                        remove(keyTasksMap)
-                    }
-                }
+                NativeStore.getInstance(applicationContext).clearTasks()
             }
         }
     }
@@ -1054,11 +1034,8 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
         val logicalCount = LogicalTaskManager.reset(applicationContext, group)
         withHoldingQueueLock(applicationContext) { hq ->
             var counter = logicalCount + (hq?.cancelAllTasks(applicationContext, group) ?: 0)
-            val tasksMap: MutableMap<String, Task>
             val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
-            prefsLock.read {
-                tasksMap = getTaskMap(prefs)
-            }
+            val tasksMap = NativeStore.getInstance(applicationContext).getAllTasks()
             val workManager = WorkManager.getInstance(applicationContext)
             val workInfos = workManager.getWorkInfosByTag(TAG).get()
                 .filter { !it.state.isFinished && it.tags.contains("group=$group") }
@@ -1159,11 +1136,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                 val workManager = WorkManager.getInstance(applicationContext)
                 val workInfos = workManager.getWorkInfosByTag(TAG).get()
                     .filter { !it.state.isFinished && (group == null || it.tags.contains("group=$group")) }
-                val tasksMap: MutableMap<String, Task>
-                val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
-                prefsLock.read {
-                    tasksMap = getTaskMap(prefs)
-                }
+                val tasksMap = NativeStore.getInstance(applicationContext).getAllTasks()
                 for (workInfo in workInfos) {
                     val tags = workInfo.tags.filter { it.contains("taskId=") }
                     if (tags.isNotEmpty()) {
@@ -1275,14 +1248,9 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                 return@withContext bdJson.encodeToString(logicalTask)
             }
             withHoldingQueueLock(applicationContext) { hq ->
-                var foundTask = hq?.taskForId(taskId)?.takeIf { it.logicalParentId() == null }
-                if (foundTask == null) {
-                    prefsLock.read {
-                        val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
-                        val tasksMap = getTaskMap(prefs)
-                        foundTask = tasksMap[taskId]?.takeIf { it.logicalParentId() == null }
-                    }
-                }
+                val foundTask = (hq?.taskForId(taskId)
+                    ?: NativeStore.getInstance(applicationContext).getTask(taskId))
+                    ?.takeIf { it.logicalParentId() == null }
                 foundTask?.let { bdJson.encodeToString(it) }
             }
         }
@@ -1358,47 +1326,41 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
      */
     private suspend fun methodPopResumeData(): String {
         return withContext(defaultScope.coroutineContext) {
-            popLocalStorage(keyResumeDataMap)
+            popLocalStorage(NativeStoreNamespaces.RESUME_DATA)
         }
     }
 
     /**
      * Returns a JSON String of a map of [Task] and [TaskStatus], keyed by taskId, stored
-     * in local shared preferences because they could not be delivered to the Dart side.
+     * locally because they could not be delivered to the Dart side.
      * Local storage of this map is then cleared
      */
     private suspend fun methodPopStatusUpdates(): String {
         return withContext(defaultScope.coroutineContext) {
-            popLocalStorage(keyStatusUpdateMap)
+            popLocalStorage(NativeStoreNamespaces.STATUS_UPDATES)
         }
     }
 
     /**
      * Returns a JSON String of a map of [ResumeData], keyed by taskId, that has been stored
-     * in local shared preferences because they could not be delivered to the Dart side.
+     * locally because they could not be delivered to the Dart side.
      * Local storage of this map is then cleared
      */
     private suspend fun methodPopProgressUpdates(): String {
         return withContext(defaultScope.coroutineContext) {
-            popLocalStorage(keyProgressUpdateMap)
+            popLocalStorage(NativeStoreNamespaces.PROGRESS_UPDATES)
         }
     }
 
     /**
-     * Pops and returns locally stored data for this key as a JSON String
+     * Pops and returns locally stored data for [namespace] as a JSON String
      *
      * The Json string represents a Map, keyed by TaskId, where each item is a Json representation
      * of the object stored, e.g. a [TaskStatusUpdate]
      */
-    private fun popLocalStorage(prefsKey: String): String {
-        return prefsLock.write {
-            val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
-            val jsonString = prefs.getString(prefsKey, "{}")
-            prefs.edit {
-                remove(prefsKey)
-            }
-            jsonString ?: "{}"
-        }
+    private fun popLocalStorage(namespace: String): String {
+        val map = NativeStore.getInstance(applicationContext).popAll(namespace)
+        return bdJson.encodeToString<Map<String, String>>(map)
     }
 
     /**

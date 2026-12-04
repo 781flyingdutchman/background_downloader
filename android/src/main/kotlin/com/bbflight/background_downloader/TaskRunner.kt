@@ -201,11 +201,10 @@ open class TaskRunner(
                             charSet = null
                         )
                         postOnBackgroundChannel("statusUpdate", task, enqueuedUpdate.argList, onFail = {
-                            storeLocally(
-                                BDPlugin.keyStatusUpdateMap,
+                            NativeStore.getInstance(context).put(
+                                NativeStoreNamespaces.STATUS_UPDATES,
                                 task.taskId,
-                                bdJson.encodeToString<TaskStatusUpdate>(enqueuedUpdate),
-                                prefs
+                                bdJson.encodeToString<TaskStatusUpdate>(enqueuedUpdate)
                             )
                         })
                     }
@@ -265,16 +264,7 @@ open class TaskRunner(
                             )
                         }
                     }
-                    BDPlugin.prefsLock.write {
-                        val tasksMap = getTaskMap(prefs)
-                        tasksMap.remove(task.taskId)
-                        prefs.edit {
-                            putString(
-                                BDPlugin.keyTasksMap,
-                                bdJson.encodeToString<MutableMap<String, Task>>(tasksMap)
-                            )
-                        }
-                    }
+                    NativeStore.getInstance(context).deleteTask(task.taskId)
                     QueueService.cleanupTaskId(task.taskId)
                     if (task.options?.hasOnFinishCallback() == true && !retryNeeded) {
                         Callbacks.invokeOnTaskFinishedCallback(context, subTaskStatusUpdate)
@@ -293,11 +283,11 @@ open class TaskRunner(
             // if task is in final state, process a final progressUpdate
             when (modifiedStatus) {
                 TaskStatus.complete -> processProgressUpdate(
-                    task, 1.0, prefs
+                    task, 1.0, prefs, context = context
                 )
 
                 TaskStatus.failed -> if (!retryNeeded) processProgressUpdate(
-                    task, -1.0, prefs
+                    task, -1.0, prefs, context = context
                 )
 
                 TaskStatus.canceled -> {
@@ -306,17 +296,17 @@ open class TaskRunner(
                         BDPlugin.cancelUpdateSentForTaskId[task.taskId] =
                             currentTimeMillis()
                         processProgressUpdate(
-                            task, -2.0, prefs
+                            task, -2.0, prefs, context = context
                         )
                     }
                 }
 
                 TaskStatus.notFound -> processProgressUpdate(
-                    task, -3.0, prefs
+                    task, -3.0, prefs, context = context
                 )
 
                 TaskStatus.paused -> processProgressUpdate(
-                    task, -5.0, prefs
+                    task, -5.0, prefs, context = context
                 )
 
                 else -> {}
@@ -350,15 +340,15 @@ open class TaskRunner(
             // Post update if task expects one, or if failed and retry is needed
             if (canSendStatusUpdate && (task.providesStatusUpdates() || retryNeeded)) {
                 val statusUpdateJson = bdJson.encodeToString<TaskStatusUpdate>(taskStatusUpdate)
+                val store = NativeStore.getInstance(context)
                 if (modifiedStatus.isFinalState()) {
-                    // Store final status locally before removing task from keyTasksMap so that if
+                    // Store final status locally before removing task from tasks store so that if
                     // the process dies before Dart persists the update, resumeFromBackground will
                     // replay it instead of rescheduleKilledTasks re-enqueuing a finished task
-                    storeLocally(
-                        BDPlugin.keyStatusUpdateMap,
+                    store.put(
+                        NativeStoreNamespaces.STATUS_UPDATES,
                         task.taskId,
-                        statusUpdateJson,
-                        prefs
+                        statusUpdateJson
                     )
                 }
                 val arg = taskStatusUpdate.argList
@@ -367,21 +357,19 @@ open class TaskRunner(
                     task,
                     arg,
                     onFail = {
-                        // unsuccessful post, so store in local prefs
+                        // unsuccessful post, so store locally
                         Log.d(TAG, "Could not post status update -> storing locally")
-                        storeLocally(
-                            BDPlugin.keyStatusUpdateMap,
+                        store.put(
+                            NativeStoreNamespaces.STATUS_UPDATES,
                             task.taskId,
-                            statusUpdateJson,
-                            prefs
+                            statusUpdateJson
                         )
                     },
                     onSuccess = if (modifiedStatus.isFinalState()) {
                         {
-                            removeLocally(
-                                BDPlugin.keyStatusUpdateMap,
-                                task.taskId,
-                                prefs
+                            store.delete(
+                                NativeStoreNamespaces.STATUS_UPDATES,
+                                task.taskId
                             )
                         }
                     } else null
@@ -409,16 +397,7 @@ open class TaskRunner(
                         )
                     }
                 }
-                BDPlugin.prefsLock.write {
-                    val tasksMap = getTaskMap(prefs)
-                    tasksMap.remove(task.taskId)
-                    prefs.edit {
-                        putString(
-                            BDPlugin.keyTasksMap,
-                            bdJson.encodeToString<MutableMap<String, Task>>(tasksMap)
-                        )
-                    }
-                }
+                NativeStore.getInstance(context).deleteTask(task.taskId)
                 QueueService.cleanupTaskId(task.taskId)
                 if (task.options?.hasOnFinishCallback() == true && !retryNeeded) {
                     Callbacks.invokeOnTaskFinishedCallback(context, taskStatusUpdate)
@@ -467,20 +446,21 @@ open class TaskRunner(
                     mutableListOf(progress, expectedFileSize, downloadSpeed, timeRemaining),
                     onFail =
                         {
-                            // unsuccessful post, so store in local prefs
+                            // unsuccessful post, so store locally
                             Log.d(TAG, "Could not post progress update -> storing locally")
-                            storeLocally(
-                                BDPlugin.keyProgressUpdateMap,
-                                task.taskId,
+                            if (context != null) {
+                                NativeStore.getInstance(context).put(
+                                    NativeStoreNamespaces.PROGRESS_UPDATES,
+                                    task.taskId,
                                     bdJson.encodeToString<TaskProgressUpdate>(
-                                    TaskProgressUpdate(
-                                        task,
-                                        progress,
-                                        expectedFileSize
+                                        TaskProgressUpdate(
+                                            task,
+                                            progress,
+                                            expectedFileSize
+                                        )
                                     )
-                                ),
-                                prefs
-                            )
+                                )
+                            }
                         })
             }
         }
@@ -497,8 +477,7 @@ open class TaskRunner(
          * Process resume information
          *
          * Attempts to post this to the Dart side via background channel. If that is not
-         * successful, stores the resume data in shared preferences, for later retrieval by
-         * the Dart side.
+         * successful, stores the resume data locally for later retrieval by the Dart side.
          *
          * Also stores a copy in memory locally, to allow notifications to resume a task
          */
@@ -521,58 +500,16 @@ open class TaskRunner(
                     resumeData.eTag
                 ), onFail =
                     {
-                        // unsuccessful post, so store in local prefs
+                        // unsuccessful post, so store locally
                         Log.d(TAG, "Could not post resume data -> storing locally")
-                        storeLocally(
-                            BDPlugin.keyResumeDataMap,
-                            resumeData.task.taskId,
-                            bdJson.encodeToString<ResumeData>(resumeData),
-                            prefs
-                        )
+                        if (context != null) {
+                            NativeStore.getInstance(context).put(
+                                NativeStoreNamespaces.RESUME_DATA,
+                                resumeData.task.taskId,
+                                bdJson.encodeToString<ResumeData>(resumeData)
+                            )
+                        }
                     })
-        }
-
-        /**
-         * Store the [item] in preferences under [prefsKey], keyed by [taskId]
-         */
-        private fun storeLocally(
-            prefsKey: String,
-            taskId: String,
-            item: String,
-            prefs: SharedPreferences
-        ) {
-            BDPlugin.prefsLock.write {
-                // add the data to a map keyed by taskId
-                val jsonString = prefs.getString(prefsKey, "{}") as String
-                val mapByTaskId = bdJson.decodeFromString<MutableMap<String, String>>(jsonString)
-                mapByTaskId[taskId] = item
-                prefs.edit {
-                    putString(
-                        prefsKey, bdJson.encodeToString<MutableMap<String, String>>(mapByTaskId)
-                    )
-                }
-            }
-        }
-
-        /**
-         * Remove the entry for [taskId] from preferences under [prefsKey]
-         */
-        private fun removeLocally(
-            prefsKey: String,
-            taskId: String,
-            prefs: SharedPreferences
-        ) {
-            BDPlugin.prefsLock.write {
-                val jsonString = prefs.getString(prefsKey, "{}") as String
-                val mapByTaskId = bdJson.decodeFromString<MutableMap<String, String>>(jsonString)
-                if (mapByTaskId.remove(taskId) != null) {
-                    prefs.edit {
-                        putString(
-                            prefsKey, bdJson.encodeToString<MutableMap<String, String>>(mapByTaskId)
-                        )
-                    }
-                }
-            }
         }
 
     }
@@ -1390,14 +1327,6 @@ open class TaskRunner(
      */
     fun extractResponseHeaders(headers: MutableMap<String, MutableList<String>>) {
         responseHeaders = headers.mapValues { it.value.joinToString() }
-    }
-}
-
-/** Return the map of tasks stored in preferences */
-fun getTaskMap(prefs: SharedPreferences): MutableMap<String, Task> {
-    BDPlugin.prefsLock.read {
-        val tasksMapJson = prefs.getString(BDPlugin.keyTasksMap, "{}") ?: "{}"
-        return bdJson.decodeFromString(tasksMapJson)
     }
 }
 

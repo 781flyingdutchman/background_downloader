@@ -37,7 +37,7 @@ internal data class ActiveSlotInfo(
 class HoldingQueue internal constructor(
     private val context: Context,
     private val workManager: WorkManager? = null,
-    private val store: HoldingQueueStore = SqliteHoldingQueueStore(context),
+    private val store: HoldingQueueStore = NativeStore.getInstance(context),
     private val enqueueExecutor: suspend (EnqueueItem, Boolean) -> Boolean = { item, skipEnqueued ->
         BDPlugin.doEnqueue(
             context = item.context,
@@ -87,7 +87,7 @@ class HoldingQueue internal constructor(
     constructor(context: Context, workManager: WorkManager) : this(
         context = context.applicationContext,
         workManager = workManager,
-        store = SqliteHoldingQueueStore(context.applicationContext)
+        store = NativeStore.getInstance(context.applicationContext)
     )
 
     @Volatile
@@ -574,18 +574,7 @@ class HoldingQueue internal constructor(
 
     private suspend fun queryOsActiveSlots(): List<ActiveSlotInfo> {
         val result = ArrayList<ActiveSlotInfo>()
-        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
-        val tasksMap = BDPlugin.prefsLock.let { lock ->
-            var map: Map<String, Task> = emptyMap()
-            val readLock = lock.readLock()
-            readLock.lock()
-            try {
-                map = getTaskMap(prefs)
-            } finally {
-                readLock.unlock()
-            }
-            map
-        }
+        val tasksMap = NativeStore.getInstance(context).getAllTasks()
         val workInfos = withContext(Dispatchers.IO) {
             requireNotNull(workManager) {
                 "workManager required when activeTasksProvider is omitted"

@@ -1,5 +1,5 @@
 //
-//  HoldingQueueStore.swift
+//  NativeStore.swift
 //  background_downloader
 //
 
@@ -8,6 +8,15 @@ import SQLite3
 import os.log
 
 private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+enum NativeStoreNamespace: String {
+    case meta = "_meta"
+    case statusUpdates = "status_updates"
+    case progressUpdates = "progress_updates"
+    case resumeData = "resume_data"
+    case tempUploadFiles = "temp_upload_files"
+    case logicalTasks = "logical_tasks"
+}
 
 struct HoldingQueueItemMeta {
     let taskId: String
@@ -24,17 +33,23 @@ private struct StoredEnqueuePayload: Codable {
     let resumeDataAsBase64String: String
 }
 
-/// SQLite-backed persistent store for items waiting in [HoldingQueue].
-final class HoldingQueueStore {
-    private static let dbFilename = "background_downloader_holding_queue.sqlite"
-    private static let deleteChunkSize = 500
+/// Unified SQLite WAL store for key-value per-task persistence and [HoldingQueue] items.
+/// Uses its own serial queue and never acquires `BDPlugin.propertyLock`.
+final class NativeStore {
+    static let shared = NativeStore()
 
-    private let queue = DispatchQueue(label: "com.bbflight.background_downloader.holdingQueueStore")
+    private static let storeSubdir = "background_downloader"
+    private static let dbFilename = "background_downloader.sqlite"
+    private static let deleteChunkSize = 500
+    private static let migrationFlagKey = "migrated_legacy_prefs_v1"
+
+    private let queue = DispatchQueue(label: "com.bbflight.background_downloader.nativeStore")
     private var db: OpaquePointer?
 
     init() {
         queue.sync {
-            openDatabase()
+            openDatabaseLocked()
+            migrateLegacyUserDefaultsLocked()
         }
     }
 
@@ -44,36 +59,49 @@ final class HoldingQueueStore {
         }
     }
 
-    private func openDatabase() {
+    private func openDatabaseLocked() {
         guard let appSupportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
-            os_log("HoldingQueueStore: Application Support directory unavailable", log: log, type: .error)
+            os_log("NativeStore: Application Support directory unavailable", log: log, type: .error)
             return
         }
+        var storeDirUrl = appSupportDir.appendingPathComponent(Self.storeSubdir, isDirectory: true)
         do {
-            try FileManager.default.createDirectory(at: appSupportDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: storeDirUrl, withIntermediateDirectories: true)
+            var dirValues = URLResourceValues()
+            dirValues.isExcludedFromBackup = true
+            try? storeDirUrl.setResourceValues(dirValues)
         } catch {
-            os_log("HoldingQueueStore: Failed to create Application Support directory: %@", log: log, type: .error, error.localizedDescription)
+            os_log("NativeStore: Failed to create store directory: %@", log: log, type: .error, error.localizedDescription)
             return
         }
-        var dbUrl = appSupportDir.appendingPathComponent(Self.dbFilename)
+        var dbUrl = storeDirUrl.appendingPathComponent(Self.dbFilename)
         var handle: OpaquePointer?
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
         if sqlite3_open_v2(dbUrl.path, &handle, flags, nil) != SQLITE_OK {
             let errMsg = handle.map { String(cString: sqlite3_errmsg($0)) } ?? "unknown"
-            os_log("HoldingQueueStore: sqlite3_open_v2 failed: %@", log: log, type: .error, errMsg)
+            os_log("NativeStore: sqlite3_open_v2 failed: %@", log: log, type: .error, errMsg)
             if let handle {
                 sqlite3_close_v2(handle)
             }
             return
         }
         db = handle
-        var resourceValues = URLResourceValues()
-        resourceValues.isExcludedFromBackup = true
-        try? dbUrl.setResourceValues(resourceValues)
+        var fileValues = URLResourceValues()
+        fileValues.isExcludedFromBackup = true
+        try? dbUrl.setResourceValues(fileValues)
 
         exec("PRAGMA journal_mode=WAL;")
         exec("PRAGMA synchronous=NORMAL;")
         exec("PRAGMA busy_timeout=5000;")
+        exec("""
+            CREATE TABLE IF NOT EXISTS kv_store (
+                namespace TEXT NOT NULL,
+                item_key TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (namespace, item_key)
+            );
+            """)
         exec("""
             CREATE TABLE IF NOT EXISTS holding_queue (
                 task_id TEXT PRIMARY KEY NOT NULL,
@@ -88,6 +116,196 @@ final class HoldingQueueStore {
         exec("CREATE INDEX IF NOT EXISTS idx_hq_group ON holding_queue (group_name);")
     }
 
+    private func migrateLegacyUserDefaultsLocked() {
+        guard let db else { return }
+        if getKvLocked(db: db, namespace: NativeStoreNamespace.meta.rawValue, key: Self.migrationFlagKey) == "1" {
+            return
+        }
+        let defaults = UserDefaults.standard
+        let legacyMaps: [(String, NativeStoreNamespace)] = [
+            (BDPlugin.keyStatusUpdateMap, .statusUpdates),
+            (BDPlugin.keyProgressUpdateMap, .progressUpdates),
+            (BDPlugin.keyResumeDataMap, .resumeData),
+            (BDPlugin.keyTempUploadFilesMap, .tempUploadFiles),
+        ]
+        guard execLocked(db, "BEGIN IMMEDIATE;") else { return }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        for (defaultsKey, namespace) in legacyMaps {
+            if let dict = defaults.dictionary(forKey: defaultsKey) {
+                for (itemKey, rawVal) in dict {
+                    if let payload = rawVal as? String {
+                        upsertKvLocked(
+                            db: db,
+                            namespace: namespace.rawValue,
+                            key: itemKey,
+                            payload: payload,
+                            updatedAtMs: nowMs,
+                            ignoreExisting: true
+                        )
+                    }
+                }
+            }
+        }
+        upsertKvLocked(
+            db: db,
+            namespace: NativeStoreNamespace.meta.rawValue,
+            key: Self.migrationFlagKey,
+            payload: "1",
+            updatedAtMs: nowMs,
+            ignoreExisting: false
+        )
+        if execLocked(db, "COMMIT;") {
+            for (defaultsKey, _) in legacyMaps {
+                defaults.removeObject(forKey: defaultsKey)
+            }
+        } else {
+            _ = execLocked(db, "ROLLBACK;")
+        }
+    }
+
+    // MARK: - KeyValueStore
+
+    func put(namespace: NativeStoreNamespace, key: String, payload: String) {
+        queue.sync {
+            guard let db else { return }
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+            upsertKvLocked(
+                db: db,
+                namespace: namespace.rawValue,
+                key: key,
+                payload: payload,
+                updatedAtMs: nowMs,
+                ignoreExisting: false
+            )
+        }
+    }
+
+    func get(namespace: NativeStoreNamespace, key: String) -> String? {
+        queue.sync {
+            guard let db else { return nil }
+            return getKvLocked(db: db, namespace: namespace.rawValue, key: key)
+        }
+    }
+
+    func getAll(namespace: NativeStoreNamespace) -> [String: String] {
+        queue.sync {
+            guard let db else { return [:] }
+            return getAllKvLocked(db: db, namespace: namespace.rawValue)
+        }
+    }
+
+    @discardableResult
+    func delete(namespace: NativeStoreNamespace, key: String) -> String? {
+        queue.sync {
+            guard let db else { return nil }
+            let existing = getKvLocked(db: db, namespace: namespace.rawValue, key: key)
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "DELETE FROM kv_store WHERE namespace = ? AND item_key = ?;", -1, &stmt, nil) == SQLITE_OK {
+                bindText(stmt, index: 1, value: namespace.rawValue)
+                bindText(stmt, index: 2, value: key)
+                if sqlite3_step(stmt) != SQLITE_DONE {
+                    logError(db, context: "step kv delete")
+                }
+                sqlite3_finalize(stmt)
+            }
+            return existing
+        }
+    }
+
+    func clear(namespace: NativeStoreNamespace) {
+        queue.sync {
+            guard let db else { return }
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "DELETE FROM kv_store WHERE namespace = ?;", -1, &stmt, nil) == SQLITE_OK {
+                bindText(stmt, index: 1, value: namespace.rawValue)
+                if sqlite3_step(stmt) != SQLITE_DONE {
+                    logError(db, context: "step kv clear")
+                }
+                sqlite3_finalize(stmt)
+            }
+        }
+    }
+
+    func popAll(namespace: NativeStoreNamespace) -> [String: String] {
+        queue.sync {
+            guard let db else { return [:] }
+            guard execLocked(db, "BEGIN IMMEDIATE;") else { return [:] }
+            let map = getAllKvLocked(db: db, namespace: namespace.rawValue)
+            if !map.isEmpty {
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, "DELETE FROM kv_store WHERE namespace = ?;", -1, &stmt, nil) == SQLITE_OK {
+                    bindText(stmt, index: 1, value: namespace.rawValue)
+                    if sqlite3_step(stmt) != SQLITE_DONE {
+                        logError(db, context: "step kv popAll delete")
+                    }
+                    sqlite3_finalize(stmt)
+                }
+            }
+            _ = execLocked(db, "COMMIT;")
+            return map
+        }
+    }
+
+    private func upsertKvLocked(
+        db: OpaquePointer,
+        namespace: String,
+        key: String,
+        payload: String,
+        updatedAtMs: Int64,
+        ignoreExisting: Bool
+    ) {
+        let verb = ignoreExisting ? "INSERT OR IGNORE" : "INSERT OR REPLACE"
+        let sql = "\(verb) INTO kv_store (namespace, item_key, payload, updated_at_ms) VALUES (?, ?, ?, ?);"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            logError(db, context: "prepare kv upsert")
+            return
+        }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, index: 1, value: namespace)
+        bindText(stmt, index: 2, value: key)
+        bindText(stmt, index: 3, value: payload)
+        sqlite3_bind_int64(stmt, 4, updatedAtMs)
+        if sqlite3_step(stmt) != SQLITE_DONE {
+            logError(db, context: "step kv upsert")
+        }
+    }
+
+    private func getKvLocked(db: OpaquePointer, namespace: String, key: String) -> String? {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT payload FROM kv_store WHERE namespace = ? AND item_key = ? LIMIT 1;", -1, &stmt, nil) == SQLITE_OK else {
+            logError(db, context: "prepare kv get")
+            return nil
+        }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, index: 1, value: namespace)
+        bindText(stmt, index: 2, value: key)
+        guard sqlite3_step(stmt) == SQLITE_ROW, let cStr = sqlite3_column_text(stmt, 0) else {
+            return nil
+        }
+        return String(cString: cStr)
+    }
+
+    private func getAllKvLocked(db: OpaquePointer, namespace: String) -> [String: String] {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT item_key, payload FROM kv_store WHERE namespace = ?;", -1, &stmt, nil) == SQLITE_OK else {
+            logError(db, context: "prepare kv getAll")
+            return [:]
+        }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, index: 1, value: namespace)
+        var map = [String: String]()
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let keyCStr = sqlite3_column_text(stmt, 0),
+               let payloadCStr = sqlite3_column_text(stmt, 1) {
+                map[String(cString: keyCStr)] = String(cString: payloadCStr)
+            }
+        }
+        return map
+    }
+
+    // MARK: - HoldingQueueStore
+
     /// Inserts or replaces [item], returning `true` if `task_id` already existed.
     @discardableResult
     func put(_ item: EnqueueItem) -> Bool {
@@ -100,12 +318,12 @@ final class HoldingQueueStore {
         )
         guard let payloadData = try? JSONEncoder().encode(payloadObj),
               let payloadString = String(data: payloadData, encoding: .utf8) else {
-            os_log("HoldingQueueStore: Failed to encode item %@", log: log, type: .error, item.task.taskId)
+            os_log("NativeStore: Failed to encode item %@", log: log, type: .error, item.task.taskId)
             return false
         }
         return queue.sync {
             guard let db else { return false }
-            let existed = containsLocked(db: db, taskId: item.task.taskId)
+            let existed = containsHqLocked(db: db, taskId: item.task.taskId)
             let sql = """
                 INSERT OR REPLACE INTO holding_queue
                 (task_id, priority, created_at_ms, group_name, host, payload)
@@ -113,7 +331,7 @@ final class HoldingQueueStore {
                 """
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-                logError(db, context: "prepare put")
+                logError(db, context: "prepare hq put")
                 return existed
             }
             defer { sqlite3_finalize(stmt) }
@@ -124,7 +342,7 @@ final class HoldingQueueStore {
             bindText(stmt, index: 5, value: getHost(item.task))
             bindText(stmt, index: 6, value: payloadString)
             if sqlite3_step(stmt) != SQLITE_DONE {
-                logError(db, context: "step put")
+                logError(db, context: "step hq put")
             }
             return existed
         }
@@ -133,7 +351,7 @@ final class HoldingQueueStore {
     func contains(_ taskId: String) -> Bool {
         queue.sync {
             guard let db else { return false }
-            return containsLocked(db: db, taskId: taskId)
+            return containsHqLocked(db: db, taskId: taskId)
         }
     }
 
@@ -142,7 +360,7 @@ final class HoldingQueueStore {
             guard let db else { return 0 }
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM holding_queue;", -1, &stmt, nil) == SQLITE_OK else {
-                logError(db, context: "prepare count")
+                logError(db, context: "prepare hq count")
                 return 0
             }
             defer { sqlite3_finalize(stmt) }
@@ -155,7 +373,7 @@ final class HoldingQueueStore {
             guard let db else { return nil }
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, "SELECT payload FROM holding_queue WHERE task_id = ? LIMIT 1;", -1, &stmt, nil) == SQLITE_OK else {
-                logError(db, context: "prepare get")
+                logError(db, context: "prepare hq get")
                 return nil
             }
             defer { sqlite3_finalize(stmt) }
@@ -185,7 +403,7 @@ final class HoldingQueueStore {
             }
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-                logError(db, context: "prepare allOrdered")
+                logError(db, context: "prepare hq allOrdered")
                 return []
             }
             defer { sqlite3_finalize(stmt) }
@@ -212,7 +430,7 @@ final class HoldingQueueStore {
                 """
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-                logError(db, context: "prepare peekMetaOrdered")
+                logError(db, context: "prepare hq peekMetaOrdered")
                 return []
             }
             defer { sqlite3_finalize(stmt) }
@@ -254,7 +472,7 @@ final class HoldingQueueStore {
             if sqlite3_prepare_v2(db, "DELETE FROM holding_queue WHERE task_id = ?;", -1, &stmt, nil) == SQLITE_OK {
                 bindText(stmt, index: 1, value: taskId)
                 if sqlite3_step(stmt) != SQLITE_DONE {
-                    logError(db, context: "step delete")
+                    logError(db, context: "step hq delete")
                 }
                 sqlite3_finalize(stmt)
             }
@@ -267,8 +485,8 @@ final class HoldingQueueStore {
         return queue.sync {
             guard let db else { return [] }
             var removed = [EnqueueItem]()
-            execLocked(db, "BEGIN IMMEDIATE;")
-            defer { execLocked(db, "COMMIT;") }
+            _ = execLocked(db, "BEGIN IMMEDIATE;")
+            defer { _ = execLocked(db, "COMMIT;") }
             var index = 0
             while index < taskIds.count {
                 let end = min(index + Self.deleteChunkSize, taskIds.count)
@@ -293,7 +511,7 @@ final class HoldingQueueStore {
                         bindText(delStmt, index: Int32(i + 1), value: id)
                     }
                     if sqlite3_step(delStmt) != SQLITE_DONE {
-                        logError(db, context: "step deleteAll")
+                        logError(db, context: "step hq deleteAll")
                     }
                     sqlite3_finalize(delStmt)
                 }
@@ -306,8 +524,8 @@ final class HoldingQueueStore {
     func deleteByGroup(_ group: String) -> [EnqueueItem] {
         queue.sync {
             guard let db else { return [] }
-            execLocked(db, "BEGIN IMMEDIATE;")
-            defer { execLocked(db, "COMMIT;") }
+            _ = execLocked(db, "BEGIN IMMEDIATE;")
+            defer { _ = execLocked(db, "COMMIT;") }
             var removed = [EnqueueItem]()
             var selectStmt: OpaquePointer?
             if sqlite3_prepare_v2(db, "SELECT payload FROM holding_queue WHERE group_name = ? ORDER BY priority ASC, created_at_ms ASC, task_id ASC;", -1, &selectStmt, nil) == SQLITE_OK {
@@ -324,7 +542,7 @@ final class HoldingQueueStore {
             if sqlite3_prepare_v2(db, "DELETE FROM holding_queue WHERE group_name = ?;", -1, &delStmt, nil) == SQLITE_OK {
                 bindText(delStmt, index: 1, value: group)
                 if sqlite3_step(delStmt) != SQLITE_DONE {
-                    logError(db, context: "step deleteByGroup")
+                    logError(db, context: "step hq deleteByGroup")
                 }
                 sqlite3_finalize(delStmt)
             }
@@ -334,7 +552,7 @@ final class HoldingQueueStore {
 
     // MARK: - Helpers
 
-    private func containsLocked(db: OpaquePointer, taskId: String) -> Bool {
+    private func containsHqLocked(db: OpaquePointer, taskId: String) -> Bool {
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, "SELECT 1 FROM holding_queue WHERE task_id = ? LIMIT 1;", -1, &stmt, nil) == SQLITE_OK else {
             return false
@@ -363,17 +581,20 @@ final class HoldingQueueStore {
 
     private func exec(_ sql: String) {
         guard let db else { return }
-        execLocked(db, sql)
+        _ = execLocked(db, sql)
     }
 
-    private func execLocked(_ db: OpaquePointer, _ sql: String) {
+    @discardableResult
+    private func execLocked(_ db: OpaquePointer, _ sql: String) -> Bool {
         if sqlite3_exec(db, sql, nil, nil, nil) != SQLITE_OK {
             logError(db, context: sql)
+            return false
         }
+        return true
     }
 
     private func logError(_ db: OpaquePointer, context: String) {
         let msg = String(cString: sqlite3_errmsg(db))
-        os_log("HoldingQueueStore error (%@): %@", log: log, type: .error, context, msg)
+        os_log("NativeStore error (%@): %@", log: log, type: .error, context, msg)
     }
 }

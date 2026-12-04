@@ -566,7 +566,7 @@ func processStatusUpdate(task: Task, status: TaskStatus, taskException: TaskExce
                 guard let jsonData = try? JSONEncoder().encode(enqueuedUpdate) else {
                     return
                 }
-                storeLocally(prefsKey: BDPlugin.keyStatusUpdateMap, taskId: task.taskId, item: jsonData)
+                storeLocally(namespace: .statusUpdates, taskId: task.taskId, item: jsonData)
             }
             if !postOnBackgroundChannel(method: "statusUpdate", task: task, arg: enqueuedUpdate.argList(), onMainThreadFailure: storeStatusLocally) {
                 storeStatusLocally()
@@ -641,7 +641,7 @@ func processStatusUpdate(task: Task, status: TaskStatus, taskException: TaskExce
                 os_log("Could not store status update locally", log: log, type: .debug)
                 return
             }
-            storeLocally(prefsKey: BDPlugin.keyStatusUpdateMap, taskId: task.taskId, item: jsonData)
+            storeLocally(namespace: .statusUpdates, taskId: task.taskId, item: jsonData)
         }
         if !postOnBackgroundChannel(method: "statusUpdate", task: task, arg: arg, onMainThreadFailure: storeStatusLocally) {
             storeStatusLocally()
@@ -701,7 +701,7 @@ func processProgressUpdate(task: Task, progress: Double, expectedFileSize: Int64
                 os_log("Could not store progress update locally", log: log, type: .info)
                 return
             }
-            storeLocally(prefsKey: BDPlugin.keyProgressUpdateMap, taskId: task.taskId, item: jsonData)
+            storeLocally(namespace: .progressUpdates, taskId: task.taskId, item: jsonData)
         }
         if !postOnBackgroundChannel(
             method: "progressUpdate",
@@ -755,7 +755,7 @@ func processResumeData(task: Task, resumeData: Data) -> Bool {
         arg: resumeDataAsBase64String,
         onMainThreadFailure: {
             if let jsonData = encodeResumeData() {
-                storeLocally(prefsKey: BDPlugin.keyResumeDataMap, taskId: task.taskId, item: jsonData)
+                storeLocally(namespace: .resumeData, taskId: task.taskId, item: jsonData)
             }
         }
     ) {
@@ -763,7 +763,7 @@ func processResumeData(task: Task, resumeData: Data) -> Bool {
         guard let jsonData = encodeResumeData() else {
             return false
         }
-        storeLocally(prefsKey: BDPlugin.keyResumeDataMap, taskId: task.taskId, item: jsonData)
+        storeLocally(namespace: .resumeData, taskId: task.taskId, item: jsonData)
     }
     return true
 }
@@ -831,17 +831,15 @@ func postOnBackgroundChannel(
     return resultLock.withLock { success }
 }
 
-/// Store the [item] in preferences under [prefsKey], keyed by [taskId]
+/// Store the [item] locally in [NativeStore] under [namespace], keyed by [taskId]
 ///
 /// [item] is a JsonEncoded Data object
-func storeLocally(prefsKey: String, taskId: String,
+func storeLocally(namespace: NativeStoreNamespace, taskId: String,
                   item: Data) {
-    BDPlugin.localStorageLock.withLock {
-        let defaults = UserDefaults.standard
-        var map = defaults.dictionary(forKey: prefsKey) ?? [:]
-        map[taskId] = String(data: item, encoding: .utf8)
-        defaults.set(map, forKey: prefsKey)
+    guard let payload = String(data: item, encoding: .utf8) else {
+        return
     }
+    NativeStore.shared.put(namespace: namespace, key: taskId, payload: payload)
 }
 
 /// Returns a JSON string for this Task, or nil

@@ -253,6 +253,11 @@ object LogicalTaskManager {
         }
         val safeId = sanitizeTaskId(task.taskId)
         val relWorkDir = "$LOGICAL_TASKS_SUBDIR/$safeId/work"
+        withContext(Dispatchers.IO) {
+            baseDirPath(appContext, BaseDirectory.applicationSupport)?.let { appSupport ->
+                File(appSupport, relWorkDir).mkdirs()
+            }
+        }
         val record = LogicalTaskRecord(
             task = task,
             workingDirectoryRelativePath = relWorkDir,
@@ -506,7 +511,15 @@ object LogicalTaskManager {
             lastProgressEmitTime[parentId] = now
             lastProgressEmitValue[parentId] = total
             val prefs = PreferenceManager.getDefaultSharedPreferences(appContext)
-            TaskRunner.processProgressUpdate(record.task, total, prefs, expectedFileSize, downloadSpeed, timeRemaining)
+            TaskRunner.processProgressUpdate(
+                record.task,
+                total,
+                prefs,
+                expectedFileSize,
+                downloadSpeed,
+                timeRemaining,
+                context = appContext
+            )
             updateParentNotification(appContext, record, TaskStatus.running, total, timeRemaining)
         }
     }
@@ -702,7 +715,8 @@ object LogicalTaskManager {
                 prefs,
                 response.expectedFileSize ?: -1L,
                 response.networkSpeed ?: -1.0,
-                response.timeRemainingMillis ?: -1000L
+                response.timeRemainingMillis ?: -1000L,
+                context = context
             )
             updateParentNotification(
                 context,
@@ -737,10 +751,10 @@ object LogicalTaskManager {
                 return
             } else {
                 if (targetStatus == TaskStatus.paused) {
-                    TaskRunner.processProgressUpdate(record.task, -5.0, prefs)
+                    TaskRunner.processProgressUpdate(record.task, -5.0, prefs, context = context)
                     updateParentNotification(context, record, TaskStatus.paused, record.baseProgress)
                 } else if (targetStatus == TaskStatus.running && response.progress == null) {
-                    TaskRunner.processProgressUpdate(record.task, record.baseProgress, prefs)
+                    TaskRunner.processProgressUpdate(record.task, record.baseProgress, prefs, context = context)
                     updateParentNotification(context, record, TaskStatus.running, record.baseProgress)
                 }
                 TaskRunner.processStatusUpdate(
@@ -865,7 +879,7 @@ object LogicalTaskManager {
                 else -> null
             }
             if (sentinel != null) {
-                TaskRunner.processProgressUpdate(record.task, sentinel, prefs)
+                TaskRunner.processProgressUpdate(record.task, sentinel, prefs, context = context)
             }
         }
         updateParentNotification(context, record, finalUpdate.taskStatus, record.baseProgress)
@@ -941,11 +955,11 @@ object LogicalTaskManager {
     private suspend fun getOrLoadRecord(context: Context, taskId: String): LogicalTaskRecord? {
         activeRecords[taskId]?.let { return it }
         return withContext(Dispatchers.IO) {
-            val dir = taskRootDir(context, taskId) ?: return@withContext null
-            val file = File(dir, "record.json")
-            if (!file.exists()) return@withContext null
+            val raw = NativeStore.getInstance(context)
+                .get(NativeStoreNamespaces.LOGICAL_TASKS, taskId)
+                ?: return@withContext null
             try {
-                val decoded = bdJson.decodeFromString<LogicalTaskRecord>(file.readText())
+                val decoded = bdJson.decodeFromString<LogicalTaskRecord>(raw)
                 activeRecords.putIfAbsent(taskId, decoded) ?: decoded
             } catch (e: Exception) {
                 Log.w(TAG, "Could not load persisted record for $taskId: $e")
@@ -956,22 +970,17 @@ object LogicalTaskManager {
 
     private suspend fun loadAllPersistedRecords(context: Context): List<LogicalTaskRecord> {
         return withContext(Dispatchers.IO) {
-            val appSupport = baseDirPath(context, BaseDirectory.applicationSupport)
-                ?: return@withContext activeRecords.values.toList()
-            val rootDir = File(appSupport, LOGICAL_TASKS_SUBDIR)
-            if (!rootDir.exists()) return@withContext activeRecords.values.toList()
+            val stored = NativeStore.getInstance(context).getAll(NativeStoreNamespaces.LOGICAL_TASKS)
             val byId = LinkedHashMap<String, LogicalTaskRecord>()
-            rootDir.listFiles()?.forEach { taskDir ->
-                val recordFile = File(taskDir, "record.json")
-                if (recordFile.isFile) {
-                    try {
-                        val rec = bdJson.decodeFromString<LogicalTaskRecord>(recordFile.readText())
-                        if (!rec.status.isFinalState()) {
-                            val cached = activeRecords.putIfAbsent(rec.task.taskId, rec) ?: rec
-                            byId[rec.task.taskId] = cached
-                        }
-                    } catch (_: Exception) {
+            for ((taskId, raw) in stored) {
+                try {
+                    val rec = bdJson.decodeFromString<LogicalTaskRecord>(raw)
+                    if (!rec.status.isFinalState()) {
+                        val cached = activeRecords.putIfAbsent(rec.task.taskId, rec) ?: rec
+                        byId[rec.task.taskId] = cached
                     }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Skipping undecodable LogicalTaskRecord $taskId: $e")
                 }
             }
             activeRecords.values.forEach { rec ->
@@ -986,17 +995,11 @@ object LogicalTaskManager {
     private suspend fun persistRecord(context: Context, record: LogicalTaskRecord) {
         withContext(Dispatchers.IO) {
             try {
-                val dir = taskRootDir(context, record.task.taskId) ?: return@withContext
-                if (!dir.exists()) {
-                    dir.mkdirs()
-                }
-                val file = File(dir, "record.json")
-                val tmpFile = File(dir, "record.json.tmp")
-                tmpFile.writeText(bdJson.encodeToString(record))
-                if (!tmpFile.renameTo(file)) {
-                    file.writeText(tmpFile.readText())
-                    tmpFile.delete()
-                }
+                NativeStore.getInstance(context).put(
+                    NativeStoreNamespaces.LOGICAL_TASKS,
+                    record.task.taskId,
+                    bdJson.encodeToString(record)
+                )
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to persist LogicalTask record ${record.task.taskId}: $e")
             }
@@ -1006,6 +1009,8 @@ object LogicalTaskManager {
     private suspend fun deleteRecordDirectory(context: Context, taskId: String) {
         withContext(Dispatchers.IO) {
             try {
+                NativeStore.getInstance(context)
+                    .delete(NativeStoreNamespaces.LOGICAL_TASKS, taskId)
                 taskRootDir(context, taskId)?.deleteRecursively()
             } catch (e: Exception) {
                 Log.d(TAG, "Failed to delete directory for $taskId: $e")

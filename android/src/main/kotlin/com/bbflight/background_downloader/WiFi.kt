@@ -116,7 +116,7 @@ class RequireWiFiChange(
             putInt(BDPlugin.keyRequireWiFi, requireWifi.ordinal)
             apply()
         }
-        val tasksMap = getTaskMap(prefs)
+        val tasksMap = NativeStore.getInstance(applicationContext).getAllTasks()
         val workManager = WorkManager.getInstance(applicationContext)
         val workInfos = workManager.getWorkInfosByTag(BDPlugin.TAG).get()
             .filter { !it.state.isFinished }

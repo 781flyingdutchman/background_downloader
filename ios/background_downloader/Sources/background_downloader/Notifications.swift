@@ -11,7 +11,7 @@ import os.log
 
 
 /// NotificationContents
-struct NotificationContents : Codable {
+struct NotificationContents : Encodable {
     let title: String
     let body: String
     
@@ -21,7 +21,19 @@ struct NotificationContents : Codable {
     }
 }
 
-struct NotificationConfig : Codable {
+extension NotificationContents: Decodable {
+    private enum CodingKeys: String, CodingKey {
+        case title, body
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
+        body = try container.decodeIfPresent(String.self, forKey: .body) ?? ""
+    }
+}
+
+struct NotificationConfig : Encodable {
     let running: NotificationContents?
     let complete: NotificationContents?
     let error: NotificationContents?
@@ -30,6 +42,24 @@ struct NotificationConfig : Codable {
     let progressBar: Bool
     let tapOpensFile: Bool
     let groupNotificationId: String
+}
+
+extension NotificationConfig: Decodable {
+    private enum CodingKeys: String, CodingKey {
+        case running, complete, error, paused, canceled, progressBar, tapOpensFile, groupNotificationId
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        running = try container.decodeIfPresent(NotificationContents.self, forKey: .running)
+        complete = try container.decodeIfPresent(NotificationContents.self, forKey: .complete)
+        error = try container.decodeIfPresent(NotificationContents.self, forKey: .error)
+        paused = try container.decodeIfPresent(NotificationContents.self, forKey: .paused)
+        canceled = try container.decodeIfPresent(NotificationContents.self, forKey: .canceled)
+        progressBar = try container.decodeIfPresent(Bool.self, forKey: .progressBar) ?? false
+        tapOpensFile = try container.decodeIfPresent(Bool.self, forKey: .tapOpensFile) ?? false
+        groupNotificationId = try container.decodeIfPresent(String.self, forKey: .groupNotificationId) ?? ""
+    }
 }
 
 enum NotificationType : Int {

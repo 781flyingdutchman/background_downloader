@@ -496,12 +496,12 @@ class TaskStatusSerializer : EnumAsIntSerializer<TaskStatus>(
 data class TaskStatusUpdate(
     val task: Task,
     val taskStatus: TaskStatus,  // note Dart field name is 'status'
-    val exception: TaskException?,
-    val responseBody: String?,
-    val responseStatusCode: Int?,
-    val responseHeaders: Map<String, String>?,
-    val mimeType: String?,
-    val charSet: String?
+    val exception: TaskException? = null,
+    val responseBody: String? = null,
+    val responseStatusCode: Int? = null,
+    val responseHeaders: Map<String, String>? = null,
+    val mimeType: String? = null,
+    val charSet: String? = null
 ) {
 
     /**
@@ -542,8 +542,8 @@ data class TaskProgressUpdate(val task: Task, val progress: Double, val expected
 data class ResumeData(
     val task: Task,
     val data: String,
-    val requiredStartByte: Long,
-    val eTag: String?
+    val requiredStartByte: Long = 0L,
+    val eTag: String? = null
 )
 
 /**

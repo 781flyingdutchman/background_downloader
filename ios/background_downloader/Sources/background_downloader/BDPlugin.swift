@@ -92,35 +92,19 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     }
     
     static var propertyLock: NSLock = NSLock() // used to synchronize access to static properties
-    static let localStorageLock = NSLock() // synchronizes UserDefaults map reads/writes
 
     static func registerTempUploadFile(taskId: String, url: URL) {
         propertyLock.withLock {
             tasksWithTempUploadFile[taskId] = url
         }
-        localStorageLock.withLock {
-            let defaults = UserDefaults.standard
-            var map = defaults.dictionary(forKey: keyTempUploadFilesMap) as? [String: String] ?? [:]
-            map[taskId] = url.path
-            defaults.set(map, forKey: keyTempUploadFilesMap)
-        }
+        NativeStore.shared.put(namespace: .tempUploadFiles, key: taskId, payload: url.path)
     }
 
     static func removeTempUploadFile(taskId: String) {
         let inMemoryUrl = propertyLock.withLock {
             tasksWithTempUploadFile.removeValue(forKey: taskId)
         }
-        let persistedPath: String? = localStorageLock.withLock {
-            let defaults = UserDefaults.standard
-            var map = defaults.dictionary(forKey: keyTempUploadFilesMap) as? [String: String] ?? [:]
-            let path = map.removeValue(forKey: taskId)
-            if map.isEmpty {
-                defaults.removeObject(forKey: keyTempUploadFilesMap)
-            } else {
-                defaults.set(map, forKey: keyTempUploadFilesMap)
-            }
-            return path
-        }
+        let persistedPath = NativeStore.shared.delete(namespace: .tempUploadFiles, key: taskId)
         if let url = inMemoryUrl {
             try? FileManager.default.removeItem(at: url)
         }
@@ -979,38 +963,30 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     /// in local shared preferences because they could not be delivered to the Dart side.
     /// Local storage of this map is then cleared
     private func methodPopResumeData(result: @escaping FlutterResult) {
-        popLocalStorage(key: BDPlugin.keyResumeDataMap, result: result)
+        popLocalStorage(namespace: .resumeData, result: result)
     }
     
     /// Returns a JSON String of a map of status updates, keyed by taskId, that has been stored
-    /// in local shared preferences because they could not be delivered to the Dart side.
+    /// locally because they could not be delivered to the Dart side.
     /// Local storage of this map is then cleared
     private func methodPopStatusUpdates(result: @escaping FlutterResult) {
-        popLocalStorage(key: BDPlugin.keyStatusUpdateMap, result: result)
+        popLocalStorage(namespace: .statusUpdates, result: result)
     }
     
     /// Returns a JSON String of a map of progress updates, keyed by taskId, that has been stored
-    /// in local shared preferences because they could not be delivered to the Dart side.
+    /// locally because they could not be delivered to the Dart side.
     /// Local storage of this map is then cleared
     private func methodPopProgressUpdates(result: @escaping FlutterResult) {
-        popLocalStorage(key: BDPlugin.keyProgressUpdateMap, result: result)
+        popLocalStorage(namespace: .progressUpdates, result: result)
     }
     
-    /// Pops and returns locally stored map for this key as a JSON String, via the FlutterResult
-    private func popLocalStorage(key: String, result: @escaping FlutterResult) {
-        let jsonString: String? = BDPlugin.localStorageLock.withLock {
-            let defaults = UserDefaults.standard
-            guard let map = defaults.dictionary(forKey: key),
-                  let jsonData = try? JSONSerialization.data(withJSONObject: map),
-                  let decoded = String(data: jsonData, encoding: .utf8)
-            else {
-                return nil
-            }
-            defaults.removeObject(forKey: key)
-            return decoded
-        }
-        guard let jsonString = jsonString else {
-            os_log("Could not pop local storage for key %@", log: log, type: .info, key)
+    /// Pops and returns locally stored map for [namespace] as a JSON String, via the FlutterResult
+    private func popLocalStorage(namespace: NativeStoreNamespace, result: @escaping FlutterResult) {
+        let map = NativeStore.shared.popAll(namespace: namespace)
+        guard !map.isEmpty,
+              let jsonData = try? JSONSerialization.data(withJSONObject: map),
+              let jsonString = String(data: jsonData, encoding: .utf8)
+        else {
             result("{}")
             return
         }

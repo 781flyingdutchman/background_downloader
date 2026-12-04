@@ -171,8 +171,7 @@ open class TaskWorker(
      * it didn't see finish, without asking the holding queue
      */
     private suspend fun skipReRun(): Boolean {
-        val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
-        val taskInTasksMap = getTaskMap(prefs).containsKey(task.taskId)
+        val taskInTasksMap = NativeStore.getInstance(applicationContext).hasTask(task.taskId)
         val otherUnfinishedWorkIds = withContext(Dispatchers.IO) {
             WorkManager.getInstance(applicationContext)
                 .getWorkInfosByTag("taskId=${task.taskId}").get()

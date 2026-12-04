@@ -6,7 +6,7 @@
 
 import Foundation
 
-struct Auth: Codable, Hashable {
+struct Auth: Encodable, Hashable {
     var accessToken: String?
     var accessHeaders: [String: String] = [:]
     var accessQueryParams: [String: String] = [:]
@@ -16,6 +16,18 @@ struct Auth: Codable, Hashable {
     var refreshQueryParams: [String: String] = [:]
     var refreshUrl: String?
     var onAuthRawHandle: Int64?
+
+    enum CodingKeys: String, CodingKey {
+        case accessToken
+        case accessHeaders
+        case accessQueryParams
+        case accessTokenExpiryTime
+        case refreshToken
+        case refreshHeaders
+        case refreshQueryParams
+        case refreshUrl
+        case onAuthRawHandle
+    }
 
     /**
      * Returns the headers specified for the access request, with the
@@ -89,5 +101,20 @@ struct Auth: Codable, Hashable {
     /// access token.
     func hasOnAuthCallback() -> Bool {
         return onAuthRawHandle != nil
+    }
+}
+
+extension Auth: Decodable {
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        accessToken = try container.decodeIfPresent(String.self, forKey: .accessToken)
+        accessHeaders = try container.decodeIfPresent([String: String].self, forKey: .accessHeaders) ?? [:]
+        accessQueryParams = try container.decodeIfPresent([String: String].self, forKey: .accessQueryParams) ?? [:]
+        accessTokenExpiryTime = try container.decodeIfPresent(Int64.self, forKey: .accessTokenExpiryTime)
+        refreshToken = try container.decodeIfPresent(String.self, forKey: .refreshToken)
+        refreshHeaders = try container.decodeIfPresent([String: String].self, forKey: .refreshHeaders) ?? [:]
+        refreshQueryParams = try container.decodeIfPresent([String: String].self, forKey: .refreshQueryParams) ?? [:]
+        refreshUrl = try container.decodeIfPresent(String.self, forKey: .refreshUrl)
+        onAuthRawHandle = try container.decodeIfPresent(Int64.self, forKey: .onAuthRawHandle)
     }
 }

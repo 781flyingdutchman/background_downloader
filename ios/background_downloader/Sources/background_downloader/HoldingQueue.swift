@@ -20,7 +20,7 @@ actor HoldingQueue {
     var maxConcurrentByHost: Int
     var maxConcurrentByGroup: Int
 
-    private let store = HoldingQueueStore()
+    private let store = NativeStore.shared
     private var enqueuedTaskIds = Set<String>()
     private var taskIdsHoldingSlot = Set<String>()
     private var inFlightEnqueueMeta = [String: (host: String, group: String)]()

@@ -245,8 +245,11 @@ final class LogicalTaskManager: @unchecked Sendable {
             os_log("No LogicalTaskHandler registered for protocol %@", log: log, type: .error, protocolName)
             return false
         }
-        if let existingWork = workDirectoryUrl(for: task.taskId) {
-            try? FileManager.default.removeItem(at: existingWork)
+        if let existingDir = taskDirectoryUrl(for: task.taskId) {
+            try? FileManager.default.removeItem(at: existingDir)
+        }
+        if let workDir = workDirectoryUrl(for: task.taskId) {
+            try? FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
         }
         let sanitizedId = sanitizeTaskId(task.taskId)
         let relWorkDir = "\(Self.logicalTasksSubdir)/\(sanitizedId)/work"
@@ -1131,37 +1134,22 @@ final class LogicalTaskManager: @unchecked Sendable {
     }
 
     private func persistRecord(_ record: LogicalTaskRecord) -> Bool {
-        guard let taskDir = taskDirectoryUrl(for: record.taskId),
-              let workDir = workDirectoryUrl(for: record.taskId)
+        guard let data = try? JSONSerialization.data(withJSONObject: record.toDictionary(), options: []),
+              let json = String(data: data, encoding: .utf8)
         else {
+            os_log("Failed to serialize LogicalTaskRecord %@", log: log, type: .error, record.taskId)
             return false
         }
-        let fm = FileManager.default
-        do {
-            try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
-            let data = try JSONSerialization.data(withJSONObject: record.toDictionary(), options: [])
-            let tempUrl = taskDir.appendingPathComponent("record.json.tmp")
-            let finalUrl = taskDir.appendingPathComponent("record.json")
-            try data.write(to: tempUrl, options: .atomic)
-            if fm.fileExists(atPath: finalUrl.path) {
-                _ = try fm.replaceItemAt(finalUrl, withItemAt: tempUrl)
-            } else {
-                try fm.moveItem(at: tempUrl, to: finalUrl)
-            }
-            return true
-        } catch {
-            os_log("Failed to persist LogicalTaskRecord %@: %@", log: log, type: .error, record.taskId, error.localizedDescription)
-            return false
-        }
+        NativeStore.shared.put(namespace: .logicalTasks, key: record.taskId, payload: json)
+        return true
     }
 
     private func getOrLoadRecord(taskId: String) -> LogicalTaskRecord? {
         if let cached = stateLock.withLock({ activeRecords[taskId] }) {
             return cached
         }
-        guard let recordUrl = taskDirectoryUrl(for: taskId)?.appendingPathComponent("record.json"),
-              FileManager.default.fileExists(atPath: recordUrl.path),
-              let data = try? Data(contentsOf: recordUrl),
+        guard let json = NativeStore.shared.get(namespace: .logicalTasks, key: taskId),
+              let data = json.data(using: .utf8),
               let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let record = LogicalTaskRecord.fromDictionary(dict)
         else {
@@ -1178,24 +1166,19 @@ final class LogicalTaskManager: @unchecked Sendable {
 
     private func loadAllPersistedRecords() -> [LogicalTaskRecord] {
         var resultById: [String: LogicalTaskRecord] = stateLock.withLock { activeRecords }
-        if let root = logicalTasksRootUrl(),
-           let children = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
-            for child in children {
-                let recordUrl = child.appendingPathComponent("record.json")
-                guard FileManager.default.fileExists(atPath: recordUrl.path),
-                      let data = try? Data(contentsOf: recordUrl),
-                      let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                      let record = LogicalTaskRecord.fromDictionary(dict)
-                else {
-                    continue
-                }
-                if resultById[record.taskId] == nil {
-                    resultById[record.taskId] = record
-                    stateLock.withLock {
-                        if activeRecords[record.taskId] == nil {
-                            activeRecords[record.taskId] = record
-                            subTaskProgress[record.taskId] = [:]
-                        }
+        for (_, json) in NativeStore.shared.getAll(namespace: .logicalTasks) {
+            guard let data = json.data(using: .utf8),
+                  let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let record = LogicalTaskRecord.fromDictionary(dict)
+            else {
+                continue
+            }
+            if resultById[record.taskId] == nil {
+                resultById[record.taskId] = record
+                stateLock.withLock {
+                    if activeRecords[record.taskId] == nil {
+                        activeRecords[record.taskId] = record
+                        subTaskProgress[record.taskId] = [:]
                     }
                 }
             }
@@ -1204,6 +1187,7 @@ final class LogicalTaskManager: @unchecked Sendable {
     }
 
     private func deleteRecordDirectory(for taskId: String) {
+        NativeStore.shared.delete(namespace: .logicalTasks, key: taskId)
         if let dir = taskDirectoryUrl(for: taskId) {
             try? FileManager.default.removeItem(at: dir)
         }

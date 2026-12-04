@@ -1411,22 +1411,25 @@ internal interface TapBackingStore {
     fun size(): Int
 }
 
-internal class SharedPreferencesTapBackingStore(
-    private val prefs: SharedPreferences
+internal class SqliteTapBackingStore(
+    private val store: KeyValueStore
 ) : TapBackingStore {
-    override fun get(key: String): String? = prefs.getString(key, null)
+    override fun get(key: String): String? =
+        store.get(NativeStoreNamespaces.NOTIFICATION_TAPS, key)
 
     override fun put(key: String, value: String) {
-        prefs.edit { putString(key, value) }
+        store.put(NativeStoreNamespaces.NOTIFICATION_TAPS, key, value)
     }
 
     override fun remove(key: String) {
-        prefs.edit { remove(key) }
+        store.delete(NativeStoreNamespaces.NOTIFICATION_TAPS, key)
     }
 
-    override fun getAllKeys(): Set<String> = prefs.all.keys.toSet()
+    override fun getAllKeys(): Set<String> =
+        store.keys(NativeStoreNamespaces.NOTIFICATION_TAPS)
 
-    override fun size(): Int = prefs.all.size
+    override fun size(): Int =
+        store.count(NativeStoreNamespaces.NOTIFICATION_TAPS)
 }
 
 /**
@@ -1583,17 +1586,13 @@ internal class NotificationTapStoreEngine(
 }
 
 internal object NotificationTapStore {
-    private const val PREFS_NAME = "com.bbflight.background_downloader.notification_taps"
-
     @Volatile
     private var engine: NotificationTapStoreEngine? = null
 
     private fun getEngine(context: Context): NotificationTapStoreEngine {
         return engine ?: synchronized(this) {
             engine ?: NotificationTapStoreEngine(
-                SharedPreferencesTapBackingStore(
-                    context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                )
+                SqliteTapBackingStore(NativeStore.getInstance(context))
             ).also { engine = it }
         }
     }
