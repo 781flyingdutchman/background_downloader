@@ -25,7 +25,7 @@
 * **Android, iOS:** Harden pre- and post-execution native callbacks (`beforeTaskStart`, `onTaskStart`, `onTaskFinished`, `onAuth`) for suspended and killed apps
 
 ### Fixed
-* **All:** Prevent `TransferProgressBar` horizontal overflow and add `TransferListTile.contentPadding`
+* **All:** Prevent `TransferProgressBar` horizontal overflow, stop indeterminate progress animation on canceled/failed/notFound transfers, add `TransferListTile.contentPadding`, align all `TransferButton` trailing icons consistently, standardize `failed`/`notFound`/`canceled` retry icons on `Icons.refresh`, and add `showRetryButton` (default `true`) on `TransferButton` and `TransferListTile`
 
 ### Docs
 * Add `doc/logical_tasks.md` covering `LogicalTask`, HLS, MPEG-DASH, and `CallbackTask`, and document `TaskOptions.earliestStartTime` and `startAfterTaskIds` / `startAfterRequires` in `doc/lifecycle.md`, `doc/topic_index.md`, and `README.md`

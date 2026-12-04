@@ -1203,6 +1203,209 @@ void main() {
     );
 
     testWidgets(
+      'TransferButton aligns all status icons consistently near the right edge',
+      (tester) async {
+        final completeT = Transfer(
+          task.copyWith(taskId: 'align_complete'),
+          downloader,
+          TaskStatus.complete,
+        );
+        final notFoundT = Transfer(
+          task.copyWith(taskId: 'align_notFound'),
+          downloader,
+          TaskStatus.notFound,
+        );
+        final failedT = Transfer(
+          task.copyWith(taskId: 'align_failed'),
+          downloader,
+          TaskStatus.failed,
+        );
+        final canceledT = Transfer(
+          task.copyWith(taskId: 'align_canceled'),
+          downloader,
+          TaskStatus.canceled,
+        );
+        final pausedT = Transfer(
+          task.copyWith(taskId: 'align_paused'),
+          downloader,
+          TaskStatus.paused,
+        );
+        final runningT = Transfer(
+          task.copyWith(taskId: 'align_running'),
+          downloader,
+          TaskStatus.running,
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 400,
+                child: Column(
+                  children: [
+                    TransferListTile(
+                      transfer: completeT,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                    TransferListTile(
+                      transfer: notFoundT,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                    TransferListTile(
+                      transfer: failedT,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                    TransferListTile(
+                      transfer: canceledT,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                    TransferListTile(
+                      transfer: pausedT,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                    TransferListTile(
+                      transfer: runningT,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        final checkX = tester.getCenter(find.byIcon(Icons.check_circle)).dx;
+        final refreshCenters = tester
+            .widgetList<Icon>(find.byIcon(Icons.refresh))
+            .toList();
+        expect(refreshCenters, hasLength(3));
+        expect(find.byIcon(Icons.replay), findsNothing);
+        final notFoundX =
+            tester.getCenter(find.byIcon(Icons.refresh).at(0)).dx;
+        final failedX = tester.getCenter(find.byIcon(Icons.refresh).at(1)).dx;
+        final canceledX =
+            tester.getCenter(find.byIcon(Icons.refresh).at(2)).dx;
+        final pausedX =
+            tester.getCenter(find.byIcon(Icons.play_circle_outline)).dx;
+        final runningX =
+            tester.getCenter(find.byIcon(Icons.pause_circle_outline)).dx;
+
+        expect(notFoundX, equals(checkX));
+        expect(failedX, equals(checkX));
+        expect(canceledX, equals(checkX));
+        expect(pausedX, equals(checkX));
+        expect(runningX, equals(checkX));
+
+        // Each 24px icon inside 4px padding sits 16px from the 400px right edge.
+        expect(checkX, closeTo(400.0 - 16.0, 0.01));
+      },
+    );
+
+    testWidgets(
+      'showRetryButton: false hides retry icon on failed, notFound, and canceled while preserving progress bar width',
+      (tester) async {
+        final completeT = Transfer(
+          task.copyWith(taskId: 'hide_complete'),
+          downloader,
+          TaskStatus.complete,
+        );
+        final failedT = Transfer(
+          task.copyWith(taskId: 'hide_failed'),
+          downloader,
+          TaskStatus.failed,
+        );
+        final notFoundT = Transfer(
+          task.copyWith(taskId: 'hide_notFound'),
+          downloader,
+          TaskStatus.notFound,
+        );
+        final canceledT = Transfer(
+          task.copyWith(taskId: 'hide_canceled'),
+          downloader,
+          TaskStatus.canceled,
+        );
+        final pausedT = Transfer(
+          task.copyWith(taskId: 'hide_paused'),
+          downloader,
+          TaskStatus.paused,
+        );
+        final runningT = Transfer(
+          task.copyWith(taskId: 'hide_running'),
+          downloader,
+          TaskStatus.running,
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 400,
+                child: Column(
+                  children: [
+                    TransferListTile(
+                      transfer: completeT,
+                      showRetryButton: false,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                    TransferListTile(
+                      transfer: failedT,
+                      showRetryButton: false,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                    TransferListTile(
+                      transfer: notFoundT,
+                      showRetryButton: false,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                    TransferListTile(
+                      transfer: canceledT,
+                      showRetryButton: false,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                    TransferListTile(
+                      transfer: pausedT,
+                      showRetryButton: false,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                    TransferListTile(
+                      transfer: runningT,
+                      showRetryButton: false,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(find.byIcon(Icons.refresh), findsNothing);
+        expect(find.byIcon(Icons.replay), findsNothing);
+        expect(find.byIcon(Icons.check_circle), findsOneWidget);
+        expect(find.byIcon(Icons.play_circle_outline), findsOneWidget);
+        expect(find.byIcon(Icons.pause_circle_outline), findsOneWidget);
+        // Only paused + running have interactive IconButtons when retry is hidden.
+        expect(find.byType(IconButton), findsNWidgets(2));
+
+        final bars = tester
+            .widgetList<TransferProgressBar>(find.byType(TransferProgressBar))
+            .toList();
+        expect(bars, hasLength(6));
+        final firstWidth = tester
+            .getSize(find.byType(TransferProgressBar).at(0))
+            .width;
+        for (var i = 1; i < bars.length; i++) {
+          expect(
+            tester.getSize(find.byType(TransferProgressBar).at(i)).width,
+            equals(firstWidth),
+          );
+        }
+      },
+    );
+
+    testWidgets(
       'TransferListTile does not overflow inside padded Card at 402px width',
       (tester) async {
         transfer.updateStatus(TaskStatusUpdate(task, TaskStatus.running));

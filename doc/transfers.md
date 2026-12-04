@@ -258,11 +258,12 @@ TransferProgressBar(
 ```
 
 ### `TransferButton`
-An action button that dynamically switches icons between pause, resume, cancel, and completed checkmark. For transfers that do not support pausing (such as `UploadTask` or tasks with `allowPause: false`), the button displays a Cancel icon during execution:
+An action button that dynamically switches icons between pause, resume, cancel, retry, and completed checkmark. For transfers that do not support pausing (such as `UploadTask` or tasks with `allowPause: false`), the button displays a Cancel icon during execution. Set `showRetryButton: false` to hide the retry icon when a task ends in `failed`, `notFound`, or `canceled`:
 
 ```dart
 TransferButton(
   transfer: transfer,
+  showRetryButton: false, // defaults to true
   onCancel: () => print('User clicked cancel'),
 )
 ```
@@ -275,6 +276,7 @@ TransferListTile(
   transfer: transfer,
   showSpeed: true,
   showPercentage: true,
+  showRetryButton: false, // forwarded to the default TransferButton (defaults to true)
 )
 ```
 

@@ -30,6 +30,10 @@ class const TransferListTile({
 
   /// Whether to show percentage text in the progress subtitle. Defaults to `true`.
   final bool showPercentage = true,
+
+  /// Whether to show a retry button on failed, not-found, or canceled transfers
+  /// when using the default [TransferButton]. Defaults to `true`.
+  final bool showRetryButton = true,
 }) extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
@@ -53,7 +57,9 @@ class const TransferListTile({
           showPercentage: showPercentage,
         ),
       ),
-      trailing: trailing ?? TransferButton(transfer: transfer),
+      trailing:
+          trailing ??
+          TransferButton(transfer: transfer, showRetryButton: showRetryButton),
       contentPadding: contentPadding,
       onTap: onTap,
     );

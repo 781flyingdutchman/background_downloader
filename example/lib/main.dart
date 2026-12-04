@@ -1189,6 +1189,7 @@ class _MyAppState extends State<MyApp> {
                                 transfer: transfer,
                                 showSpeed: true,
                                 showPercentage: true,
+                                showRetryButton: false,
                                 contentPadding: EdgeInsets.zero,
                               );
                             },
