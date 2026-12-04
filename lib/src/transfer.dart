@@ -275,8 +275,15 @@ class Transfer(
       _stopStallWatchdog();
       if (update.status == TaskStatus.complete) {
         progressNotifier.value = 1.0;
+        networkSpeedNotifier.value = -1.0;
+        holdReasonNotifier.value = TransferHoldReason.none;
+      } else if (update.status == TaskStatus.canceled) {
+        progressNotifier.value = 0.0;
+        networkSpeedNotifier.value = -1.0;
         holdReasonNotifier.value = TransferHoldReason.none;
       } else if (update.status.isFinalState) {
+        progressNotifier.value ??= 0.0;
+        networkSpeedNotifier.value = -1.0;
         holdReasonNotifier.value = TransferHoldReason.none;
       } else if (update.status == TaskStatus.waitingToRetry) {
         if (!downloader.isConnected) {

@@ -60,12 +60,22 @@ class const TransferProgressBar({
                       ? _formatSpeed(speed)
                       : null;
                   final percentageText = showPercentage
-                      ? (status == TaskStatus.complete
-                            ? '100%'
-                            : (progress != null && progress >= 0.0
-                                  ? '${(progress * 100).toStringAsFixed(0)}%'
-                                  : null))
+                      ? switch (status) {
+                          .complete => '100%',
+                          .canceled => null,
+                          _ => progress != null && progress >= 0.0
+                              ? '${(progress * 100).toStringAsFixed(0)}%'
+                              : null,
+                        }
                       : null;
+                  final indicatorValue = switch (status) {
+                    .complete => 1.0,
+                    .canceled => 0.0,
+                    .failed || .notFound || .paused =>
+                      progress != null && progress >= 0.0 ? progress : 0.0,
+                    .enqueued || .running || .waitingToRetry =>
+                      progress != null && progress >= 0.0 ? progress : null,
+                  };
                   final hasMetrics = speedText != null || percentageText != null;
 
                   return Column(
@@ -77,11 +87,7 @@ class const TransferProgressBar({
                         child: SizedBox(
                           height: height,
                           child: LinearProgressIndicator(
-                            value: status == TaskStatus.complete
-                                ? 1.0
-                                : (progress != null && progress >= 0.0
-                                      ? progress
-                                      : null),
+                            value: indicatorValue,
                             color: effectiveColor,
                             backgroundColor:
                                 backgroundColor ??

@@ -1136,6 +1136,73 @@ void main() {
     );
 
     testWidgets(
+      'TransferProgressBar stops indeterminate animation on canceled, failed, notFound, and paused',
+      (tester) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(body: TransferProgressBar(transfer: transfer)),
+          ),
+        );
+
+        LinearProgressIndicator indicator() => tester
+            .widget<LinearProgressIndicator>(find.byType(LinearProgressIndicator));
+
+        // Enqueued without numeric progress is indeterminate (value == null)
+        expect(transfer.status, equals(TaskStatus.enqueued));
+        expect(indicator().value, isNull);
+
+        // Transition directly from enqueued -> canceled must become determinate 0.0
+        transfer.updateStatus(TaskStatusUpdate(task, TaskStatus.canceled));
+        await tester.pump();
+        expect(find.text('Canceled'), findsOneWidget);
+        expect(indicator().value, equals(0.0));
+        expect(transfer.progress, equals(0.0));
+
+        // Transition directly from enqueued -> failed or notFound becomes determinate 0.0
+        for (final status in [TaskStatus.failed, TaskStatus.notFound]) {
+          final t = Transfer(task, downloader);
+          await tester.pumpWidget(
+            MaterialApp(
+              home: Scaffold(body: TransferProgressBar(transfer: t)),
+            ),
+          );
+          expect(indicator().value, isNull);
+          t.updateStatus(TaskStatusUpdate(task, status));
+          await tester.pump();
+          expect(indicator().value, equals(0.0));
+          expect(t.progress, equals(0.0));
+        }
+
+        // Transition running (50%) -> canceled resets bar to 0.0 and hides percentage
+        final active = Transfer(task, downloader);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(body: TransferProgressBar(transfer: active)),
+          ),
+        );
+        active.updateStatus(TaskStatusUpdate(task, TaskStatus.running));
+        active.updateProgress(
+          TaskProgressUpdate(
+            task,
+            0.5,
+            1024 * 1024,
+            1.0,
+            const Duration(seconds: 2),
+          ),
+        );
+        await tester.pump();
+        expect(indicator().value, equals(0.5));
+        expect(find.text('50%'), findsOneWidget);
+
+        active.updateStatus(TaskStatusUpdate(task, TaskStatus.canceled));
+        await tester.pump();
+        expect(find.text('Canceled'), findsOneWidget);
+        expect(find.text('50%'), findsNothing);
+        expect(indicator().value, equals(0.0));
+      },
+    );
+
+    testWidgets(
       'TransferListTile does not overflow inside padded Card at 402px width',
       (tester) async {
         transfer.updateStatus(TaskStatusUpdate(task, TaskStatus.running));

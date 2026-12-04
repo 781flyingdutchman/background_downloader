@@ -555,17 +555,20 @@ class _MyAppState extends State<MyApp> {
 
     final suffix = Random().nextInt(10000);
     final task1a = DownloadTask(
-      url: 'https://storage.googleapis.com/approachcharts/test/5MB-test.ZIP',
+      url: 'https://storage.googleapis.com/approachcharts/test/57MB-test.ZIP',
       filename: 'Step_1A_$suffix.zip',
-      displayName: 'Step 1A',
+      displayName: 'Step 1A (57 MB)',
       updates: Updates.statusAndProgress,
     );
     final task1b = DownloadTask(
       url: downloadWithError
           ? 'https://storage.googleapis.com/approachcharts/test/does_not_exist.zip'
-          : 'https://storage.googleapis.com/approachcharts/test/5MB-test.ZIP',
+          : 'https://storage.googleapis.com/approachcharts/test/57MB-test.ZIP',
+      headers: downloadWithError
+          ? const {}
+          : const {'Range': 'bytes=0-29999999'},
       filename: 'Step_1B_$suffix.zip',
-      displayName: 'Step 1B',
+      displayName: 'Step 1B (30 MB)',
       updates: Updates.statusAndProgress,
     );
     final task2 = DownloadTask(
