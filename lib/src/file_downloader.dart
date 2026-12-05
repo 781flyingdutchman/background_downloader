@@ -1203,8 +1203,9 @@ interface class FileDownloader {
   /// [tapOpensFile] if set will attempt to open the file when the [complete]
   ///     notification is tapped
   /// [groupNotificationId] if set will group all notifications with the same
-  ///    [groupNotificationId] and change the progress bar to number of finished
-  ///    tasks versus total number of tasks in the [groupNotificationId].
+  ///    [groupNotificationId] and change the progress bar and `{progress}`
+  ///    to reflect finished tasks (plus running task progress on Android)
+  ///    versus total number of tasks in the [groupNotificationId].
   ///    Use {numFinished} and {numTotal} tokens in the [TaskNotification.title]
   ///    and [TaskNotification.body] to substitute. Task-specific substitutions
   ///    such as {filename} are not valid when using [groupNotificationId].
@@ -1275,8 +1276,9 @@ interface class FileDownloader {
   /// [tapOpensFile] if set will attempt to open the file when the [complete]
   ///     notification is tapped
   /// [groupNotificationId] if set will group all notifications with the same
-  ///    [groupNotificationId] and change the progress bar to number of finished
-  ///    tasks versus total number of tasks in the [groupNotificationId].
+  ///    [groupNotificationId] and change the progress bar and `{progress}`
+  ///    to reflect finished tasks (plus running task progress on Android)
+  ///    versus total number of tasks in the [groupNotificationId].
   ///    Use {numFinished} and {numTotal} tokens in the [TaskNotification.title]
   ///    and [TaskNotification.body] to substitute. Task-specific substitutions
   ///    such as {filename} are not valid when using [groupNotificationId].
@@ -1347,8 +1349,9 @@ interface class FileDownloader {
   /// [tapOpensFile] if set will attempt to open the file when the [complete]
   ///     notification is tapped
   /// [groupNotificationId] if set will group all notifications with the same
-  ///    [groupNotificationId] and change the progress bar to number of finished
-  ///    tasks versus total number of tasks in the [groupNotificationId].
+  ///    [groupNotificationId] and change the progress bar and `{progress}`
+  ///    to reflect finished tasks (plus running task progress on Android)
+  ///    versus total number of tasks in the [groupNotificationId].
   ///    Use {numFinished} and {numTotal} tokens in the [TaskNotification.title]
   ///    and [TaskNotification.body] to substitute. Task-specific substitutions
   ///    such as {filename} are not valid when using [groupNotificationId].
