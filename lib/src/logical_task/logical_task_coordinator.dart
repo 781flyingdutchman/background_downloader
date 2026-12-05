@@ -543,16 +543,16 @@ final class LogicalTaskCoordinator {
       }
     }
 
-    if (response.resumeAllSubTasks && record.pausedSubTaskIds.isNotEmpty) {
-      final pausedIds = record.pausedSubTaskIds.toList(growable: false);
-      record.pausedSubTaskIds.clear();
-      for (final id in pausedIds) {
-        final subTask = record.subTasksById[id];
-        if (subTask != null) {
-          record.activeSubTaskIds.add(id);
-          final resumeData = record.savedSubTaskResumeData.remove(id);
-          await enqueueSubTask(subTask, resumeData: resumeData);
-        }
+    final idsToResume = response.resumeAllSubTasks
+        ? record.pausedSubTaskIds.toList(growable: false)
+        : response.taskIdsToResume ?? const <String>[];
+    for (final id in idsToResume) {
+      if (!record.pausedSubTaskIds.remove(id)) continue;
+      final subTask = record.subTasksById[id];
+      if (subTask != null) {
+        record.activeSubTaskIds.add(id);
+        final resumeData = record.savedSubTaskResumeData.remove(id);
+        await enqueueSubTask(subTask, resumeData: resumeData);
       }
     }
 

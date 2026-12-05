@@ -792,21 +792,22 @@ final class LogicalTaskManager: @unchecked Sendable {
         }
 
         // 3. Resumes
-        if (response["resumeAllSubTasks"] as? Bool ?? false) && !record.pausedSubTaskIds.isEmpty {
-            let pausedIds = Array(record.pausedSubTaskIds)
-            record.pausedSubTaskIds.removeAll()
-            for subId in pausedIds {
-                guard let subTaskJson = record.subTasksJson[subId] else { continue }
-                record.activeSubTaskIds.insert(subId)
-                let savedResume = record.savedSubTaskResumeData.removeValue(forKey: subId) ?? ""
-                let ok = await BDPlugin.instance.doEnqueue(
-                    taskJsonString: subTaskJson,
-                    notificationConfigJsonString: nil,
-                    resumeDataAsBase64String: savedResume
-                )
-                if !ok {
-                    record.activeSubTaskIds.remove(subId)
-                }
+        let resumeAll = response["resumeAllSubTasks"] as? Bool ?? false
+        let idsToResume: [String] = resumeAll
+            ? Array(record.pausedSubTaskIds)
+            : (response["taskIdsToResume"] as? [String] ?? [])
+        for subId in idsToResume {
+            guard record.pausedSubTaskIds.remove(subId) != nil else { continue }
+            guard let subTaskJson = record.subTasksJson[subId] else { continue }
+            record.activeSubTaskIds.insert(subId)
+            let savedResume = record.savedSubTaskResumeData.removeValue(forKey: subId) ?? ""
+            let ok = await BDPlugin.instance.doEnqueue(
+                taskJsonString: subTaskJson,
+                notificationConfigJsonString: nil,
+                resumeDataAsBase64String: savedResume
+            )
+            if !ok {
+                record.activeSubTaskIds.remove(subId)
             }
         }
 

@@ -60,6 +60,7 @@ data class LogicalTaskEventPayload(
 data class LogicalTaskResponsePayload(
     val tasksToEnqueue: List<LogicalSubTaskRequestPayload>? = null,
     val taskIdsToPause: List<String>? = null,
+    val taskIdsToResume: List<String>? = null,
     val taskIdsToCancel: List<String>? = null,
     val pauseAllSubTasks: Boolean = false,
     val resumeAllSubTasks: Boolean = false,
@@ -679,15 +680,17 @@ object LogicalTaskManager {
             }
         }
 
-        if (response.resumeAllSubTasks && record.pausedSubTaskIds.isNotEmpty()) {
-            val pausedIds = record.pausedSubTaskIds.toList()
-            record.pausedSubTaskIds.clear()
-            for (subId in pausedIds) {
-                val subTask = record.subTasksById[subId] ?: continue
-                record.activeSubTaskIds.add(subId)
-                val savedResume = record.savedSubTaskResumeData.remove(subId)
-                scheduleSubTaskEnqueue(context, record, subTask, 0L, savedResume)
-            }
+        val idsToResume = if (response.resumeAllSubTasks) {
+            record.pausedSubTaskIds.toList()
+        } else {
+            response.taskIdsToResume ?: emptyList()
+        }
+        for (subId in idsToResume) {
+            if (!record.pausedSubTaskIds.remove(subId)) continue
+            val subTask = record.subTasksById[subId] ?: continue
+            record.activeSubTaskIds.add(subId)
+            val savedResume = record.savedSubTaskResumeData.remove(subId)
+            scheduleSubTaskEnqueue(context, record, subTask, 0L, savedResume)
         }
 
         response.tasksToEnqueue?.forEach { req ->

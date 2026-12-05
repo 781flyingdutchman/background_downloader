@@ -12,6 +12,10 @@ LogicalTaskHandler _twoPhaseHandlerFactory() => _TwoPhaseTestHandler();
 @pragma('vm:entry-point')
 LogicalTaskHandler _throwingHandlerFactory() => _ThrowingTestHandler();
 
+@pragma('vm:entry-point')
+LogicalTaskHandler _selectiveResumeHandlerFactory() =>
+    _SelectiveResumeTestHandler();
+
 final class _TwoPhaseTestHandler extends LogicalTaskHandler {
   @override
   Future<LogicalTaskResponse> onStart(LogicalTaskContext context) async {
@@ -103,6 +107,62 @@ final class _ThrowingTestHandler extends LogicalTaskHandler {
   }
 }
 
+final class _SelectiveResumeTestHandler extends LogicalTaskHandler {
+  @override
+  Future<LogicalTaskResponse> onStart(LogicalTaskContext context) async {
+    final sub1 = DownloadTask(
+      taskId: '${context.task.taskId}_sub1',
+      url: 'http://example.invalid/s1',
+      filename: 's1.bin',
+      directory: context.workingDirectoryRelativePath,
+      baseDirectory: BaseDirectory.applicationSupport,
+    );
+    final sub2 = DownloadTask(
+      taskId: '${context.task.taskId}_sub2',
+      url: 'http://example.invalid/s2',
+      filename: 's2.bin',
+      directory: context.workingDirectoryRelativePath,
+      baseDirectory: BaseDirectory.applicationSupport,
+    );
+    return LogicalTaskResponse(
+      tasksToEnqueue: [
+        LogicalSubTaskRequest(sub1, progressWeight: 0.5),
+        LogicalSubTaskRequest(sub2, progressWeight: 0.5),
+      ],
+      status: TaskStatus.running,
+    );
+  }
+
+  @override
+  Future<LogicalTaskResponse> onResume(LogicalTaskContext context) async =>
+      LogicalTaskResponse(
+        taskIdsToResume: [
+          '${context.task.taskId}_sub1',
+          '${context.task.taskId}_sub1',
+          'nonexistent',
+        ],
+        status: TaskStatus.running,
+      );
+
+  @override
+  Future<LogicalTaskResponse> onSubTaskStatusUpdate(
+    LogicalTaskContext context,
+    TaskStatusUpdate update,
+  ) async => switch (update.status) {
+    .complete when update.task.taskId.endsWith('_sub1') => LogicalTaskResponse(
+      taskIdsToResume: ['${context.task.taskId}_sub2'],
+    ),
+    .complete => const LogicalTaskResponse(
+      status: TaskStatus.complete,
+      progress: 1.0,
+    ),
+    _ => LogicalTaskResponse.fail(
+      context.task,
+      update.exception ?? TaskException('Sub-task failed: ${update.status}'),
+    ),
+  };
+}
+
 void main() {
   group('LogicalTask models and serialization', () {
     test('SubTaskOptions and TaskOptions JSON round-trip', () {
@@ -187,6 +247,9 @@ void main() {
             delay: const Duration(milliseconds: 250),
           ),
         ],
+        taskIdsToPause: const ['p1'],
+        taskIdsToResume: const ['r1', 'r2'],
+        taskIdsToCancel: const ['c1'],
         status: TaskStatus.running,
         progress: 0.35,
         expectedFileSize: 1024,
@@ -202,12 +265,19 @@ void main() {
         decoded.tasksToEnqueue!.first.delay,
         const Duration(milliseconds: 250),
       );
+      expect(decoded.taskIdsToPause, ['p1']);
+      expect(decoded.taskIdsToResume, ['r1', 'r2']);
+      expect(decoded.taskIdsToCancel, ['c1']);
       expect(decoded.status, TaskStatus.running);
       expect(decoded.progress, 0.35);
       expect(decoded.expectedFileSize, 1024);
       expect(decoded.timeRemaining, const Duration(seconds: 12));
       expect(decoded.canResume, isTrue);
       expect(decoded.updatedState, {'done': false});
+
+      final updated = response.withUpdatedState({'done': true});
+      expect(updated.taskIdsToResume, ['r1', 'r2']);
+      expect(updated.updatedState, {'done': true});
     });
 
     test('LogicalTaskContext resolves workingDirectory and filePath', () {
@@ -508,5 +578,83 @@ void main() {
         expect(coordinator.allTasks(), isEmpty);
       },
     );
+
+    test('selective taskIdsToResume resumes only requested paused sub-tasks with saved ResumeData', () async {
+      final enqueueEvents = <(String taskId, String? resumeToken)>[];
+      final localStatusUpdates = <TaskStatusUpdate>[];
+      late LogicalTaskCoordinator localCoordinator;
+      localCoordinator = LogicalTaskCoordinator(
+        enqueueSubTask: (subTask, {resumeData}) async {
+          enqueueEvents.add((subTask.taskId, resumeData?.data));
+          enqueuedSubTasks[subTask.taskId] = subTask;
+          return true;
+        },
+        pauseSubTask: (subTask) async {
+          Future<void>.microtask(() async {
+            await localCoordinator.handleSubTaskResumeData(
+              ResumeData(subTask, 'tok:${subTask.taskId}'),
+            );
+            await localCoordinator.handleSubTaskStatusUpdate(
+              TaskStatusUpdate(subTask, TaskStatus.paused),
+            );
+          });
+          return true;
+        },
+        cancelSubTasks: (_) async => true,
+        emitStatusUpdate: localStatusUpdates.add,
+        emitProgressUpdate: progressUpdates.add,
+        emitCanResume: (_, _) {},
+        baseDirectoriesProvider: baseDirs,
+      );
+      try {
+        localCoordinator.registerHandler(
+          'selective_resume',
+          _selectiveResumeHandlerFactory,
+        );
+        final task = LogicalTask(
+          protocol: 'selective_resume',
+          taskId: 'lt-sel',
+          filename: 'out.bin',
+          allowPause: true,
+        );
+        await localCoordinator.enqueue(task);
+        expect(enqueueEvents.map((e) => e.$1).toList(), [
+          'lt-sel_sub1',
+          'lt-sel_sub2',
+        ]);
+        enqueueEvents.clear();
+
+        expect(await localCoordinator.pause('lt-sel'), isTrue);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(localStatusUpdates.last.status, TaskStatus.paused);
+
+        // Resume parent: handler requests only sub1 (with duplicate + nonexistent ID)
+        expect(await localCoordinator.resume(task), isTrue);
+        expect(localStatusUpdates.last.status, TaskStatus.running);
+        expect(enqueueEvents, [('lt-sel_sub1', 'tok:lt-sel_sub1')]);
+        enqueueEvents.clear();
+
+        // Complete sub1: handler requests resuming sub2
+        await localCoordinator.handleSubTaskStatusUpdate(
+          TaskStatusUpdate(
+            enqueuedSubTasks['lt-sel_sub1']!,
+            TaskStatus.complete,
+          ),
+        );
+        expect(enqueueEvents, [('lt-sel_sub2', 'tok:lt-sel_sub2')]);
+
+        // Complete sub2: parent completes cleanly
+        await localCoordinator.handleSubTaskStatusUpdate(
+          TaskStatusUpdate(
+            enqueuedSubTasks['lt-sel_sub2']!,
+            TaskStatus.complete,
+          ),
+        );
+        expect(localStatusUpdates.last.status, TaskStatus.complete);
+        expect(localCoordinator.allTasks(), isEmpty);
+      } finally {
+        localCoordinator.clear();
+      }
+    });
   });
 }

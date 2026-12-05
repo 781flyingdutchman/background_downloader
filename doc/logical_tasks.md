@@ -570,7 +570,7 @@ await FileDownloader().enqueue(cleanupTask);
 
 Each handler callback returns a `LogicalTaskResponse` describing the next actions:
 * `tasksToEnqueue`: List of `LogicalSubTaskRequest(task, progressWeight: ..., delay: ..., resumeData: ...)` to start.
-* `taskIdsToPause` / `taskIdsToCancel`: Pause or cancel specific sub-tasks.
+* `taskIdsToPause` / `taskIdsToResume` / `taskIdsToCancel`: Pause, resume, or cancel specific sub-tasks.
 * `pauseAllSubTasks` / `resumeAllSubTasks` / `cancelAllSubTasks`: Bulk sub-task controls.
 * `status` / `statusUpdate`: Update parent status (`statusUpdate` carries exception, HTTP response code, headers, or body).
 * `progress`, `expectedFileSize`, `networkSpeed`, `timeRemaining`, `canResume`: Explicit progress/metadata updates for the parent task.

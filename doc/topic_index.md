@@ -58,7 +58,7 @@ Use this index to find documentation for specific topics and keywords.
 ## H
 *   **Headers**: [Parameters](parameters.md#headers) - adding HTTP headers
 *   **HLS (`.m3u8`)**: [Logical Tasks & HLS](logical_tasks.md#31-hls-m3u8-streams) - downloading `.m3u8` playlists and segments
-*   **Holding Queue**: [Lifecycle](lifecycle.md#holding-queue) - limiting concurrency
+*   **Holding Queue**: [Lifecycle](lifecycle.md#holding-queue) - limiting concurrency natively (recommended)
 
 ## I
 *   **iOS**: [README](../README.md#ios) - setup and info

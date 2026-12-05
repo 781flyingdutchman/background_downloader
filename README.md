@@ -125,7 +125,7 @@ Check the **[Topic Index](doc/topic_index.md)** or specific guides:
 * **[Database & Central Monitoring](doc/database.md)**: Event streams, callbacks, and persistent database tracking.
 * **[Status & Progress Updates](doc/status_updates.md)**: Status lifecycles and progress events.
 * **[File Storage & Locations](doc/storage.md)**: Scoped storage, app directories, moving files to Photos/Downloads.
-* **[Lifecycle & Queue Management](doc/lifecycle.md)**: Pausing, resuming, canceling, scheduled execution (`earliestStartTime`), dependent task chaining (`startAfterTaskIds`), task queues, holding queues, and auth callbacks.
+* **[Lifecycle & Queue Management](doc/lifecycle.md)**: Pausing, resuming, canceling, scheduled execution (`earliestStartTime`), dependent task chaining (`startAfterTaskIds`), holding queues, custom task queues, and auth callbacks.
 * **[Permissions](doc/permissions.md)**: Android & iOS permissions setup.
 * **[Server Requests & Cookies](doc/requests.md)**: Immediate HTTP requests and cookie handling.
 * **[Optional Parameters](doc/parameters.md)**: Headers, retries, priority, metadata, hints, and timeouts.

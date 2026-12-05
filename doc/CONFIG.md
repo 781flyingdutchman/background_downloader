@@ -23,9 +23,9 @@ Note: On iOS, the skip check is done at the moment the file is enqueued; on Andr
 * `(Config.skipExistingFiles, false)` or `(Config.skipExistingFiles, Config.never)` is the default, and never skips file downloads
 
 ## Using a holding queue to limit concurrent tasks
-* `(Config.holdingQueue, (int? maxConcurrent, int? maxConcurrentByHost, int? maxConcurrentByGroup))` activates the holding queue and sets the constraints. Pass `null` for no constraint (on Desktop, `maxConcurrent: null` defaults to `10`)
-* `(Config.holdingQueue, false)` or `(Config.holdingQueue, Config.never)` deactivates the holding queue (make sure it is empty before deactivating)
-* Using the holding queue adds a queue on the native side where tasks may have to wait before being enqueued with the Android WorkManager or iOS URLSessions. Because the holding queue lives on the native side (not Dart) tasks will continue to get pulled from the holding queue even when the app is suspended by the OS. This is different from the `TaskQueue`, which lives on the Dart side and suspends when the app is suspended by the OS
+* `(Config.holdingQueue, (int? maxConcurrent, int? maxConcurrentByHost, int? maxConcurrentByGroup))` activates the recommended native holding queue and sets concurrency constraints. Pass `null` for no constraint (on Desktop, `maxConcurrent: null` defaults to `10`).
+* `(Config.holdingQueue, false)` or `(Config.holdingQueue, Config.never)` deactivates the holding queue (make sure it is empty before deactivating).
+* Using the holding queue adds a queue on the native side where tasks wait until a concurrency slot opens before being enqueued with Android `WorkManager` or iOS `URLSession`. On iOS and Android it is backed by native persistent storage, so queued tasks continue getting dispatched when the app is suspended in the background and survive app restarts. This makes it strongly preferable to `MemoryTaskQueue` (which lives in Dart memory, pauses on background suspension, and can be dropped if the app is killed).
 * When using a holding queue:
   - Tasks will be taken out of the queue based on their priority and time of creation, provided they pass the constraints imposed by the `maxConcurrent` values
   - Status messages will differ slightly. You will get the `TaskStatus.enqueued` update immediately upon enqueuing. Once the task gets enqueued with the Android WorkManager or iOS URLSessions you will not get another "enqueue" update, but if that enqueue fails the task will fail. Once the task starts running you will get `TaskStatus.running` as usual.

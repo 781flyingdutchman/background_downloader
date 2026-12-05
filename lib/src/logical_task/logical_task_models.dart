@@ -166,6 +166,9 @@ final class const LogicalTaskResponse({
   /// Specific sub-task IDs to pause.
   final List<String>? taskIdsToPause,
 
+  /// Specific paused sub-task IDs to resume (using saved resume data if present).
+  final List<String>? taskIdsToResume,
+
   /// Specific sub-task IDs to cancel.
   final List<String>? taskIdsToCancel,
 
@@ -260,6 +263,9 @@ final class const LogicalTaskResponse({
         taskIdsToPause: json['taskIdsToPause'] != null
             ? List<String>.from(json['taskIdsToPause'] as List)
             : null,
+        taskIdsToResume: json['taskIdsToResume'] != null
+            ? List<String>.from(json['taskIdsToResume'] as List)
+            : null,
         taskIdsToCancel: json['taskIdsToCancel'] != null
             ? List<String>.from(json['taskIdsToCancel'] as List)
             : null,
@@ -298,6 +304,7 @@ final class const LogicalTaskResponse({
       LogicalTaskResponse(
         tasksToEnqueue: tasksToEnqueue,
         taskIdsToPause: taskIdsToPause,
+        taskIdsToResume: taskIdsToResume,
         taskIdsToCancel: taskIdsToCancel,
         pauseAllSubTasks: pauseAllSubTasks,
         resumeAllSubTasks: resumeAllSubTasks,
@@ -320,6 +327,7 @@ final class const LogicalTaskResponse({
           .map((req) => req.toJson())
           .toList(growable: false),
     if (taskIdsToPause != null) 'taskIdsToPause': taskIdsToPause,
+    if (taskIdsToResume != null) 'taskIdsToResume': taskIdsToResume,
     if (taskIdsToCancel != null) 'taskIdsToCancel': taskIdsToCancel,
     if (pauseAllSubTasks) 'pauseAllSubTasks': true,
     if (resumeAllSubTasks) 'resumeAllSubTasks': true,
