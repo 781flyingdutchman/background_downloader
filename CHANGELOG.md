@@ -1,3 +1,23 @@
+## 9.7.1
+
+### Added
+* **All:** Add opt-in resumable and multipart upload protocols built purely in Dart on top of `LogicalTask` (addresses #646):
+  * **TUS 1.0.0** via `package:background_downloader/tus.dart` (`TusUploadTask`, `registerTusLogicalTaskHandler`) with pure-Dart `HEAD` offset recovery
+  * **AWS S3 & S3-compatible Multipart** via `package:background_downloader/s3.dart` (`S3MultipartUploadTask`, `registerS3LogicalTaskHandler`, `S3SubTaskMeta`, `S3SubTaskPhase`) with concurrent part uploads and pre-signed URL re-signing support via `onTaskStart` / `Auth`
+  * **Google Cloud Storage (GCS) Resumable** via `package:background_downloader/gcs.dart` (`GcsUploadTask`, `registerGcsLogicalTaskHandler`) with pure-Dart `308 Resume Incomplete` and `Range` chunk acknowledgement handling
+* **All:** Add `taskIdsToResume` to `LogicalTaskResponse` so `LogicalTaskHandler` implementations can resume specific paused sub-tasks by ID across Android, iOS, and Desktop
+
+### Changed
+* **All:** Standardize on `Transfers.getOrStartAll` and deprecate `Transfers.startOrGetAll`
+* **Android:** Update `GroupNotification` progress bar and `{progress}` token continuously while tasks are running (throttled to at most once per second and whole-percent changes), and guard `showsProgress` on a non-null running notification config (refs #768)
+
+### Fixed
+* **Desktop:** Preserve `Range` header across binary upload retries by stripping it only from outgoing HTTP request headers instead of mutating `task.headers` in place
+* **iOS:** Clear per-task state dictionaries (including `tasksWithModifications`) on final `LogicalTask` sub-task status updates before returning early into `LogicalTaskManager`, preventing stale modified tasks from triggering infinite native retry loops
+
+### Docs
+* Reorganize `doc/logical_tasks.md` around concepts, custom handlers, bundled protocols (HLS, MPEG-DASH, TUS, S3, GCS), and `CallbackTask`, surface supported protocols in `README.md`, and update `doc/uploads.md`, `doc/lifecycle.md`, `doc/CONFIG.md`, `doc/transfers.md`, `doc/notifications.md`, and `doc/topic_index.md`
+
 ## 9.7.0
 
 Introduction of native SQLite backed storage improves reliability and made it possible to introduce new, complex features:
