@@ -587,6 +587,24 @@ func processStatusUpdate(
     }
 
     if logicalParentId(task: task) != nil {
+        if isFinalState(status: status) {
+            BDPlugin.propertyLock.withLock {
+                BDPlugin.progressInfo.removeValue(forKey: task.taskId)
+                // Keep localResumeData when a failed sub-task still has retries remaining
+                // so LogicalTaskManager.onSubTaskStatusUpdate can consume it on auto-retry.
+                if status != .failed || task.retriesRemaining == 0 {
+                    BDPlugin.localResumeData.removeValue(forKey: task.taskId)
+                }
+                BDPlugin.remainingBytesToDownload.removeValue(forKey: task.taskId)
+                BDPlugin.tasksWithModifications.removeValue(forKey: task.taskId)
+                BDPlugin.tasksWithContentLengthOverride.removeValue(forKey: task.taskId)
+                BDPlugin.responseBodyData.removeValue(forKey: task.taskId)
+                BDPlugin.notificationConfigJsonStrings.removeValue(forKey: task.taskId)
+                BDPlugin.taskIdsThatCanResume.remove(task.taskId)
+                BDPlugin.taskIdsProgrammaticallyCanceledAfterStart.remove(task.taskId)
+                BDPlugin.initialResponseDataProcessed.remove(task.taskId)
+            }
+        }
         LogicalTaskManager.shared.onSubTaskStatusUpdate(
             subTask: task,
             status: status,

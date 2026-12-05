@@ -111,3 +111,15 @@ final transfers = await FileDownloader().transfers.startAll(
   onProgress: (succeeded, failed) => print('Progress: $succeeded succeeded, $failed failed'),
 );
 ```
+
+---
+
+## 6. Resumable & Multipart Upload Protocols (TUS, S3, GCS)
+
+For chunked, resumable, or multi-phase cloud uploads, use one of the opt-in upload protocols built on top of [`LogicalTask`](logical_tasks.md):
+
+* **TUS (`1.0.0`)**: [`TusUploadTask`](logical_tasks.md#41-tus-100-resumable-uploads) (`package:background_downloader/tus.dart`)
+* **AWS S3 & S3-Compatible Multipart**: [`S3MultipartUploadTask`](logical_tasks.md#42-aws-s3--s3-compatible-multipart-uploads) (`package:background_downloader/s3.dart`)
+* **Google Cloud Storage Resumable**: [`GcsUploadTask`](logical_tasks.md#43-google-cloud-storage-resumable-uploads) (`package:background_downloader/gcs.dart`)
+
+See the **[Logical Tasks Guide](logical_tasks.md)** for full details and examples.

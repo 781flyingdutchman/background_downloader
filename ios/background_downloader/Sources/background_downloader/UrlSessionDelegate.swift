@@ -192,6 +192,7 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                 BDPlugin.initialResponseDataProcessed.remove(bgdTask.taskId)
                 BDPlugin.responseBodyData.removeValue(forKey: bgdTask.taskId)
                 BDPlugin.remainingBytesToDownload.removeValue(forKey: bgdTask.taskId)
+                BDPlugin.tasksWithModifications.removeValue(forKey: bgdTask.taskId)
             }
             return
         }

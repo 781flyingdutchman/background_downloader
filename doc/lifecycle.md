@@ -230,7 +230,7 @@ While waiting for `earliestStartTime`, the task remains in `TaskStatus.enqueued`
 
 ### Chaining & Dependent Tasks (`startAfterTaskIds`)
 
-To delay a task until one or more earlier tasks finish—for example, running a follow-up upload, an aggregation step, or a post-download cleanup [`CallbackTask`](logical_tasks.md#3-running-scheduled--background-dart-callbacks-callbacktask)—set `startAfterTaskIds` (and optionally `startAfterRequires`) on [`TaskOptions`](https://pub.dev/documentation/background_downloader/latest/background_downloader/TaskOptions-class.html):
+To delay a task until one or more earlier tasks finish—for example, running a follow-up upload, an aggregation step, or a post-download cleanup [`CallbackTask`](logical_tasks.md#5-scheduled--background-dart-callbacks-callbacktask)—set `startAfterTaskIds` (and optionally `startAfterRequires`) on [`TaskOptions`](https://pub.dev/documentation/background_downloader/latest/background_downloader/TaskOptions-class.html):
 
 * **`startAfterTaskIds`**: A list of prerequisite `taskId` strings. **Every** listed prerequisite must finish before the dependent task is eligible to start (supporting fan-in from multiple concurrent prerequisites, fan-out where several tasks share a prerequisite, and multi-step chains).
 * **`startAfterRequires`**: An optional final [`TaskStatus`](https://pub.dev/documentation/background_downloader/latest/background_downloader/TaskStatus.html) (`TaskStatus.complete`, `TaskStatus.failed`, `TaskStatus.notFound`, or `TaskStatus.canceled`; passing a non-final status throws `ArgumentError`). Its behavior adapts to the outcome you are matching:
@@ -272,7 +272,7 @@ final rollback = CallbackTask.create(
 await FileDownloader().enqueueAll([step1a, step1b, step2, rollback]);
 ```
 
-You can also set `startAfterRequires: null` on a [`CallbackTask`](logical_tasks.md#3-running-scheduled--background-dart-callbacks-callbacktask) to execute unconditional cleanup after all prerequisites reach any final state:
+You can also set `startAfterRequires: null` on a [`CallbackTask`](logical_tasks.md#5-scheduled--background-dart-callbacks-callbacktask) to execute unconditional cleanup after all prerequisites reach any final state:
 
 ```dart
 final cleanup = CallbackTask.create(

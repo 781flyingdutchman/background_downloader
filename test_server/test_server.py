@@ -1,4 +1,6 @@
 from flask import Flask, request, Response, send_from_directory, redirect, jsonify, stream_with_context
+import hashlib
+import re
 import time
 import select
 import socket
@@ -7,6 +9,8 @@ import json
 import logging
 import threading
 import signal
+import uuid
+import xml.etree.ElementTree as ET
 
 app = Flask(__name__)
 
@@ -902,6 +906,447 @@ def dash_segment(track, idx):
             yield sliced[offset:offset + step]
 
     return Response(stream_with_context(generate()), status=status_code, headers=headers, mimetype='video/iso.segment')
+
+
+# ---------------------------------------------------------------------------
+# TUS 1.0.0 Mock Endpoints
+# ---------------------------------------------------------------------------
+
+tus_lock = threading.Lock()
+tus_uploads = {}
+tus_seen_fail_once = set()
+
+
+def _tus_check_auth():
+    required = request.args.get('require_token')
+    if required and request.headers.get('Authorization') != f'Bearer {required}':
+        return Response('Unauthorized', status=401, mimetype='text/plain')
+    return None
+
+
+@app.route('/tus/reset', methods=['POST'])
+def tus_reset():
+    """Clears TUS mock state."""
+    with tus_lock:
+        tus_uploads.clear()
+        tus_seen_fail_once.clear()
+    return jsonify({'reset': True}), 200
+
+
+@app.route('/tus/files', methods=['POST'])
+def tus_create():
+    """Creates a TUS upload resource and returns 201 with Location."""
+    auth_err = _tus_check_auth()
+    if auth_err is not None:
+        return auth_err
+    if request.headers.get('Tus-Resumable') != '1.0.0':
+        return Response('Missing or unsupported Tus-Resumable', status=412)
+    raw_len = request.headers.get('Upload-Length')
+    if raw_len is None or not raw_len.isdigit():
+        return Response('Invalid Upload-Length', status=400)
+    upload_length = int(raw_len)
+    upload_id = uuid.uuid4().hex[:12]
+    with tus_lock:
+        tus_uploads[upload_id] = {
+            'length': upload_length,
+            'data': bytearray(),
+            'metadata': request.headers.get('Upload-Metadata', ''),
+        }
+    forward_keys = ('fail_once', 'partial_fail', 'delay', 'require_token')
+    forwarded = {k: request.args[k] for k in forward_keys if k in request.args}
+    query = '&'.join(f'{k}={v}' for k, v in forwarded.items())
+    location = f'/tus/files/{upload_id}' + (f'?{query}' if query else '')
+    return Response(
+        '',
+        status=201,
+        headers={
+            'Location': location,
+            'Tus-Resumable': '1.0.0',
+            'Upload-Offset': '0',
+        },
+    )
+
+
+@app.route('/tus/files/<upload_id>', methods=['HEAD', 'PATCH'])
+def tus_resource(upload_id):
+    """Handles TUS HEAD offset queries and PATCH chunk uploads."""
+    auth_err = _tus_check_auth()
+    if auth_err is not None:
+        return auth_err
+    if request.headers.get('Tus-Resumable') != '1.0.0':
+        return Response('Missing or unsupported Tus-Resumable', status=412)
+    with tus_lock:
+        entry = tus_uploads.get(upload_id)
+    if entry is None:
+        return Response('Upload not found', status=404)
+
+    if request.method == 'HEAD':
+        with tus_lock:
+            offset = len(entry['data'])
+            total = entry['length']
+        return Response(
+            '',
+            status=200,
+            headers={
+                'Tus-Resumable': '1.0.0',
+                'Upload-Offset': str(offset),
+                'Upload-Length': str(total),
+                'Cache-Control': 'no-store',
+            },
+        )
+
+    # PATCH
+    if request.headers.get('Content-Type') != 'application/offset+octet-stream':
+        return Response('Invalid Content-Type for TUS PATCH', status=415)
+    raw_offset = request.headers.get('Upload-Offset')
+    if raw_offset is None or not raw_offset.isdigit():
+        return Response('Invalid Upload-Offset', status=400)
+    req_offset = int(raw_offset)
+    body = request.get_data()
+
+    delay = float(request.args.get('delay', '0'))
+    if delay > 0:
+        time.sleep(delay)
+
+    fail_key = request.args.get('fail_once')
+    if fail_key:
+        with tus_lock:
+            first_fail = fail_key not in tus_seen_fail_once
+            if first_fail:
+                tus_seen_fail_once.add(fail_key)
+                if request.args.get('partial_fail') == 'true' and len(body) > 1:
+                    if req_offset == len(entry['data']):
+                        entry['data'].extend(body[:len(body) // 2])
+        if first_fail:
+            return Response(f'Simulated TUS PATCH failure for {fail_key}', status=500)
+
+    with tus_lock:
+        current_offset = len(entry['data'])
+        if req_offset != current_offset:
+            return Response(
+                f'Offset mismatch: expected {current_offset}, got {req_offset}',
+                status=409,
+            )
+        if current_offset + len(body) > entry['length']:
+            return Response('Chunk exceeds Upload-Length', status=400)
+        entry['data'].extend(body)
+        new_offset = len(entry['data'])
+
+    return Response(
+        '',
+        status=204,
+        headers={
+            'Tus-Resumable': '1.0.0',
+            'Upload-Offset': str(new_offset),
+        },
+    )
+
+
+@app.route('/tus/files/<upload_id>/data', methods=['GET'])
+def tus_get_data(upload_id):
+    """Returns uploaded bytes and stored TUS metadata for test verification."""
+    with tus_lock:
+        entry = tus_uploads.get(upload_id)
+        if entry is None:
+            return Response('Upload not found', status=404)
+        payload = bytes(entry['data'])
+        metadata = entry['metadata']
+    return Response(
+        payload,
+        status=200,
+        headers={'X-Tus-Metadata': metadata},
+        mimetype='application/octet-stream',
+    )
+
+
+# ---------------------------------------------------------------------------
+# AWS S3 Multipart Upload Mock Endpoints
+# ---------------------------------------------------------------------------
+
+s3_lock = threading.Lock()
+s3_uploads = {}
+s3_objects = {}
+s3_seen_fail_once = set()
+s3_active_uploads = 0
+s3_max_concurrent = 0
+
+
+@app.route('/s3/reset', methods=['POST'])
+def s3_reset():
+    """Clears S3 multipart mock state."""
+    global s3_active_uploads, s3_max_concurrent
+    with s3_lock:
+        s3_uploads.clear()
+        s3_objects.clear()
+        s3_seen_fail_once.clear()
+        s3_active_uploads = 0
+        s3_max_concurrent = 0
+    return jsonify({'reset': True}), 200
+
+
+@app.route('/s3/stats', methods=['GET'])
+def s3_stats():
+    """Returns concurrency telemetry for S3 multipart tests."""
+    with s3_lock:
+        return jsonify({'maxConcurrent': s3_max_concurrent}), 200
+
+
+@app.route('/s3/object/<path:key>/data', methods=['GET'])
+def s3_get_object(key):
+    """Returns assembled S3 object bytes for verification."""
+    with s3_lock:
+        payload = s3_objects.get(key)
+    if payload is None:
+        return Response('Object not found', status=404)
+    return Response(payload, status=200, mimetype='application/octet-stream')
+
+
+@app.route('/s3/object/<path:key>', methods=['POST', 'PUT'])
+def s3_object_handler(key):
+    """Handles S3 InitiateMultipartUpload, UploadPart, and CompleteMultipartUpload."""
+    global s3_active_uploads, s3_max_concurrent
+
+    if request.method == 'POST' and 'uploads' in request.args:
+        upload_id = f's3up-{uuid.uuid4().hex[:12]}'
+        with s3_lock:
+            s3_uploads[upload_id] = {'key': key, 'parts': {}}
+        xml_body = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<InitiateMultipartUploadResult>'
+            '<Bucket>test-bucket</Bucket>'
+            f'<Key>{key}</Key>'
+            f'<UploadId>{upload_id}</UploadId>'
+            '</InitiateMultipartUploadResult>'
+        )
+        return Response(xml_body, status=200, mimetype='application/xml')
+
+    if request.method == 'PUT':
+        if request.args.get('sig') == 'expired':
+            return Response(
+                '<Error><Code>AccessDenied</Code><Message>Request has expired</Message></Error>',
+                status=403,
+                mimetype='application/xml',
+            )
+        upload_id = request.args.get('uploadId')
+        part_num_raw = request.args.get('partNumber')
+        if not upload_id or not part_num_raw or not part_num_raw.isdigit():
+            return Response('Missing uploadId or partNumber', status=400)
+        part_number = int(part_num_raw)
+
+        with s3_lock:
+            s3_active_uploads += 1
+            if s3_active_uploads > s3_max_concurrent:
+                s3_max_concurrent = s3_active_uploads
+        try:
+            delay = float(request.args.get('delay', '0'))
+            if delay > 0:
+                time.sleep(delay)
+
+            fail_key = request.args.get('fail_once')
+            if fail_key:
+                with s3_lock:
+                    first_fail = fail_key not in s3_seen_fail_once
+                    if first_fail:
+                        s3_seen_fail_once.add(fail_key)
+                if first_fail:
+                    return Response('Simulated S3 part error', status=500)
+
+            body = request.get_data()
+            etag = f'"{hashlib.md5(body).hexdigest()}"'
+            with s3_lock:
+                upload_entry = s3_uploads.get(upload_id)
+                if upload_entry is None:
+                    return Response('NoSuchUpload', status=404)
+                upload_entry['parts'][part_number] = {'bytes': body, 'etag': etag}
+        finally:
+            with s3_lock:
+                s3_active_uploads -= 1
+
+        return Response('', status=200, headers={'ETag': etag})
+
+    if request.method == 'POST' and 'uploadId' in request.args:
+        upload_id = request.args.get('uploadId')
+        try:
+            root = ET.fromstring(request.get_data(as_text=True))
+        except ET.ParseError:
+            return Response('MalformedXML', status=400)
+
+        requested_parts = []
+        for part_elem in root.findall('Part'):
+            num_el = part_elem.find('PartNumber')
+            etag_el = part_elem.find('ETag')
+            if num_el is None or etag_el is None or not (num_el.text or '').strip().isdigit():
+                return Response('InvalidPart', status=400)
+            requested_parts.append((int(num_el.text.strip()), (etag_el.text or '').strip()))
+
+        with s3_lock:
+            upload_entry = s3_uploads.get(upload_id)
+            if upload_entry is None:
+                return Response('NoSuchUpload', status=404)
+            assembled = bytearray()
+            for part_num, etag in requested_parts:
+                stored = upload_entry['parts'].get(part_num)
+                if stored is None or stored['etag'] != etag:
+                    return Response('InvalidPart', status=400)
+                assembled.extend(stored['bytes'])
+            s3_objects[key] = bytes(assembled)
+
+        final_etag = f'"{hashlib.md5(assembled).hexdigest()}-{len(requested_parts)}"'
+        xml_body = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<CompleteMultipartUploadResult>'
+            '<Bucket>test-bucket</Bucket>'
+            f'<Key>{key}</Key>'
+            f'<ETag>{final_etag}</ETag>'
+            '</CompleteMultipartUploadResult>'
+        )
+        return Response(xml_body, status=200, mimetype='application/xml')
+
+    return Response('Bad S3 request', status=400)
+
+
+# ---------------------------------------------------------------------------
+# Google Cloud Storage (GCS) Resumable Upload Mock Endpoints
+# ---------------------------------------------------------------------------
+
+gcs_lock = threading.Lock()
+gcs_sessions = {}
+gcs_seen_fail_once = set()
+
+
+def _gcs_check_auth():
+    required = request.args.get('require_token')
+    if required and request.headers.get('Authorization') != f'Bearer {required}':
+        return Response('Unauthorized', status=401, mimetype='text/plain')
+    return None
+
+
+@app.route('/gcs/reset', methods=['POST'])
+def gcs_reset():
+    """Clears GCS resumable upload mock state."""
+    with gcs_lock:
+        gcs_sessions.clear()
+        gcs_seen_fail_once.clear()
+    return jsonify({'reset': True}), 200
+
+
+@app.route('/gcs/upload', methods=['POST'])
+def gcs_initiate():
+    """Initiates a GCS resumable upload session and returns Location URI."""
+    auth_err = _gcs_check_auth()
+    if auth_err is not None:
+        return auth_err
+    if request.args.get('uploadType') != 'resumable':
+        return Response('Expected uploadType=resumable', status=400)
+
+    session_id = uuid.uuid4().hex[:12]
+    raw_len = request.headers.get('X-Upload-Content-Length')
+    declared_len = int(raw_len) if raw_len and raw_len.isdigit() else None
+    content_type = request.headers.get('X-Upload-Content-Type', 'application/octet-stream')
+    metadata = request.get_json(silent=True)
+
+    with gcs_lock:
+        gcs_sessions[session_id] = {
+            'length': declared_len,
+            'contentType': content_type,
+            'metadata': metadata,
+            'data': bytearray(),
+        }
+
+    forward_keys = ('fail_once', 'commit_before_fail', 'delay', 'require_token', 'gone')
+    forwarded = {k: request.args[k] for k in forward_keys if k in request.args}
+    query = '&'.join(f'{k}={v}' for k, v in forwarded.items())
+    location = f'/gcs/session/{session_id}' + (f'?{query}' if query else '')
+    return Response('', status=200, headers={'Location': location})
+
+
+@app.route('/gcs/session/<session_id>', methods=['PUT'])
+def gcs_upload_chunk(session_id):
+    """Handles GCS resumable PUT chunks with 308 Resume Incomplete + Range."""
+    auth_err = _gcs_check_auth()
+    if auth_err is not None:
+        return auth_err
+    if request.args.get('gone') == 'true':
+        return Response('Session expired', status=410)
+
+    with gcs_lock:
+        sess = gcs_sessions.get(session_id)
+    if sess is None:
+        return Response('Session not found', status=404)
+
+    delay = float(request.args.get('delay', '0'))
+    if delay > 0:
+        time.sleep(delay)
+
+    content_range = request.headers.get('Content-Range', '')
+    if content_range.strip() == 'bytes */0':
+        with gcs_lock:
+            sess['length'] = 0
+            metadata = sess['metadata']
+            content_type = sess['contentType']
+        return jsonify({
+            'name': session_id,
+            'size': '0',
+            'contentType': content_type,
+            'metadata': metadata,
+        }), 200
+
+    match = re.match(r'^bytes\s+(\d+)-(\d+)/(\d+|\*)$', content_range.strip())
+    if not match:
+        return Response(f'Invalid Content-Range: {content_range}', status=400)
+    start = int(match.group(1))
+    end = int(match.group(2))
+    total = int(match.group(3)) if match.group(3) != '*' else sess['length']
+    body = request.get_data()
+    if len(body) != end - start + 1:
+        return Response('Body length does not match Content-Range', status=400)
+
+    fail_key = request.args.get('fail_once')
+    if fail_key:
+        with gcs_lock:
+            first_fail = fail_key not in gcs_seen_fail_once
+            if first_fail:
+                gcs_seen_fail_once.add(fail_key)
+                if request.args.get('commit_before_fail') == 'true':
+                    cur = len(sess['data'])
+                    if start <= cur <= end:
+                        sess['data'].extend(body[cur - start:])
+        if first_fail:
+            return Response(f'Simulated GCS 503 for {fail_key}', status=503)
+
+    with gcs_lock:
+        cur = len(sess['data'])
+        if start > cur:
+            return Response('Discontiguous byte range', status=400)
+        if end + 1 > cur:
+            sess['data'].extend(body[cur - start:])
+        new_len = len(sess['data'])
+        if total is None or new_len < total:
+            return Response(
+                '',
+                status=308,
+                headers={'Range': f'bytes=0-{new_len - 1}'} if new_len > 0 else {},
+            )
+        metadata = sess['metadata']
+        content_type = sess['contentType']
+
+    return jsonify({
+        'name': session_id,
+        'size': str(new_len),
+        'contentType': content_type,
+        'metadata': metadata,
+    }), 200
+
+
+@app.route('/gcs/session/<session_id>/data', methods=['GET'])
+def gcs_get_data(session_id):
+    """Returns assembled GCS object bytes for verification."""
+    with gcs_lock:
+        sess = gcs_sessions.get(session_id)
+        if sess is None:
+            return Response('Session not found', status=404)
+        payload = bytes(sess['data'])
+    return Response(payload, status=200, mimetype='application/octet-stream')
 
 
 if __name__ == '__main__':
