@@ -52,7 +52,7 @@ Use this index to find documentation for specific topics and keywords.
 ## G
 *   **GCS Resumable Upload**: [Logical Tasks (GCS)](logical_tasks.md#43-google-cloud-storage-resumable-uploads) - opt-in Google Cloud Storage resumable uploads (`308 Resume Incomplete`)
 *   **GcsUploadTask**: [Logical Tasks (GCS)](logical_tasks.md#43-google-cloud-storage-resumable-uploads) - creating a GCS resumable upload task
-*   **getOrStart**: [Transfers](transfers.md#resume--reconnection-transfersgetorstart-and-startorgetall) - finding or starting transfers
+*   **getOrStart / getOrStartAll**: [Transfers](transfers.md#resume--reconnection-transfersgetorstart-and-getorstartall) - finding or starting transfers
 *   **Group**: [Lifecycle](lifecycle.md#grouping-tasks) - managing bunches of tasks together
 
 ## H

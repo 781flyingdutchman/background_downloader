@@ -137,7 +137,7 @@ final transfers = await FileDownloader().transfers.startAll(
 final results = await Future.wait(transfers.map((t) => t.result));
 ```
 
-### Resume / Reconnection (`transfers.getOrStart` and `startOrGetAll`)
+### Resume / Reconnection (`transfers.getOrStart` and `getOrStartAll`)
 If your app restarts or a screen reloads, `getOrStart` finds an existing active or completed transfer (by task ID, target destination, or custom matcher) so you don't duplicate transfers:
 
 ```dart
@@ -151,7 +151,7 @@ final transfer = await FileDownloader().transfers.getOrStart(
 );
 
 // Batch resume / get-or-start for multiple tasks:
-final transfers = await FileDownloader().transfers.startOrGetAll(tasks);
+final transfers = await FileDownloader().transfers.getOrStartAll(tasks);
 ```
 
 ---

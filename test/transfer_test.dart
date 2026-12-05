@@ -671,7 +671,7 @@ void main() {
     });
   });
 
-  group('startAll & startOrGetAll (Batch)', () {
+  group('startAll & getOrStartAll (Batch)', () {
     late FileDownloader downloader;
 
     setUp(() {
@@ -723,7 +723,7 @@ void main() {
       },
     );
 
-    test('startOrGetAll reuses existing and starts remaining', () async {
+    test('getOrStartAll reuses existing and starts remaining', () async {
       final task1 = DownloadTask(
         taskId: 'part_1',
         url: 'https://example.com/p1.bin',
@@ -739,8 +739,8 @@ void main() {
       final t1 = await downloader.transfers.start(task1);
       t1.updateStatus(TaskStatusUpdate(task1, TaskStatus.complete));
 
-      // Now call startOrGetAll with task1 (completed) and task2 (new)
-      final allResults = await downloader.transfers.startOrGetAll([
+      // Now call getOrStartAll with task1 (completed) and task2 (new)
+      final allResults = await downloader.transfers.getOrStartAll([
         task1,
         task2,
       ]);
@@ -748,6 +748,31 @@ void main() {
       expect(allResults[0], equals(t1));
       expect(allResults[0].status, equals(TaskStatus.complete));
       expect(allResults[1].taskId, equals('part_2'));
+    });
+
+    test('deprecated startOrGetAll forwards to getOrStartAll', () async {
+      final task1 = DownloadTask(
+        taskId: 'dep_part_1',
+        url: 'https://example.com/dp1.bin',
+        filename: 'dp1.bin',
+      );
+      final task2 = DownloadTask(
+        taskId: 'dep_part_2',
+        url: 'https://example.com/dp2.bin',
+        filename: 'dp2.bin',
+      );
+
+      final t1 = await downloader.transfers.start(task1);
+      t1.updateStatus(TaskStatusUpdate(task1, TaskStatus.complete));
+
+      // ignore: deprecated_member_use_from_same_package
+      final allResults = await downloader.transfers.startOrGetAll([
+        task1,
+        task2,
+      ]);
+      expect(allResults.length, equals(2));
+      expect(allResults[0], equals(t1));
+      expect(allResults[1].taskId, equals('dep_part_2'));
     });
 
     test(

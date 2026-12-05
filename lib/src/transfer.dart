@@ -23,7 +23,7 @@ enum TransferHoldReason {
 /// Represents a single managed background file transfer (download, upload, or data task).
 ///
 /// Returned by [Transfers.start], [Transfers.getOrStart],
-/// and [Transfers.startAll].
+/// [Transfers.startAll], and [Transfers.getOrStartAll].
 ///
 /// Provides reactive [ValueNotifier] handles for Flutter UI data-binding,
 /// broadcast streams for events, and awaitable [result] and [file] Futures.
