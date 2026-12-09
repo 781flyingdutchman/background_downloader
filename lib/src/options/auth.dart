@@ -6,8 +6,9 @@ import 'dart:ui';
 import 'package:http/http.dart' as http;
 import 'package:logging/logging.dart';
 
-import '../desktop/desktop_downloader.dart';
 import '../utils.dart';
+import '../web_downloader.dart'
+    if (dart.library.io) '../desktop/desktop_downloader.dart';
 import 'auth_callback.dart';
 
 /// Provides an authentication handler for HTTP requests with support for access
