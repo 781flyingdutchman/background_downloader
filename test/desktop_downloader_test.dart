@@ -421,4 +421,52 @@ void main() {
       }
     },
   );
+
+  test('binary UploadTask retry preserves Range header on retries without forwarding it to server', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    final tempDir = await Directory.systemTemp.createTemp('bgd_range_retry_');
+    final payload = List<int>.generate(30, (i) => i);
+    File('${tempDir.path}/range_retry.bin').writeAsBytesSync(payload);
+    final receivedRangeHeaders = <String?>[];
+    final receivedBodies = <List<int>>[];
+    var attempts = 0;
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final serverSub = server.listen((request) async {
+      attempts += 1;
+      receivedRangeHeaders.add(request.headers.value('range'));
+      final body = await request.fold<List<int>>(
+        <int>[],
+        (buf, chunk) => buf..addAll(chunk),
+      );
+      receivedBodies.add(body);
+      request.response.statusCode = attempts == 1 ? 500 : 200;
+      await request.response.close();
+    });
+    try {
+      final task = UploadTask(
+        url: 'http://127.0.0.1:${server.port}/range-retry',
+        directory: tempDir.path,
+        baseDirectory: BaseDirectory.root,
+        filename: 'range_retry.bin',
+        post: 'binary',
+        httpRequestMethod: 'PUT',
+        headers: {'Range': 'bytes=10-19'},
+        retries: 1,
+      );
+      final result = await FileDownloader()
+          .upload(task)
+          .timeout(const Duration(seconds: 10));
+      expect(result.status, equals(TaskStatus.complete));
+      expect(attempts, equals(2));
+      expect(receivedRangeHeaders, equals([null, null]));
+      final expectedSlice = List<int>.generate(10, (i) => i + 10);
+      expect(receivedBodies[0], equals(expectedSlice));
+      expect(receivedBodies[1], equals(expectedSlice));
+    } finally {
+      await serverSub.cancel();
+      await server.close(force: true);
+      await tempDir.delete(recursive: true);
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
 }

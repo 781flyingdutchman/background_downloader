@@ -60,6 +60,16 @@ func isDataTask(task: Task) -> Bool {
     return task.taskType == "DataTask"
 }
 
+/// True if this is a LogicalTask
+func isLogicalTask(task: Task) -> Bool {
+    return task.taskType == "LogicalTask"
+}
+
+/// Returns the parent LogicalTask's taskId if [task] is a logical sub-task, otherwise nil
+func logicalParentId(task: Task) -> String? {
+    return task.options?.subTaskOptions?.parentTaskId
+}
+
 /// True if this state is not a final state (i.e. more changes may happen)
 func isNotFinalState(status: TaskStatus) -> Bool {
     return status == .enqueued || status == .running || status == .waitingToRetry || status == .paused
@@ -525,7 +535,18 @@ func updateProgress(task: Task, totalBytesExpected: Int64, totalBytesDone: Int64
 /// Sends status update via the background channel to Dart, if requested
 /// If the task is finished, processes a final progressUpdate update and removes
 /// task from persistent storage
-func processStatusUpdate(task: Task, status: TaskStatus, taskException: TaskException? = nil, responseBody: String? = nil, responseHeaders: [AnyHashable:Any]? = nil, responseStatusCode: Int? = nil, mimeType: String? = nil, charSet: String? = nil) {
+func processStatusUpdate(
+    task: Task,
+    status: TaskStatus,
+    taskException: TaskException? = nil,
+    responseBody: String? = nil,
+    responseHeaders: [AnyHashable:Any]? = nil,
+    responseStatusCode: Int? = nil,
+    mimeType: String? = nil,
+    charSet: String? = nil,
+    retryResumeDataBase64: String = "",
+    suppressRetry: Bool = false
+) {
     // Intercept status updates resulting from re-enqueue requests, which
     // themselves are triggered by a change in WiFi requirement
     let intercepted = BDPlugin.propertyLock.withLock {
@@ -550,24 +571,83 @@ func processStatusUpdate(task: Task, status: TaskStatus, taskException: TaskExce
         return false // not intercepted
     }
     if intercepted {
+        if BDPlugin.currentHoldingQueue() != nil && providesStatusUpdates(downloadTask: task) {
+            let enqueuedUpdate = TaskStatusUpdate(task: task, taskStatus: .enqueued)
+            let storeStatusLocally = {
+                guard let jsonData = try? JSONEncoder().encode(enqueuedUpdate) else {
+                    return
+                }
+                storeLocally(namespace: .statusUpdates, taskId: task.taskId, item: jsonData)
+            }
+            if !postOnBackgroundChannel(method: "statusUpdate", task: task, arg: enqueuedUpdate.argList(), onMainThreadFailure: storeStatusLocally) {
+                storeStatusLocally()
+            }
+        }
+        return
+    }
+
+    if logicalParentId(task: task) != nil {
+        if isFinalState(status: status) {
+            BDPlugin.propertyLock.withLock {
+                BDPlugin.progressInfo.removeValue(forKey: task.taskId)
+                // Keep localResumeData when a failed sub-task still has retries remaining
+                // so LogicalTaskManager.onSubTaskStatusUpdate can consume it on auto-retry.
+                if status != .failed || task.retriesRemaining == 0 {
+                    BDPlugin.localResumeData.removeValue(forKey: task.taskId)
+                }
+                BDPlugin.remainingBytesToDownload.removeValue(forKey: task.taskId)
+                BDPlugin.tasksWithModifications.removeValue(forKey: task.taskId)
+                BDPlugin.tasksWithContentLengthOverride.removeValue(forKey: task.taskId)
+                BDPlugin.responseBodyData.removeValue(forKey: task.taskId)
+                BDPlugin.notificationConfigJsonStrings.removeValue(forKey: task.taskId)
+                BDPlugin.taskIdsThatCanResume.remove(task.taskId)
+                BDPlugin.taskIdsProgrammaticallyCanceledAfterStart.remove(task.taskId)
+                BDPlugin.initialResponseDataProcessed.remove(task.taskId)
+            }
+        }
+        LogicalTaskManager.shared.onSubTaskStatusUpdate(
+            subTask: task,
+            status: status,
+            taskException: taskException,
+            responseBody: responseBody,
+            responseStatusCode: responseStatusCode,
+            responseHeaders: responseHeaders,
+            mimeType: mimeType,
+            charSet: charSet
+        )
         return
     }
 
     // Normal status update
 
-    // Post update if task expects one, or if failed and retry is needed
-    let retryNeeded = status == TaskStatus.failed && task.retriesRemaining > 0
+    let retryNeeded = status == TaskStatus.failed && task.retriesRemaining > 0 && !suppressRetry
+    if retryNeeded {
+        let (effectiveNotifConfig, fallbackResume) = BDPlugin.propertyLock.withLock {
+            let notif = BDPlugin.notificationConfigJsonStrings.removeValue(forKey: task.taskId)
+            let localResume = BDPlugin.localResumeData.removeValue(forKey: task.taskId) ?? ""
+            let effectiveResume = !retryResumeDataBase64.isEmpty ? retryResumeDataBase64 : localResume
+            BDPlugin.progressInfo.removeValue(forKey: task.taskId)
+            BDPlugin.remainingBytesToDownload.removeValue(forKey: task.taskId)
+            BDPlugin.tasksWithModifications.removeValue(forKey: task.taskId)
+            BDPlugin.tasksWithContentLengthOverride.removeValue(forKey: task.taskId)
+            BDPlugin.responseBodyData.removeValue(forKey: task.taskId)
+            BDPlugin.taskIdsThatCanResume.remove(task.taskId)
+            BDPlugin.taskIdsProgrammaticallyCanceledAfterStart.remove(task.taskId)
+            return (notif, effectiveResume)
+        }
+        NativeRetry.scheduleRetry(
+            task: task,
+            notificationConfigJsonString: effectiveNotifConfig,
+            resumeDataAsBase64String: fallbackResume
+        )
+        return
+    }
     // if task is in final state, process a final progressUpdate
-    // A 'failed' progress update is only provided if
-    // a retry is not needed: if it is needed, a `waitingToRetry` progress update
-    // will be generated on the Dart side
     switch (status) {
         case .complete:
             processProgressUpdate(task: task, progress: 1.0)
         case .failed:
-            if !retryNeeded {
-                processProgressUpdate(task: task, progress: -1.0)
-            }
+            processProgressUpdate(task: task, progress: -1.0)
         case .canceled:
             processProgressUpdate(task: task, progress: -2.0)
         case .notFound:
@@ -597,7 +677,7 @@ func processStatusUpdate(task: Task, status: TaskStatus, taskException: TaskExce
     if let onNativeTaskStatusChange = BDPlugin.onNativeTaskStatusChange {
         onNativeTaskStatusChange(task, statusUpdate)
     }
-    if providesStatusUpdates(downloadTask: task) || retryNeeded {
+    if providesStatusUpdates(downloadTask: task) {
         let arg = statusUpdate.argList()
         let storeStatusLocally = {
             // store update locally as a merged task/status JSON string, without error info
@@ -605,7 +685,7 @@ func processStatusUpdate(task: Task, status: TaskStatus, taskException: TaskExce
                 os_log("Could not store status update locally", log: log, type: .debug)
                 return
             }
-            storeLocally(prefsKey: BDPlugin.keyStatusUpdateMap, taskId: task.taskId, item: jsonData)
+            storeLocally(namespace: .statusUpdates, taskId: task.taskId, item: jsonData)
         }
         if !postOnBackgroundChannel(method: "statusUpdate", task: task, arg: arg, onMainThreadFailure: storeStatusLocally) {
             storeStatusLocally()
@@ -624,14 +704,16 @@ func processStatusUpdate(task: Task, status: TaskStatus, taskException: TaskExce
             BDPlugin.taskIdsThatCanResume.remove(task.taskId)
             BDPlugin.taskIdsProgrammaticallyCanceledAfterStart.remove(task.taskId)
         }
-        // invoke onTaskFinished callback if needed
         if task.options?.hasOnFinishedCallback() == true {
+            UrlSessionDelegate.enterPendingBackgroundCallback()
             _Concurrency.Task {
+                defer { UrlSessionDelegate.leavePendingBackgroundCallback() }
                 if !(await invokeOnTaskFinishedCallback(taskStatusUpdate: statusUpdate)) {
                     os_log("Could not invoke onTaskFinishedCallback", log: log, type: .error)
                 }
             }
         }
+        NativeDependent.onTaskFinalStatus(taskId: task.taskId, status: status)
     }
 }
 
@@ -640,6 +722,16 @@ func processStatusUpdate(task: Task, status: TaskStatus, taskException: TaskExce
 ///
 /// Sends progress update via the background channel to Dart, if requested
 func processProgressUpdate(task: Task, progress: Double, expectedFileSize: Int64 = -1, networkSpeed: Double = -1.0, timeRemaining: TimeInterval = -1.0) {
+    if logicalParentId(task: task) != nil {
+        LogicalTaskManager.shared.onSubTaskProgressUpdate(
+            subTask: task,
+            progress: progress,
+            expectedFileSize: expectedFileSize,
+            networkSpeed: networkSpeed,
+            timeRemaining: timeRemaining
+        )
+        return
+    }
     if let onNativeTaskProgressChange = BDPlugin.onNativeTaskProgressChange {
         onNativeTaskProgressChange(task, progress)
     }
@@ -653,7 +745,7 @@ func processProgressUpdate(task: Task, progress: Double, expectedFileSize: Int64
                 os_log("Could not store progress update locally", log: log, type: .info)
                 return
             }
-            storeLocally(prefsKey: BDPlugin.keyProgressUpdateMap, taskId: task.taskId, item: jsonData)
+            storeLocally(namespace: .progressUpdates, taskId: task.taskId, item: jsonData)
         }
         if !postOnBackgroundChannel(
             method: "progressUpdate",
@@ -670,6 +762,9 @@ func processProgressUpdate(task: Task, progress: Double, expectedFileSize: Int64
 ///
 /// Sends the data via the background channel to Dart
 func processCanResume(task: Task, taskCanResume: Bool) {
+    if logicalParentId(task: task) != nil {
+        return
+    }
     if !postOnBackgroundChannel(method: "canResume", task: task, arg: taskCanResume) {
         os_log("Could not post CanResume", log: log, type: .info)
     }
@@ -680,6 +775,13 @@ func processCanResume(task: Task, taskCanResume: Bool) {
 /// Returns true if successful.
 /// Sends the data via the background channel to Dart
 func processResumeData(task: Task, resumeData: Data) -> Bool {
+    if logicalParentId(task: task) != nil {
+        LogicalTaskManager.shared.onSubTaskResumeData(
+            subTask: task,
+            resumeDataBase64: resumeData.base64EncodedString()
+        )
+        return true
+    }
     let resumeDataAsBase64String = resumeData.base64EncodedString()
     BDPlugin.propertyLock.withLock {
         BDPlugin.localResumeData[task.taskId] = resumeDataAsBase64String
@@ -697,7 +799,7 @@ func processResumeData(task: Task, resumeData: Data) -> Bool {
         arg: resumeDataAsBase64String,
         onMainThreadFailure: {
             if let jsonData = encodeResumeData() {
-                storeLocally(prefsKey: BDPlugin.keyResumeDataMap, taskId: task.taskId, item: jsonData)
+                storeLocally(namespace: .resumeData, taskId: task.taskId, item: jsonData)
             }
         }
     ) {
@@ -705,7 +807,7 @@ func processResumeData(task: Task, resumeData: Data) -> Bool {
         guard let jsonData = encodeResumeData() else {
             return false
         }
-        storeLocally(prefsKey: BDPlugin.keyResumeDataMap, taskId: task.taskId, item: jsonData)
+        storeLocally(namespace: .resumeData, taskId: task.taskId, item: jsonData)
     }
     return true
 }
@@ -773,17 +875,15 @@ func postOnBackgroundChannel(
     return resultLock.withLock { success }
 }
 
-/// Store the [item] in preferences under [prefsKey], keyed by [taskId]
+/// Store the [item] locally in [NativeStore] under [namespace], keyed by [taskId]
 ///
 /// [item] is a JsonEncoded Data object
-func storeLocally(prefsKey: String, taskId: String,
+func storeLocally(namespace: NativeStoreNamespace, taskId: String,
                   item: Data) {
-    BDPlugin.localStorageLock.withLock {
-        let defaults = UserDefaults.standard
-        var map = defaults.dictionary(forKey: prefsKey) ?? [:]
-        map[taskId] = String(data: item, encoding: .utf8)
-        defaults.set(map, forKey: prefsKey)
+    guard let payload = String(data: item, encoding: .utf8) else {
+        return
     }
+    NativeStore.shared.put(namespace: namespace, key: taskId, payload: payload)
 }
 
 /// Returns a JSON string for this Task, or nil

@@ -13,18 +13,46 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
     
     static let instance = UrlSessionDelegate()
     private static let sessionLock = NSLock()
+    private static let backgroundHandlerLock = NSLock()
+    private static let pendingBackgroundCallbacksGroup = DispatchGroup()
     static var urlSession: URLSession?
     public static var sessionIdentifier = "com.bbflight.background_downloader.Downloader"
     public static var backgroundCompletionHandler: (() -> Void)?
+
+    static func setBackgroundCompletionHandler(_ handler: @escaping () -> Void) {
+        backgroundHandlerLock.withLock {
+            backgroundCompletionHandler = handler
+        }
+    }
+
+    static func enterPendingBackgroundCallback() {
+        pendingBackgroundCallbacksGroup.enter()
+    }
+
+    static func leavePendingBackgroundCallback() {
+        pendingBackgroundCallbacksGroup.leave()
+    }
     
     //MARK: URLSessionTaskDelegate
     
     /// Called before the task starts, and may continue, cancel or modify the original request, based on native callbacks in the [TaskOptions] of the task
     public func urlSession(_ session: URLSession, task: URLSessionTask, willBeginDelayedRequest request: URLRequest) async -> (URLSession.DelayedRequestDisposition, URLRequest?) {
+        if NativeScheduled.logicalSentinelTaskId(from: task.taskDescription) != nil {
+            await NativeScheduled.handleLogicalSentinelWake(urlSessionTask: task)
+            return (.cancel, nil)
+        }
         guard let bgdTask = getTaskFrom(urlSessionTask: task)
         else {
             return (.continueLoading, nil)
         }
+        if !(await NativeRetry.handleDelayedTaskStart(urlSessionTask: task, task: bgdTask)) {
+            return (.cancel, nil)
+        }
+        if !(await NativeScheduled.handleDelayedTaskStart(urlSessionTask: task, task: bgdTask)) {
+            return (.cancel, nil)
+        }
+        let expectedAllowsCellular = !taskRequiresWiFi(task: bgdTask)
+        let wifiChanged = request.allowsCellularAccess != expectedAllowsCellular
         // check & process beforeTaskStartCallback and cancel the task if returned value is not nil
         if bgdTask.options?.hasBeforeStartCallback() == true {
             if let statusUpdate = await invokeBeforeTaskStartCallback(task: bgdTask) {
@@ -44,12 +72,18 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         // check & process onStartCallback and Auth options
         guard bgdTask.options?.hasOnStartCallback() == true || bgdTask.options?.auth != nil
         else {
+            if wifiChanged {
+                var updatedRequest = request
+                updatedRequest.allowsCellularAccess = expectedAllowsCellular
+                return (.useNewRequest, updatedRequest)
+            }
             return (.continueLoading, nil)
         }
         let (newTask, taskWasModified) = await getModifiedTask(task: bgdTask) // processes both onStart and onAuth
         if !taskWasModified {
             return (.continueLoading, nil)
         }
+        storeModifiedTask(task: newTask)
         // modify the request, copying the unmodified data from the original request
         guard let url = validateUrl(newTask)
         else {
@@ -57,18 +91,23 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
             return (.continueLoading, nil)
         }
         var newRequest = URLRequest(url: url)
-        // all original request headers are copied, then the newTask headers are set:
-        // you can change or add a header, but not remove one
-        if request.allHTTPHeaderFields != nil {
-            for (key, value) in request.allHTTPHeaderFields! {
+        // Copy system/upload headers that were not originally in bgdTask.headers,
+        // then apply all headers from newTask.headers (allowing updates and removals)
+        let originalTaskHeaderKeys = Set(bgdTask.headers.keys.map { $0.lowercased() })
+        if let existingHeaders = request.allHTTPHeaderFields {
+            for (key, value) in existingHeaders where !originalTaskHeaderKeys.contains(key.lowercased()) {
                 newRequest.setValue(value, forHTTPHeaderField: key)
-            }}
+            }
+        }
         for (key, value) in newTask.headers {
-            newRequest.setValue(value, forHTTPHeaderField: key)
+            if !isUploadTask(task: newTask) ||
+                (key.lowercased() != "range" && key.lowercased() != "content-disposition") {
+                newRequest.setValue(value, forHTTPHeaderField: key)
+            }
         }
         newRequest.httpMethod = request.httpMethod
         newRequest.httpBody = request.httpBody
-        newRequest.allowsCellularAccess = request.allowsCellularAccess
+        newRequest.allowsCellularAccess = !taskRequiresWiFi(task: newTask)
         return (URLSession.DelayedRequestDisposition.useNewRequest, newRequest)
     }
 
@@ -119,6 +158,10 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         task: URLSessionTask,
         didCompleteWithError error: Error?
     ) {
+        if NativeScheduled.logicalSentinelTaskId(from: task.taskDescription) != nil {
+            NativeScheduled.handleLogicalSentinelCompleted(urlSessionTask: task, error: error)
+            return
+        }
         guard let bgdTask = getTaskFrom(urlSessionTask: task) else { // refers to "our" task, not a URLSessionTask
             os_log("Could not find task related to urlSessionTask %d", log: log, type: .error, task.taskIdentifier)
             return
@@ -128,6 +171,11 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         }
         if let uploader = multipartUploader {
             try? FileManager.default.removeItem(at: uploader.outputFileUrl())
+        }
+        if BDPlugin.propertyLock.withLock({
+            BDPlugin.suppressedUrlSessionTaskIdentifiers.remove(task.taskIdentifier) != nil
+        }) {
+            return
         }
         BDPlugin.removeTempUploadFile(taskId: bgdTask.taskId)
         if let hq = BDPlugin.currentHoldingQueue() {
@@ -144,6 +192,7 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                 BDPlugin.initialResponseDataProcessed.remove(bgdTask.taskId)
                 BDPlugin.responseBodyData.removeValue(forKey: bgdTask.taskId)
                 BDPlugin.remainingBytesToDownload.removeValue(forKey: bgdTask.taskId)
+                BDPlugin.tasksWithModifications.removeValue(forKey: bgdTask.taskId)
             }
             return
         }
@@ -160,18 +209,23 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
             // handle the error if this task wasn't programatically cancelled (in which
             // case the error has been handled already)
             if !taskWasProgramaticallyCanceledAfterStart {
+                NativeRetry.consumeFallbackIfNeeded(task: bgdTask)
+                NativeScheduled.consumeFallbackIfNeeded(task: bgdTask)
                 // check if we have resume data, and if so, process it
                 let userInfo = (error! as NSError).userInfo
                 let resumeData = userInfo[NSURLSessionDownloadTaskResumeData] as? Data
-                let canResume = resumeData != nil && processResumeData(task: bgdTask, resumeData: resumeData!)
+                let errorCode = (error! as NSError).code
+                let willRetry = errorCode != NSURLErrorCancelled && bgdTask.retriesRemaining > 0 && logicalParentId(task: bgdTask) == nil
+                let canResume = resumeData != nil && !willRetry && processResumeData(task: bgdTask, resumeData: resumeData!)
+                let retryResumeBase64 = willRetry ? (resumeData?.base64EncodedString() ?? "") : ""
                 // check different error codes
-                if (error! as NSError).code == NSURLErrorTimedOut {
+                if errorCode == NSURLErrorTimedOut {
                     os_log("Task with id %@ timed out", log: log, type: .info, bgdTask.taskId)
-                    processStatusUpdate(task: bgdTask, status: .failed, taskException: TaskException(type: .connection, httpResponseCode: -1, description: error!.localizedDescription))
+                    processStatusUpdate(task: bgdTask, status: .failed, taskException: TaskException(type: .connection, httpResponseCode: -1, description: error!.localizedDescription), retryResumeDataBase64: retryResumeBase64)
                     // replace the 'running' notification, unless the task will be retried
                     notificationType = bgdTask.retriesRemaining > 0 ? nil : .error
                 }
-                else if (error! as NSError).code == NSURLErrorCancelled {
+                else if errorCode == NSURLErrorCancelled {
                     // cancelled with resumedata implies 'pause'
                     if canResume {
                         os_log("Paused task with id %@", log: log, type: .info, bgdTask.taskId)
@@ -197,7 +251,7 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                 }
                 else {
                     os_log("Error for taskId %@: %@", log: log, type: .error, bgdTask.taskId, error!.localizedDescription)
-                    processStatusUpdate(task: bgdTask, status: .failed, taskException: TaskException(type: .general, httpResponseCode: -1, description: error!.localizedDescription))
+                    processStatusUpdate(task: bgdTask, status: .failed, taskException: TaskException(type: .general, httpResponseCode: -1, description: error!.localizedDescription), retryResumeDataBase64: retryResumeBase64)
                     // replace the 'running' notification, unless the task will be retried
                     notificationType = bgdTask.retriesRemaining > 0 ? nil : .error
                 }
@@ -241,6 +295,8 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
             BDPlugin.progressInfo[task.taskId]
         })
         if progressInfo == nil {
+            NativeRetry.consumeFallbackIfNeeded(task: task)
+            NativeScheduled.consumeFallbackIfNeeded(task: task)
             // first 'didWriteData' call, so send 'running' status update and show notification
             os_log("Starting/resuming taskId %@", log: log, type: .info, task.taskId)
             processStatusUpdate(task: task, status: TaskStatus.running)
@@ -346,6 +402,8 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
             return BDPlugin.progressInfo[taskId]
         })
         if progressInfo == nil {
+            NativeRetry.consumeFallbackIfNeeded(task: task)
+            NativeScheduled.consumeFallbackIfNeeded(task: task)
             // first call to this method: send 'running' status update
             processStatusUpdate(task: task, status: TaskStatus.running)
             processProgressUpdate(task: task, progress: 0.0)
@@ -372,6 +430,8 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         else {
             os_log("Could not find task associated urlSessionTask %d, or did not get HttpResponse", log: log,  type: .info, downloadTask.taskIdentifier)
             return}
+        NativeRetry.consumeFallbackIfNeeded(task: task)
+        NativeScheduled.consumeFallbackIfNeeded(task: task)
         let responseHeaders = response.allHeaderFields
         let taskId = task.taskId
         var (mimeType, charSet) = BDPlugin.propertyLock.withLock({
@@ -574,16 +634,27 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
     
     /// Upon completion of download of all files, call the completion handler
     public func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
-        DispatchQueue.main.async {
-            guard
-                let handler = UrlSessionDelegate.backgroundCompletionHandler,
-                session.configuration.identifier == UrlSessionDelegate.sessionIdentifier
-            else {
-                os_log("No handler or no identifier match in urlSessionDidFinishEvents", log: log, type: .info)
-                return
+        guard session.configuration.identifier == UrlSessionDelegate.sessionIdentifier else {
+            os_log("No identifier match in urlSessionDidFinishEvents", log: log, type: .info)
+            return
+        }
+        DispatchQueue.global(qos: .utility).async {
+            let waitResult = UrlSessionDelegate.pendingBackgroundCallbacksGroup.wait(timeout: .now() + .seconds(25))
+            if waitResult == .timedOut {
+                os_log("Timed out waiting for pending background callbacks before calling backgroundCompletionHandler", log: log, type: .info)
             }
-            UrlSessionDelegate.backgroundCompletionHandler = nil
-            handler()
+            DispatchQueue.main.async {
+                let handler: (() -> Void)? = UrlSessionDelegate.backgroundHandlerLock.withLock {
+                    let h = UrlSessionDelegate.backgroundCompletionHandler
+                    UrlSessionDelegate.backgroundCompletionHandler = nil
+                    return h
+                }
+                guard let handler else {
+                    os_log("No handler in urlSessionDidFinishEvents", log: log, type: .info)
+                    return
+                }
+                handler()
+            }
         }
     }
     
@@ -678,7 +749,10 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
     static func getAllTasks() async -> [Task] {
         UrlSessionDelegate.createUrlSession()
         guard let urlSessionTasks = await UrlSessionDelegate.urlSession?.allTasks else { return [] }
-        return urlSessionTasks.compactMap({ getTaskFrom(urlSessionTask: $0) })
+        let suppressedIds = BDPlugin.propertyLock.withLock { BDPlugin.suppressedUrlSessionTaskIdentifiers }
+        return urlSessionTasks
+            .filter { $0.state != .canceling && !suppressedIds.contains($0.taskIdentifier) }
+            .compactMap({ getTaskFrom(urlSessionTask: $0) })
     }
     
     /// Return the active task with this taskId, or nil
@@ -725,9 +799,16 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         if let auth = task.options?.auth {
             // Refresh token if needed
             if auth.isTokenExpired() && auth.hasOnAuthCallback() == true {
-                authTask = await invokeOnAuthCallback(task: task)
+                if let refreshedTask = await invokeOnAuthCallback(task: task) {
+                    authTask = task.copyWith(
+                        url: refreshedTask.url,
+                        urls: refreshedTask.urls,
+                        headers: refreshedTask.headers,
+                        options: refreshedTask.options ?? task.options
+                    )
+                    taskWasModified = true
+                }
             }
-            taskWasModified = authTask != nil
             authTask = authTask ?? task // Either original or newly authorized
             guard let newAuth = authTask?.options?.auth else { return (authTask ?? task, taskWasModified) }
             // Insert query parameters and headers
@@ -747,8 +828,14 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         authTask = authTask ?? task
         guard task.options?.hasOnStartCallback() == true else { return (authTask!, taskWasModified) }
         // onStart callback
-        let modifiedTask = await invokeOnTaskStartCallback(task: authTask!)
-        taskWasModified = taskWasModified || modifiedTask != nil
-        return (modifiedTask ?? authTask!, taskWasModified)
+        if let modifiedTask = await invokeOnTaskStartCallback(task: authTask!) {
+            let mergedTask = authTask!.copyWith(
+                url: modifiedTask.url,
+                urls: modifiedTask.urls,
+                headers: modifiedTask.headers
+            )
+            return (mergedTask, true)
+        }
+        return (authTask!, taskWasModified)
     }
 }

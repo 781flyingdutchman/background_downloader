@@ -94,7 +94,6 @@ Future<(Task, TaskStatus)> binaryUpload(
         taskException = TaskException(message);
         return (task, TaskStatus.failed);
       }
-      task.headers.remove('Range'); // not passed on to server
     }
     if (task case UriUploadTask(:final fileUri)
         when fileUri != null && task.filename.isEmpty) {
@@ -109,6 +108,9 @@ Future<(Task, TaskStatus)> binaryUpload(
     );
     request.maxRedirects = defaultMaxRedirects;
     request.headers.addAll(task.headers);
+    // Range on a binary UploadTask selects the local file slice and must not be forwarded to the server
+    request.headers.remove('Range');
+    request.headers.remove('range');
     request.contentLength = contentLength;
     final cleanMimeType = sanitizeHeaderValue(task.mimeType);
     request.headers['Content-Type'] = cleanMimeType.isEmpty

@@ -521,8 +521,9 @@ sealed class Task extends Request implements Comparable {
         'MultiUploadTask' => MultiUploadTask.fromJson(json),
         'ParallelDownloadTask' => ParallelDownloadTask.fromJson(json),
         'DataTask' => DataTask.fromJson(json),
+        'LogicalTask' => LogicalTask.fromJson(json),
         _ => throw ArgumentError(
-          'taskType not in [DownloadTask, UploadTask, MultiUploadTask, ParallelDownloadTask, DataTask]',
+          'taskType not in [DownloadTask, UploadTask, MultiUploadTask, ParallelDownloadTask, DataTask, LogicalTask]',
         ),
       };
 
@@ -2049,4 +2050,174 @@ final class DataTask extends Task {
 
   @override
   String get taskType => 'DataTask';
+}
+
+/// A [Task] whose execution is orchestrated in Dart by a registered
+/// [LogicalTaskHandler] for [protocol].
+///
+/// Native/Desktop platforms treat a [LogicalTask] as a protocol-agnostic parent
+/// task: they route lifecycle events (`start`, `pause`, `resume`, `cancel`,
+/// sub-task updates) to the Dart handler, and execute the resulting
+/// sub-task commands in the background even when the app is suspended or killed.
+final class LogicalTask extends Task {
+  /// Protocol identifier matching a handler registered via
+  /// [FileDownloader.registerLogicalTaskHandler]
+  final String protocol;
+
+  /// Arbitrary JSON-serializable configuration for the [protocol] handler
+  final Map<String, dynamic> protocolData;
+
+  /// Creates a [LogicalTask]
+  ///
+  /// [protocol] must match a registered [LogicalTaskHandler]
+  /// [protocolData] holds protocol-specific configuration (must be JSON-encodable)
+  /// [url] is optional (defaults to `''`) for protocols that derive URLs from
+  ///   [protocolData] or dynamically at runtime
+  LogicalTask({
+    required this.protocol,
+    Map<String, dynamic>? protocolData,
+    super.taskId,
+    super.url = '',
+    super.urlQueryParameters,
+    super.filename,
+    super.headers,
+    super.directory,
+    super.baseDirectory,
+    super.group,
+    Updates updates = Updates.status,
+    super.requiresWiFi,
+    super.retries,
+    super.metaData,
+    super.displayName,
+    bool allowPause = false,
+    int priority = 5,
+    super.creationTime,
+    super.options,
+    super.transferHints,
+    super.notificationConfig,
+    super.stallTimeout,
+  }) : protocolData = protocolData != null
+           ? Map<String, dynamic>.unmodifiable(protocolData)
+           : const {},
+       super._raw(
+         updates: Task._updatesFromHints(updates, transferHints),
+         allowPause: allowPause || Task._allowPauseFromHints(transferHints),
+         priority: Task._priorityFromHints(priority, transferHints),
+       ) {
+    if (protocol.isEmpty) {
+      throw ArgumentError('protocol cannot be empty');
+    }
+  }
+
+  LogicalTask._raw({
+    required this.protocol,
+    required Map<String, dynamic> protocolData,
+    super.taskId,
+    required super.url,
+    super.filename,
+    super.headers,
+    super.directory,
+    super.baseDirectory,
+    super.group,
+    required super.updates,
+    super.requiresWiFi,
+    super.retries,
+    super.metaData,
+    super.displayName,
+    required super.allowPause,
+    required super.priority,
+    super.creationTime,
+    super.options,
+    super.transferHints,
+    super.notificationConfig,
+    super.stallTimeout,
+  }) : protocolData = Map<String, dynamic>.unmodifiable(protocolData),
+       super._raw() {
+    if (protocol.isEmpty) {
+      throw ArgumentError('protocol cannot be empty');
+    }
+  }
+
+  /// Creates [LogicalTask] object from [json]
+  LogicalTask.fromJson(super.json)
+    : assert(
+        json['taskType'] == 'LogicalTask',
+        'The provided JSON map is not a LogicalTask, '
+        'because key "taskType" is not "LogicalTask".',
+      ),
+      protocol = json['protocol'] as String? ?? '',
+      protocolData = json['protocolData'] != null
+          ? Map<String, dynamic>.unmodifiable(
+              Map<String, dynamic>.from(json['protocolData'] as Map),
+            )
+          : const {},
+      super.fromJson() {
+    if (protocol.isEmpty) {
+      throw ArgumentError('protocol cannot be empty');
+    }
+  }
+
+  @override
+  LogicalTask copyWith({
+    String? protocol,
+    Map<String, dynamic>? protocolData,
+    String? taskId,
+    String? url,
+    String? filename,
+    Map<String, String>? headers,
+    String? httpRequestMethod,
+    Object? post,
+    String? directory,
+    BaseDirectory? baseDirectory,
+    String? group,
+    Updates? updates,
+    bool? requiresWiFi,
+    int? retries,
+    int? retriesRemaining,
+    bool? allowPause,
+    int? priority,
+    String? metaData,
+    String? displayName,
+    DateTime? creationTime,
+    TaskOptions? options,
+    Set<TransferHint>? transferHints,
+    TaskNotificationConfig? notificationConfig,
+    Duration? stallTimeout,
+  }) => LogicalTask._raw(
+    protocol: protocol ?? this.protocol,
+    protocolData: protocolData ?? this.protocolData,
+    taskId: taskId ?? this.taskId,
+    url: url ?? this.url,
+    filename: filename ?? this.filename,
+    headers: headers ?? this.headers,
+    directory: directory ?? this.directory,
+    baseDirectory: baseDirectory ?? this.baseDirectory,
+    group: group ?? this.group,
+    updates: updates ?? this.updates,
+    requiresWiFi: requiresWiFi ?? this.requiresWiFi,
+    retries: retries ?? this.retries,
+    metaData: metaData ?? this.metaData,
+    displayName: displayName ?? this.displayName,
+    allowPause: allowPause ?? this.allowPause,
+    priority: priority ?? this.priority,
+    creationTime: creationTime ?? this.creationTime,
+    options: options ?? this.options,
+    transferHints: transferHints ?? this.transferHints,
+    notificationConfig: notificationConfig ?? this.notificationConfig,
+    stallTimeout: stallTimeout ?? this.stallTimeout,
+  )..retriesRemaining = retriesRemaining ?? this.retriesRemaining;
+
+  @override
+  Map<String, dynamic> toJson() => {
+    ...super.toJson(),
+    'protocol': protocol,
+    'protocolData': protocolData,
+  };
+
+  @override
+  String get taskType => 'LogicalTask';
+
+  @override
+  String toString() =>
+      '${super.toString()}, protocol: $protocol, protocolData: $protocolData';
 }

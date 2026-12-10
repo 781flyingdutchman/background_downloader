@@ -13,6 +13,7 @@ import 'package:logging/logging.dart';
 
 import '../exceptions.dart';
 import '../models.dart';
+import '../options/task_options.dart';
 import '../task.dart';
 import 'data_isolate.dart';
 import 'desktop_downloader.dart';
@@ -84,6 +85,11 @@ Future<void> doTask((RootIsolateToken, SendPort) isolateArguments) async {
   _sentFinalStatus = false;
   var activeTask = originalTask;
   try {
+    // start listener/processor for incoming messages before callbacks so
+    // cancel/pause messages are received even while callbacks are awaiting
+    unawaited(
+      listenToIncomingMessages(originalTask, messagesToIsolate, sendPort),
+    );
     // process native callbacks beforeTaskStart, onTaskStart and onAuth
     final statusUpdate = await originalTask.options?.beforeTaskStartCallBack
         ?.call(originalTask);
@@ -105,12 +111,26 @@ Future<void> doTask((RootIsolateToken, SendPort) isolateArguments) async {
       );
       return;
     }
+    if (isCanceled) {
+      await processStatusUpdateInIsolate(
+        activeTask,
+        TaskStatus.canceled,
+        sendPort,
+      );
+      return;
+    }
     final task = await getModifiedTask(
       originalTask,
     ); // processes onStart and onAuth
     activeTask = task;
-    // start listener/processor for incoming messages
-    unawaited(listenToIncomingMessages(task, messagesToIsolate, sendPort));
+    if (isCanceled) {
+      await processStatusUpdateInIsolate(
+        activeTask,
+        TaskStatus.canceled,
+        sendPort,
+      );
+      return;
+    }
     await processStatusUpdateInIsolate(task, TaskStatus.running, sendPort);
     if (!isResume) {
       processProgressUpdateInIsolate(task, 0.0, sendPort);
@@ -332,8 +352,9 @@ Future<void> processStatusUpdateInIsolate(
     status.isFinalState ? mimeType : null,
     status.isFinalState ? charSet : null,
   );
-  // Post update if task expects one, or if failed and retry is needed
-  if (task.providesStatusUpdates || retryNeeded) {
+  final isSubTask = task.options?.subTaskOptions != null;
+  // Post update if task expects one, or if failed and retry is needed, or if sub-task
+  if (task.providesStatusUpdates || retryNeeded || isSubTask) {
     sendPort.send((
       'statusUpdate',
       statusUpdate.task,
@@ -348,7 +369,9 @@ Future<void> processStatusUpdateInIsolate(
   }
   if (status.isFinalState) {
     _sentFinalStatus = true;
-    await task.options?.onTaskFinishedCallBack?.call(statusUpdate);
+    if (!retryNeeded) {
+      await task.options?.onTaskFinishedCallBack?.call(statusUpdate);
+    }
   }
 }
 
@@ -361,7 +384,8 @@ void processProgressUpdateInIsolate(
   SendPort sendPort, [
   int expectedFileSize = -1,
 ]) {
-  if (task.providesProgressUpdates) {
+  if (task.providesProgressUpdates ||
+      task.options?.subTaskOptions?.progressWeight != null) {
     if (progress > 0 && progress < 1) {
       // calculate download speed and time remaining
       final now = DateTime.now();
@@ -438,6 +462,32 @@ Duration calculateTimeRemaining({
   return Duration(microseconds: timeRemainingMicros.round());
 }
 
+/// Returns [target] updated with only url, urls (if [ParallelDownloadTask]),
+/// headers, and optionally [options] from [modified], preserving identity fields.
+Task _applyModifiedTaskFields(
+  Task target,
+  Task modified, {
+  TaskOptions? options,
+}) {
+  if (target is ParallelDownloadTask) {
+    final updatedUrls = modified is ParallelDownloadTask
+        ? modified.urls
+        : [modified.url, ...target.urls.skip(1)];
+    return ParallelDownloadTask.fromJson({
+      ...target.toJson(),
+      'url': modified.url,
+      'urls': updatedUrls,
+      'headers': modified.headers,
+      if (options != null) 'options': options.toJson(),
+    });
+  }
+  return target.copyWith(
+    url: modified.url,
+    headers: modified.headers,
+    options: options,
+  );
+}
+
 /// Returns a [task] that may be modified through callbacks
 ///
 /// Callbacks would be attached to the task via its [Task.options] property, and if
@@ -449,7 +499,14 @@ Future<Task> getModifiedTask(Task task) async {
   if (auth != null) {
     // refresh token if needed
     if (auth.isTokenExpired() && auth.onAuthCallback != null) {
-      authTask = await auth.onAuthCallback?.call(task);
+      final refreshedTask = await auth.onAuthCallback?.call(task);
+      if (refreshedTask != null) {
+        authTask = _applyModifiedTaskFields(
+          task,
+          refreshedTask,
+          options: refreshedTask.options ?? task.options,
+        );
+      }
     }
     authTask ??= task; // either original or newly authorized
     final newAuth = authTask.options?.auth;
@@ -458,18 +515,38 @@ Future<Task> getModifiedTask(Task task) async {
       return authTask;
     }
     // insert query parameters and headers
+    final queryParams = newAuth.getAccessQueryParams();
     final uri = newAuth.addOrUpdateQueryParams(
       url: authTask.url,
-      queryParams: newAuth.getAccessQueryParams(),
+      queryParams: queryParams,
     );
     final headers = {...authTask.headers, ...newAuth.getAccessHeaders()};
-    authTask = authTask.copyWith(url: uri.toString(), headers: headers);
+    if (authTask is ParallelDownloadTask) {
+      final updatedUrls = authTask.urls
+          .map(
+            (u) => newAuth
+                .addOrUpdateQueryParams(url: u, queryParams: queryParams)
+                .toString(),
+          )
+          .toList(growable: false);
+      authTask = ParallelDownloadTask.fromJson({
+        ...authTask.toJson(),
+        'url': uri.toString(),
+        'urls': updatedUrls,
+        'headers': headers,
+      });
+    } else {
+      authTask = authTask.copyWith(url: uri.toString(), headers: headers);
+    }
   }
-  authTask = authTask ??= task;
+  authTask ??= task;
   final modifiedTask = await authTask.options?.onTaskStartCallBack?.call(
     authTask,
   );
-  return modifiedTask ?? authTask;
+  if (modifiedTask == null) {
+    return authTask;
+  }
+  return _applyModifiedTaskFields(authTask, modifiedTask);
 }
 
 // The following functions are related to multipart uploads and are

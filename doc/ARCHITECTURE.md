@@ -22,7 +22,7 @@ The entry point for the plugin is the `FileDownloader` class, which is a singlet
 ### Key Classes
 
 *   **`FileDownloader`**: Singleton facade. Manages the database, updates streams, and delegates commands.
-*   **`Task`**: The base class for all operations. Subclasses include `DownloadTask`, `UploadTask`, `MultiUploadTask`, and `ParallelDownloadTask`.
+*   **`Task`**: The base class for all operations. Subclasses include `DownloadTask`, `UploadTask`, `MultiUploadTask`, `ParallelDownloadTask`, and `LogicalTask`.
 *   **`Database`**: Uses `localstore` (a file-based NoSQL database) to persist tasks and tracking information within the Dart context.
 *   **`TaskStatusUpdate` / `TaskProgressUpdate`**: Data classes flowing from the platform implementation back to the Dart layer to notify listeners.
 
@@ -111,6 +111,15 @@ Parallel downloads (chunked downloads) are implemented differently per platform 
 *   **Android**: `ParallelDownloadTaskWorker` orchestrates multiple child `DownloadTaskWorker`s.
 *   **iOS**: `ParallelDownloader` manages multiple `URLSessionTask`s and stitches the result.
 *   **Desktop**: The `DesktopDownloader` manages `ParallelDownloadTask` by spawning a supervisor Isolate that spawns child Isolates for chunks.
+
+## Logical Tasks
+
+`LogicalTask` enables pure-Dart multi-step protocol extensions without native protocol code:
+
+*   **Dart**: `LogicalTask`, `LogicalTaskHandler`, `LogicalTaskContext`, `LogicalTaskResponse`, and `LogicalSubTaskRequest`.
+*   **Android**: `LogicalTaskManager.kt` persists per-task JSON state, routes lifecycle events (`start`, `pause`, `resume`, `cancel`, sub-task completions/resume data) to the registered Dart `@pragma('vm:entry-point')` factory (spawning a headless background FlutterEngine when killed), runs sub-tasks with native retries and weighted progress aggregation, and updates notifications.
+*   **iOS**: `LogicalTaskManager.swift` provides the matching background `URLSession` coordinator, state persistence, weighted progress aggregation, and headless background FlutterEngine invocation.
+*   **Desktop**: `LogicalTaskCoordinator` runs the same coordinator state machine directly in Dart alongside `DesktopDownloader`.
 
 ## Data Persistence Strategy
 

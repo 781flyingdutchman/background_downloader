@@ -251,7 +251,7 @@ class Transfers(
   /// or starts transfers for those not already active or completed.
   ///
   /// Tasks needing to be started are dispatched using batch enqueue.
-  Future<List<Transfer>> startOrGetAll(
+  Future<List<Transfer>> getOrStartAll(
     List<Task> tasks, {
     bool Function(Task existingTask)? matchBy,
     bool reEnqueueIfFailed = true,
@@ -312,13 +312,14 @@ class Transfers(
     return results;
   }
 
-  /// Alias for [startOrGetAll].
-  Future<List<Transfer>> getOrStartAll(
+  /// Deprecated alias for [getOrStartAll].
+  @Deprecated('Use getOrStartAll instead')
+  Future<List<Transfer>> startOrGetAll(
     List<Task> tasks, {
     bool Function(Task existingTask)? matchBy,
     bool reEnqueueIfFailed = true,
     BatchProgressCallback? onProgress,
-  }) => startOrGetAll(
+  }) => getOrStartAll(
     tasks,
     matchBy: matchBy,
     reEnqueueIfFailed: reEnqueueIfFailed,

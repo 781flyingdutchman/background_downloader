@@ -1,348 +1,649 @@
 package com.bbflight.background_downloader
 
+import android.app.job.JobScheduler
 import android.content.Context
+import android.os.Build
 import android.util.Log
+import androidx.core.app.NotificationManagerCompat
 import androidx.preference.PreferenceManager
 import androidx.work.WorkManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
 import java.util.Date
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.PriorityBlockingQueue
 import java.util.concurrent.atomic.AtomicInteger
-import android.app.job.JobScheduler
-import android.os.Build
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
+
+internal data class ActiveSlotInfo(
+    val taskId: String,
+    val host: String,
+    val group: String
+)
 
 /**
- * Queue that holds [EnqueueItem] items before they are actually enqueued as a WorkManager job
- *
- * Configure [maxConcurrent], [maxConcurrentByHost] and [maxConcurrentByGroup] to limit which items
- * can be enqueued simultaneously.
- *
- * Call:
- * [add] to add an [EnqueueItem]
- * [taskFinished] for all tasks that finish, so we may start a new one
- * [cancelAllTasks] to empty the queue (sends status updates)
- * [cancelTasksWithIds] to remove specific tasks (sends status updates)
- * [allTasks] for a list of [Task] matching a group
- * [taskForId] to get the task for a specific taskId
+ * Persistent queue that holds [EnqueueItem] items before they are enqueued as WorkManager / UIDT
+ * jobs, enforcing [maxConcurrent], [maxConcurrentByHost], and [maxConcurrentByGroup].
  */
-class HoldingQueue(private val context: Context, private val workManager: WorkManager) {
+class HoldingQueue internal constructor(
+    private val context: Context,
+    private val workManager: WorkManager? = null,
+    private val store: HoldingQueueStore = NativeStore.getInstance(context),
+    private val enqueueExecutor: suspend (EnqueueItem, Boolean) -> Boolean = { item, skipEnqueued ->
+        BDPlugin.doEnqueue(
+            context = item.context,
+            task = item.task,
+            notificationConfigJsonString = item.notificationConfigJsonString,
+            resumeData = item.resumeData,
+            plugin = item.plugin,
+            skipEnqueuedStatusUpdate = skipEnqueued
+        )
+    },
+    private val activeTasksProvider: (suspend () -> List<ActiveSlotInfo>)? = null,
+    private val cancelActiveExecutor: suspend (Task) -> Unit = { task ->
+        val wm = requireNotNull(workManager) { "workManager required when cancelActiveExecutor is omitted" }
+        BDPlugin.cancelActiveTaskWithId(context, task.taskId, wm)
+    },
+    private val statusEmitter: suspend (Task, TaskStatus, ResumeData?, TaskException?, String?) -> Unit =
+        { task, status, resumeData, exception, notificationConfigJson ->
+            val prefs = PreferenceManager.getDefaultSharedPreferences(context)
+            if (resumeData != null) {
+                TaskRunner.processResumeData(resumeData, prefs, context)
+            }
+            TaskRunner.processStatusUpdate(
+                task,
+                status,
+                prefs,
+                taskException = exception,
+                context = context
+            )
+            if (notificationConfigJson != null &&
+                (status == TaskStatus.canceled || status == TaskStatus.paused)
+            ) {
+                val notificationType =
+                    if (status == TaskStatus.canceled) NotificationType.canceled else NotificationType.paused
+                NotificationService.createUpdateNotificationWorker(
+                    context,
+                    bdJson.encodeToString(task),
+                    notificationConfigJson,
+                    notificationType.ordinal
+                )
+            }
+        },
+    private val registerGroupEnqueue: (EnqueueItem, Boolean) -> Unit = { item, success ->
+        NotificationService.registerEnqueue(item, success = success)
+    },
+    private val watchdogDelayMillis: Long = 10_000L
+) {
+    constructor(context: Context, workManager: WorkManager) : this(
+        context = context.applicationContext,
+        workManager = workManager,
+        store = NativeStore.getInstance(context.applicationContext)
+    )
 
+    @Volatile
     var maxConcurrent: Int = 1 shl 20
+
+    @Volatile
     var maxConcurrentByHost: Int = 1 shl 20
+
+    @Volatile
     var maxConcurrentByGroup: Int = 1 shl 20
+
     val hostByTaskId = ConcurrentHashMap<String, String>()
-    val enqueuedTaskIds: MutableSet<String> = ConcurrentHashMap.newKeySet<String>()
+    val enqueuedTaskIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     private val concurrent = AtomicInteger(0)
-    // so each slot is released only once. Guarded by [stateMutex]
     private val taskIdsHoldingSlot = HashSet<String>()
+    private val inFlightEnqueueMeta = HashMap<String, Pair<String, String>>()
+    private val canceledInFlightIds = HashSet<String>()
     private val concurrentByHost = ConcurrentHashMap<String, AtomicInteger>()
     private val concurrentByGroup = ConcurrentHashMap<String, AtomicInteger>()
 
-    private val queue = PriorityBlockingQueue<EnqueueItem>()
     private val taskFinishedQueue = Channel<Task>(capacity = Channel.UNLIMITED)
-
-
-    private var job: Job? = null // timer job
-    private val scope = CoroutineScope(Dispatchers.Default)
-    private val processSignal = Channel<Unit>(Channel.UNLIMITED)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val stateMutex = Mutex()
 
-    init {
-        // coroutine to process the queue
-        scope.launch {
-            for (signal in processSignal) {  // signal comes from [advanceQueue]
-                stateMutex.withLock {
-                    val mustWait = ArrayList<EnqueueItem>()
-                    while (concurrent.get() < maxConcurrent && queue.isNotEmpty()) {
-                        val item = queue.poll() ?: break
-                        val host = item.task.host()
-                        val group = item.task.group
-                        // a task re-enqueued while its canceled run is still ending waits for
-                        // that run to release its slot, so two runs of a task never overlap
-                        if (!taskIdsHoldingSlot.contains(item.task.taskId) && (concurrentByHost[host]?.get()
-                                ?: 0) < maxConcurrentByHost && (concurrentByGroup[group]?.get()
-                                ?: 0) < maxConcurrentByGroup
-                        ) {
-                            // enqueue this item after incrementing counters
-                            concurrent.incrementAndGet()
-                            concurrentByHost.getOrPut(host) { AtomicInteger(0) }.incrementAndGet()
-                            concurrentByGroup.getOrPut(group) { AtomicInteger(0) }.incrementAndGet()
-                            taskIdsHoldingSlot.add(item.task.taskId)
-                            item.enqueue(afterDelayMillis = 0)
-                        } else {
-                            // this item has to wait
-                            mustWait.add(item)
-                        }
-                    }
-                    // add mustWait items back to the queue
-                    queue.addAll(mustWait)
-                }
-            }
-        }
+    private val initialStateJob: Job
+    private var watchdogJob: Job? = null
+    private var isProcessing = false
+    private var needsReprocess = false
+    private var isShutdown = false
 
-        // coroutine to process 'taskFinished' messages
+    init {
         scope.launch {
             for (task in taskFinishedQueue) {
                 executeTaskFinished(task)
             }
         }
-
-        // initial state calculation
-        scope.launch {
+        initialStateJob = scope.launch {
             calculateState()
-        }
-    }
-
-    /**
-     * Add [EnqueueItem] [item] to the queue and advance the queue if possible
-     */
-    suspend fun add(item: EnqueueItem) {
-        stateMutex.withLock {
-            queue.add(item)
-            enqueuedTaskIds.add(item.task.taskId)
-            NotificationService.registerEnqueue(
-                item,
-                success = true
-            ) // for group notification count
-        }
-        advanceQueue()
-    }
-
-    /**
-     * Signals to the holdingQueue that a [task] has finished
-     *
-     * The processing is done async, so this method only adds
-     * the task to the processing queue
-     */
-    suspend fun taskFinished(task: Task) {
-        taskFinishedQueue.send(task)
-    }
-
-    /**
-     * Removes all [EnqueueItem] where their taskId is in [taskIds], sends a
-     * [TaskStatus.canceled] update and returns a list of
-     * taskIds that were cancelled this way
-     *
-     * Because this is used in combination with the WorkManager tasks, use of this method
-     * requires the caller to acquire the [stateMutex]
-     */
-    suspend fun cancelTasksWithIds(context: Context, taskIds: Iterable<String>): List<String> {
-        val removedTaskIds: List<String>
-        val toRemove = queue.filter { taskIds.contains(it.task.taskId) }
-        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
-        toRemove.forEach {
-            queue.remove(it)
-            TaskWorker.processStatusUpdate(it.task, TaskStatus.canceled, prefs, context = context)
-            if (it.notificationConfigJsonString != null) {
-                NotificationService.createUpdateNotificationWorker(
-                    context,
-                    bdJson.encodeToString(it.task),
-                    it.notificationConfigJsonString,
-                    TaskStatus.canceled.ordinal
-                )
-            }
-            Log.i(BDPlugin.TAG, "Canceled task with id ${it.task.taskId}")
-        }
-        removedTaskIds = toRemove.map { it.task.taskId }.toMutableList()
-        enqueuedTaskIds.removeAll(removedTaskIds.toSet())
-        removedTaskIds.forEach { hostByTaskId.remove(it) }
-        return removedTaskIds
-    }
-
-    /**
-     * Cancel (delete) all [EnqueueItem] matching [group], send a
-     * [TaskStatus.canceled] for each and return the number of items cancelled
-     *
-     * Because this is used in combination with the WorkManager tasks, use of this method
-     * requires the caller to acquire the [stateMutex]
-     */
-    suspend fun cancelAllTasks(context: Context, group: String): Int {
-        val taskIds =
-            queue.filter { it.task.group == group }.map { it.task.taskId }.toMutableList()
-        cancelTasksWithIds(context, taskIds)
-        return taskIds.size
-    }
-
-    /**
-     * Return task matching [taskId], or null
-     *
-     * Because this is used in combination with the WorkManager tasks, use of this method
-     * requires the caller to acquire the [stateMutex]
-     */
-    fun taskForId(taskId: String): Task? {
-        val tasks = queue.filter { it.task.taskId == taskId }.map { it.task }
-        if (tasks.isNotEmpty()) {
-            return tasks.first()
-        }
-        return null
-    }
-
-    /**
-     * Return list of [Task] for this [group]. If [group] is null, all tasks will be returned
-     *
-     * Because this is used in combination with the WorkManager tasks, use of this method
-     * requires the caller to acquire the [stateMutex]
-     */
-    fun allTasks(group: String?): List<Task> {
-        return queue.filter { group == null || it.task.group == group }.map { it.task }
-    }
-
-    /**
-     * Advance the queue by signalling the queue processing coroutine
-     *
-     * Also restarts a timer that will advance the queue in 10 seconds, in case
-     * it dries up
-     */
-    private fun advanceQueue() {
-        processSignal.trySend(Unit)
-        if (queue.isNotEmpty()) {
-            advanceQueueInFuture()
-        }
-    }
-
-    /**
-     * Calls [advanceQueue] in 10 seconds, thus ensuring it never dries up
-     *
-     * If called again before the timer fires, cancels the original timer and
-     * resets to 10 seconds
-     */
-    private fun advanceQueueInFuture() {
-        job?.cancel()
-        job = scope.launch {
-            delay(10000)
             advanceQueue()
         }
     }
 
     /**
-     * Signals to the holdingQueue that a [task] has finished
+     * Add [EnqueueItem] [item] to the queue (deduplicating by `taskId`) and advance if possible.
      *
-     * Adjusts the state variables and advances the queue
+     * Returns `true` if a new entry was inserted, or `false` if an existing held entry with the
+     * same `taskId` was replaced (or queued directly after shutdown).
      */
-    private suspend fun executeTaskFinished(task: Task) {
+    suspend fun add(item: EnqueueItem, beforeAdvance: (suspend () -> Unit)? = null): Boolean {
+        val host = item.task.host()
+        val storedItem = StoredHoldingQueueItem(
+            taskId = item.task.taskId,
+            priority = item.task.priority,
+            creationTime = item.task.creationTime,
+            host = host,
+            group = item.task.group,
+            taskJson = bdJson.encodeToString(item.task),
+            notificationConfigJson = item.notificationConfigJsonString,
+            resumeDataJson = item.resumeData?.let { bdJson.encodeToString(it) }
+        )
+        var fallbackDrain = false
+        var inserted = false
+        stateMutex.withLock {
+            if (isShutdown) {
+                fallbackDrain = true
+            } else {
+                val replaced = store.put(storedItem)
+                enqueuedTaskIds.add(item.task.taskId)
+                hostByTaskId[item.task.taskId] = host
+                if (!replaced) {
+                    beforeAdvance?.invoke()
+                    registerGroupEnqueue(item, true)
+                }
+                inserted = !replaced
+                scheduleProcessLocked()
+            }
+        }
+        if (fallbackDrain) {
+            enqueueExecutor(item, false)
+            return false
+        }
+        return inserted
+    }
+
+    /** Updates limits and immediately advances any newly eligible waiting tasks. */
+    suspend fun reconfigure(
+        maxConcurrent: Int,
+        maxConcurrentByHost: Int,
+        maxConcurrentByGroup: Int
+    ) {
+        this.maxConcurrent = maxConcurrent
+        this.maxConcurrentByHost = maxConcurrentByHost
+        this.maxConcurrentByGroup = maxConcurrentByGroup
+        advanceQueue()
+    }
+
+    /**
+     * Signals to the holdingQueue that a [task] has finished.
+     * Processed asynchronously on [taskFinishedQueue] so callers holding [stateMutex] never deadlock.
+     */
+    suspend fun taskFinished(task: Task) {
+        if (!isShutdown) {
+            taskFinishedQueue.trySend(task)
+        }
+    }
+
+    /**
+     * Pauses a task if it is currently waiting in the [HoldingQueue].
+     *
+     * Returns `null` if [taskId] is not held in the queue, `true` if paused cleanly, or `false` if
+     * the held task does not allow pausing.
+     */
+    suspend fun pauseTaskWithId(taskId: String): Boolean? {
+        var pausedItem: EnqueueItem? = null
+        stateMutex.withLock {
+            if (isShutdown) return null
+            val stored = store.get(taskId) ?: return null
+            val task = runCatching { bdJson.decodeFromString<Task>(stored.taskJson) }.getOrNull()
+                ?: run {
+                    store.delete(taskId)
+                    updateWatchdogLocked()
+                    return false
+                }
+            if (!task.allowPause || !task.isDownloadTask() || task.post != null) {
+                return false
+            }
+            store.delete(taskId)
+            enqueuedTaskIds.remove(taskId)
+            hostByTaskId.remove(taskId)
+            updateWatchdogLocked()
+            val resumeData = stored.resumeDataJson?.let {
+                runCatching { bdJson.decodeFromString<ResumeData>(it) }.getOrNull()
+            } ?: ResumeData(task, "", 0L, null)
+            pausedItem = EnqueueItem(
+                context = context,
+                task = task,
+                notificationConfigJsonString = stored.notificationConfigJson,
+                resumeData = resumeData
+            )
+        }
+        val item = pausedItem ?: return null
+        statusEmitter(
+            item.task,
+            TaskStatus.paused,
+            item.resumeData,
+            null,
+            item.notificationConfigJsonString
+        )
+        return true
+    }
+
+    /**
+     * Removes held items matching [taskIds] (and marks any mid-enqueue items for cancellation).
+     * Requires caller to hold [stateMutex].
+     */
+    suspend fun cancelTasksWithIds(context: Context, taskIds: Iterable<String>): List<String> {
+        val idList = taskIds.toList()
+        if (idList.isEmpty()) return emptyList()
+        val removedStored = store.deleteAll(idList)
+        val removedIds = ArrayList<String>(removedStored.size)
+        for (stored in removedStored) {
+            val task = runCatching { bdJson.decodeFromString<Task>(stored.taskJson) }.getOrNull()
+            if (task != null) {
+                statusEmitter(task, TaskStatus.canceled, null, null, stored.notificationConfigJson)
+                Log.i(BDPlugin.TAG, "Canceled task with id ${task.taskId}")
+            }
+            enqueuedTaskIds.remove(stored.taskId)
+            hostByTaskId.remove(stored.taskId)
+            removedIds.add(stored.taskId)
+        }
+        for (id in idList) {
+            if (inFlightEnqueueMeta.containsKey(id) && !removedIds.contains(id)) {
+                canceledInFlightIds.add(id)
+                enqueuedTaskIds.remove(id)
+                removedIds.add(id)
+            }
+        }
+        updateWatchdogLocked()
+        return removedIds
+    }
+
+    /**
+     * Cancels all held items matching [group]. Requires caller to hold [stateMutex].
+     */
+    suspend fun cancelAllTasks(context: Context, group: String): Int {
+        val removedStored = store.deleteByGroup(group)
+        for (stored in removedStored) {
+            val task = runCatching { bdJson.decodeFromString<Task>(stored.taskJson) }.getOrNull()
+            if (task != null) {
+                statusEmitter(task, TaskStatus.canceled, null, null, stored.notificationConfigJson)
+                Log.i(BDPlugin.TAG, "Canceled task with id ${task.taskId}")
+            }
+            enqueuedTaskIds.remove(stored.taskId)
+            hostByTaskId.remove(stored.taskId)
+        }
+        var inFlightCount = 0
+        for ((id, meta) in inFlightEnqueueMeta) {
+            if (meta.second == group && !canceledInFlightIds.contains(id)) {
+                canceledInFlightIds.add(id)
+                enqueuedTaskIds.remove(id)
+                inFlightCount++
+            }
+        }
+        updateWatchdogLocked()
+        return removedStored.size + inFlightCount
+    }
+
+    /**
+     * Return held task matching [taskId], or null. Requires caller to hold [stateMutex].
+     */
+    fun taskForId(taskId: String): Task? {
+        val stored = store.get(taskId) ?: return null
+        return runCatching { bdJson.decodeFromString<Task>(stored.taskJson) }.getOrNull()
+    }
+
+    /**
+     * Return list of held [Task] for [group] (all if null). Requires caller to hold [stateMutex].
+     */
+    fun allTasks(group: String?): List<Task> =
+        store.getByGroup(group).mapNotNull { stored ->
+            runCatching { bdJson.decodeFromString<Task>(stored.taskJson) }.getOrNull()
+        }
+
+    /**
+     * Deactivates this queue, cancels background timers, closes the DB, and flushes any remaining
+     * waiting items directly to WorkManager / JobScheduler so none are lost.
+     */
+    suspend fun shutdownAndDrain() {
+        val drainedItems = ArrayList<EnqueueItem>()
+        stateMutex.withLock {
+            if (isShutdown) return
+            isShutdown = true
+            watchdogJob?.cancel()
+            watchdogJob = null
+            needsReprocess = false
+            for (stored in store.drainAll()) {
+                stored.toEnqueueItem()?.let { drainedItems.add(it) }
+            }
+            store.close()
+        }
+        taskFinishedQueue.close()
+        for (item in drainedItems) {
+            val ok = try {
+                enqueueExecutor(item, true)
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                false
+            }
+            if (!ok) {
+                Log.w(BDPlugin.TAG, "Flush enqueue failed for taskId ${item.task.taskId}")
+                statusEmitter(
+                    item.task,
+                    TaskStatus.failed,
+                    null,
+                    TaskException(
+                        type = ExceptionType.general,
+                        description = "Delayed or retried enqueue failed"
+                    ),
+                    null
+                )
+                registerGroupEnqueue(item, false)
+            }
+            enqueuedTaskIds.remove(item.task.taskId)
+            hostByTaskId.remove(item.task.taskId)
+        }
+        scope.cancel()
+    }
+
+    /** Test/diagnostic helper returning the number of items persisted in SQLite. */
+    internal suspend fun heldCount(): Int = stateMutex.withLock {
+        if (isShutdown) 0 else store.count()
+    }
+
+    /** Triggers queue processing and updates watchdog state. */
+    suspend fun advanceQueue() {
+        stateMutex.withLock {
+            scheduleProcessLocked()
+        }
+    }
+
+    private fun scheduleProcessLocked() {
+        if (isShutdown) return
+        updateWatchdogLocked()
+        if (isProcessing) {
+            needsReprocess = true
+            return
+        }
+        isProcessing = true
+        scope.launch {
+            runProcessLoop()
+        }
+    }
+
+    private fun updateWatchdogLocked() {
+        val hasWaiting = !isShutdown && store.count() > 0
+        if (hasWaiting) {
+            if (watchdogJob == null || watchdogJob?.isActive != true) {
+                watchdogJob = scope.launch {
+                    delay(watchdogDelayMillis)
+                    calculateState()
+                    advanceQueue()
+                }
+            }
+        } else {
+            watchdogJob?.cancel()
+            watchdogJob = null
+        }
+    }
+
+    private suspend fun runProcessLoop() {
+        initialStateJob.join()
+        while (true) {
+            val itemsToDispatch = ArrayList<EnqueueItem>()
+            stateMutex.withLock {
+                if (isShutdown) {
+                    isProcessing = false
+                    needsReprocess = false
+                    return
+                }
+                val invalidIds = ArrayList<String>()
+                for (meta in store.peekMetaOrdered()) {
+                    if (concurrent.get() >= maxConcurrent) break
+                    val hostCount = concurrentByHost[meta.host]?.get() ?: 0
+                    val groupCount = concurrentByGroup[meta.group]?.get() ?: 0
+                    if (!taskIdsHoldingSlot.contains(meta.taskId) &&
+                        hostCount < maxConcurrentByHost &&
+                        groupCount < maxConcurrentByGroup
+                    ) {
+                        val stored = store.get(meta.taskId) ?: continue
+                        val item = stored.toEnqueueItem()
+                        if (item == null) {
+                            invalidIds.add(meta.taskId)
+                            continue
+                        }
+                        store.delete(meta.taskId)
+                        concurrent.incrementAndGet()
+                        concurrentByHost.getOrPut(meta.host) { AtomicInteger(0) }.incrementAndGet()
+                        concurrentByGroup.getOrPut(meta.group) { AtomicInteger(0) }.incrementAndGet()
+                        taskIdsHoldingSlot.add(meta.taskId)
+                        inFlightEnqueueMeta[meta.taskId] = meta.host to meta.group
+                        itemsToDispatch.add(item)
+                    }
+                }
+                if (invalidIds.isNotEmpty()) {
+                    store.deleteAll(invalidIds)
+                }
+                updateWatchdogLocked()
+            }
+
+            for (item in itemsToDispatch) {
+                scope.launch {
+                    executeInFlightEnqueue(item)
+                }
+            }
+
+            stateMutex.withLock {
+                if (!needsReprocess || isShutdown) {
+                    isProcessing = false
+                    needsReprocess = false
+                    return
+                }
+                needsReprocess = false
+            }
+        }
+    }
+
+    private suspend fun executeInFlightEnqueue(item: EnqueueItem) {
+        val taskId = item.task.taskId
+        val canceledBeforeEnqueue = stateMutex.withLock {
+            if (canceledInFlightIds.remove(taskId)) {
+                inFlightEnqueueMeta.remove(taskId)
+                true
+            } else {
+                false
+            }
+        }
+        if (canceledBeforeEnqueue) {
+            statusEmitter(
+                item.task,
+                TaskStatus.canceled,
+                null,
+                null,
+                item.notificationConfigJsonString
+            )
+            releaseSlot(item.task)
+            advanceQueue()
+            return
+        }
+
+        val ok = try {
+            enqueueExecutor(item, false)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            Log.w(BDPlugin.TAG, "Exception enqueueing taskId $taskId: $t")
+            false
+        }
+
+        val canceledWhileEnqueuing = stateMutex.withLock {
+            inFlightEnqueueMeta.remove(taskId)
+            canceledInFlightIds.remove(taskId)
+        }
+        if (!ok) {
+            Log.w(BDPlugin.TAG, "Delayed or retried enqueue failed for taskId $taskId")
+            if (canceledWhileEnqueuing) {
+                statusEmitter(
+                    item.task,
+                    TaskStatus.canceled,
+                    null,
+                    null,
+                    item.notificationConfigJsonString
+                )
+            } else {
+                statusEmitter(
+                    item.task,
+                    TaskStatus.failed,
+                    null,
+                    TaskException(
+                        type = ExceptionType.general,
+                        description = "Delayed or retried enqueue failed"
+                    ),
+                    null
+                )
+                registerGroupEnqueue(item, false)
+            }
+            releaseSlot(item.task)
+            advanceQueue()
+        } else if (canceledWhileEnqueuing) {
+            cancelActiveExecutor(item.task)
+            releaseSlot(item.task)
+            advanceQueue()
+        }
+    }
+
+    private suspend fun releaseSlot(task: Task) {
         hostByTaskId.remove(task.taskId)
         enqueuedTaskIds.remove(task.taskId)
         val host = task.host()
         val group = task.group
         stateMutex.withLock {
             if (taskIdsHoldingSlot.remove(task.taskId)) {
-                concurrent.decrementAndGet()
-                concurrentByHost[host]?.decrementAndGet()
-                concurrentByGroup[group]?.decrementAndGet()
+                concurrent.updateAndGet { maxOf(0, it - 1) }
+                concurrentByHost[host]?.updateAndGet { maxOf(0, it - 1) }
+                concurrentByGroup[group]?.updateAndGet { maxOf(0, it - 1) }
             }
         }
+    }
+
+    private suspend fun executeTaskFinished(task: Task) {
+        releaseSlot(task)
         advanceQueue()
     }
 
     /**
-     * Calculates the [concurrent], [concurrentByHost] and [concurrentByGroup] values
-     *
-     * This is expensive, so is only done initially and when the [advanceQueueInFuture] timer
-     * fires
+     * Reconciles active concurrency counters from WorkManager + JobScheduler (UIDT) plus any
+     * currently in-flight enqueues.
      */
-    private suspend fun calculateState() {
+    internal suspend fun calculateState() {
+        val osSlots = activeTasksProvider?.invoke() ?: queryOsActiveSlots()
         stateMutex.withLock {
-            val workInfos = workManager.getWorkInfosByTag(BDPlugin.TAG).get()
-                .filter { !it.state.isFinished }
+            if (isShutdown) return
             var totalCount = 0
             concurrentByHost.clear()
             concurrentByGroup.clear()
             taskIdsHoldingSlot.clear()
-            for (workInfo in workInfos) {
-                // update concurrentByHost
-                try {
-                    val taskIdTag = workInfo.tags.first { it.startsWith("taskId=") }
-                    val taskId = taskIdTag.substring(startIndex = 7)
-                    if (!taskIdsHoldingSlot.add(taskId)) {
-                        // a task holds one slot, however many unfinished works it has
-                        continue
-                    }
-                    val host = hostByTaskId[taskId] ?: ""
-                    if (!concurrentByHost.containsKey(host)) {
-                        concurrentByHost[host] = AtomicInteger(0)
-                    }
-                    concurrentByHost[host]?.incrementAndGet()
-                } catch (_: NoSuchElementException) {
-                }
-                totalCount++
-                // update concurrentByGroup
-                try {
-                    val groupTag = workInfo.tags.first { it.startsWith("group=") }
-                    val group = groupTag.substring(startIndex = 6)
-                    if (!concurrentByGroup.containsKey(group)) {
-                        concurrentByGroup[group] = AtomicInteger(0)
-                    }
-                    concurrentByGroup[group]?.incrementAndGet()
-                } catch (_: NoSuchElementException) {
+
+            for (slot in osSlots) {
+                if (taskIdsHoldingSlot.add(slot.taskId)) {
+                    totalCount++
+                    concurrentByHost.getOrPut(slot.host) { AtomicInteger(0) }.incrementAndGet()
+                    concurrentByGroup.getOrPut(slot.group) { AtomicInteger(0) }.incrementAndGet()
                 }
             }
-            // JobScheduler (UIDT)
-            if (Build.VERSION.SDK_INT >= 34) {
-                 val jobScheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
-                 val jobs = jobScheduler.allPendingJobs
-                 for (job in jobs) {
-                      if (job.service.className == UIDTJobService::class.java.name) {
-                          val taskJson = job.extras.getString(TaskWorker.keyTask)
-                          if (taskJson != null) {
-                              try {
-                                  val task = bdJson.decodeFromString<Task>(taskJson)
-                                  if (!taskIdsHoldingSlot.add(task.taskId)) {
-                                      continue
-                                  }
-                                  totalCount++
-
-                                  val host = task.host()
-                                  val group = task.group
-
-                                  if (!concurrentByHost.containsKey(host)) {
-                                      concurrentByHost[host] = AtomicInteger(0)
-                                  }
-                                  concurrentByHost[host]?.incrementAndGet()
-
-                                  if (!concurrentByGroup.containsKey(group)) {
-                                      concurrentByGroup[group] = AtomicInteger(0)
-                                  }
-                                  concurrentByGroup[group]?.incrementAndGet()
-                              } catch (e: Exception) {
-                                  Log.w(BDPlugin.TAG, "Could not decode task from job info: $e")
-                              }
-                          }
-                      }
-                 }
+            for ((taskId, meta) in inFlightEnqueueMeta) {
+                if (taskIdsHoldingSlot.add(taskId)) {
+                    totalCount++
+                    concurrentByHost.getOrPut(meta.first) { AtomicInteger(0) }.incrementAndGet()
+                    concurrentByGroup.getOrPut(meta.second) { AtomicInteger(0) }.incrementAndGet()
+                }
             }
             concurrent.set(totalCount)
         }
     }
+
+    private suspend fun queryOsActiveSlots(): List<ActiveSlotInfo> {
+        val result = ArrayList<ActiveSlotInfo>()
+        val tasksMap = NativeStore.getInstance(context).getAllTasks()
+        val workInfos = withContext(Dispatchers.IO) {
+            requireNotNull(workManager) {
+                "workManager required when activeTasksProvider is omitted"
+            }.getWorkInfosByTag(BDPlugin.TAG).get()
+        }.filter { !it.state.isFinished }
+
+        for (workInfo in workInfos) {
+            val taskId = workInfo.tags.firstOrNull { it.startsWith("taskId=") }?.substring(7)
+                ?: continue
+            val host = hostByTaskId[taskId] ?: tasksMap[taskId]?.host() ?: ""
+            val group = workInfo.tags.firstOrNull { it.startsWith("group=") }?.substring(6)
+                ?: tasksMap[taskId]?.group ?: ""
+            result.add(ActiveSlotInfo(taskId = taskId, host = host, group = group))
+        }
+
+        if (Build.VERSION.SDK_INT >= 34) {
+            val jobScheduler =
+                context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+            for (job in jobScheduler.allPendingJobs) {
+                if (job.service.className == UIDTJobService::class.java.name) {
+                    val taskJson = job.extras.getString(TaskWorker.keyTask) ?: continue
+                    try {
+                        val task = bdJson.decodeFromString<Task>(taskJson)
+                        result.add(
+                            ActiveSlotInfo(
+                                taskId = task.taskId,
+                                host = task.host(),
+                                group = task.group
+                            )
+                        )
+                    } catch (e: Exception) {
+                        Log.w(BDPlugin.TAG, "Could not decode task from job info: $e")
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    private fun StoredHoldingQueueItem.toEnqueueItem(): EnqueueItem? {
+        val task = runCatching { bdJson.decodeFromString<Task>(taskJson) }.getOrNull() ?: return null
+        val resumeData = resumeDataJson?.let {
+            runCatching { bdJson.decodeFromString<ResumeData>(it) }.getOrNull()
+        }
+        return EnqueueItem(
+            context = context,
+            task = task,
+            notificationConfigJsonString = notificationConfigJson,
+            resumeData = resumeData
+        )
+    }
 }
 
-
 /**
- * Holds data related to enqueueing a task
+ * Holds data related to enqueueing a task.
  *
  * Used in the context of changing the RequireWiFi setting (where tasks need to be re-enqueued)
- * and in the context of the [HoldingQueue]
+ * and in the context of the [HoldingQueue].
  */
 class EnqueueItem(
     val context: Context,
     val task: Task,
     val notificationConfigJsonString: String?,
-    private val resumeData: ResumeData? = null,
-    private val plugin: BDPlugin? = null,
+    val resumeData: ResumeData? = null,
+    val plugin: BDPlugin? = null,
     private val created: Date = Date()
 ) : Comparable<EnqueueItem> {
 
-    /** Execute the re-enqueue after an appropriate delay */
+    /** Execute the re-enqueue after an appropriate delay. */
     suspend fun enqueue(afterDelayMillis: Int = 1000) {
         delayUntil(afterDelayMillis)
         if (!BDPlugin.doEnqueue(
@@ -361,18 +662,18 @@ class EnqueueItem(
                     description = "Delayed or retried enqueue failed"
                 ), context = context
             )
-            BDPlugin.holdingQueue?.taskFinished(task)
+            BDPlugin.ensureHoldingQueue(context)?.taskFinished(task)
             NotificationService.registerEnqueue(this, success = false)
         }
         delay(20)
     }
 
     /**
-     * Re-enqueue after [afterDelayMillis] since creation, through the [HoldingQueue] if there is
-     * one, so the task waits for a slot like any other
+     * Re-enqueue after [afterDelayMillis] since creation, through the [HoldingQueue] if active,
+     * so the task waits for a slot like any other.
      */
     suspend fun reEnqueue(afterDelayMillis: Int = 1000) {
-        val holdingQueue = BDPlugin.holdingQueue
+        val holdingQueue = BDPlugin.ensureHoldingQueue(context)
         if (holdingQueue == null) {
             enqueue(afterDelayMillis)
         } else {
@@ -389,10 +690,9 @@ class EnqueueItem(
         }
     }
 
-    /**
-     * Items are sorted based on task priority first, then by task creation time
-     */
-    override fun compareTo(other: EnqueueItem) = compareValuesBy(this, other,
+    override fun compareTo(other: EnqueueItem) = compareValuesBy(
+        this, other,
         { it.task.priority },
-        { it.task.creationTime })
+        { it.task.creationTime }
+    )
 }

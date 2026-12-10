@@ -171,8 +171,7 @@ open class TaskWorker(
      * it didn't see finish, without asking the holding queue
      */
     private suspend fun skipReRun(): Boolean {
-        val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
-        val taskInTasksMap = getTaskMap(prefs).containsKey(task.taskId)
+        val taskInTasksMap = NativeStore.getInstance(applicationContext).hasTask(task.taskId)
         val otherUnfinishedWorkIds = withContext(Dispatchers.IO) {
             WorkManager.getInstance(applicationContext)
                 .getWorkInfosByTag("taskId=${task.taskId}").get()
@@ -188,7 +187,7 @@ open class TaskWorker(
                 Log.i(BDPlugin.TAG, "Skipping $attempt: finished")
                 // the slot the holding queue counted for this work, unless a cancel released it
                 if (!BDPlugin.slotReleasedRunIds.remove(runId)) {
-                    BDPlugin.holdingQueue?.taskFinished(task)
+                    BDPlugin.ensureHoldingQueue(applicationContext)?.taskFinished(task)
                 }
                 true
             }

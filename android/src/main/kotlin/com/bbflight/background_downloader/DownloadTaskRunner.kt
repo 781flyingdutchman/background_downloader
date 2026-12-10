@@ -395,7 +395,7 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
             processResumeData(
                 ResumeData(
                     task, tempFilePath, resumeStart, eTagHeader
-                ), prefs
+                ), prefs, context.appContext
             )
             return TaskStatus.paused
         }
@@ -622,12 +622,15 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
         // a Uri download has no temp file, and the temp file may have been deleted already
         val hasTempFile = tempFilePath.isNotEmpty() && File(tempFilePath).exists()
         if (hasTempFile && serverAcceptsRanges && bytesTotal + startByte > 1 shl 20) {
-            // if failure can be resumed, post resume data
-            processResumeData(
-                ResumeData(
-                    task, tempFilePath, bytesTotal + startByte, eTagHeader
-                ), prefs
+            val resumeData = ResumeData(
+                task, tempFilePath, bytesTotal + startByte, eTagHeader
             )
+            if (task.retriesRemaining > 0 && task.logicalParentId() == null) {
+                // Keep resume data internally for the upcoming native retry rather than posting to Dart
+                pendingRetryResumeData = resumeData
+            } else {
+                processResumeData(resumeData, prefs, context.appContext)
+            }
         } else {
             // if it cannot be resumed, delete the temp file
             deleteTempFile()

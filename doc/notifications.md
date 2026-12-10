@@ -65,6 +65,8 @@ await FileDownloader().enqueue(DownloadTask(
 
 All tasks in group `bunchOfFiles` will now use the notification group configuration with ID `myGroupNotification`. Any other task that uses a configuration with `groupNotificationId` set to 'myGroupNotification' will also be added to that group notification. Notification tap detection is not implemented for notification groups.
 
+__On Android__, the group's `{progress}` and progress bar count each finished task as whole and each running task as far as it got, so they move while the tasks run rather than only when one finishes. Progress alone updates the notification at most once per second, and only when it changes by a whole percent.
+
 __On iOS__: If your `running` group notification contains a dynamic item (such as `{numFinished}` in the example above) then a new notification will be issued every time the notification message changes (different from Android, where the existing notification is updated so does not trigger a new one).
 
 ## Tapping a notification

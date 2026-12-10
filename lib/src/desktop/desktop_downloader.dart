@@ -18,12 +18,26 @@ import '../base_downloader.dart';
 import '../chunk.dart';
 import '../exceptions.dart';
 import '../file_downloader.dart';
+import '../logical_task/logical_task_coordinator.dart';
+import '../logical_task/logical_task_models.dart';
 import '../models.dart';
 import '../task.dart';
 import '../utils.dart';
 import 'isolate.dart';
 
 const okResponses = [200, 201, 202, 203, 204, 205, 206];
+
+final class _DependentEntry(
+  final Task task,
+  final Set<String> remainingIds,
+  final TaskStatus? requiresStatus,
+  final DateTime createdAt, {
+  bool matchedAny = false,
+}) {
+  bool matchedAny = matchedAny;
+}
+
+enum _DependencyDecisionKind { startImmediately, wait, discard }
 
 /// Implementation of download functionality for desktop platforms
 ///
@@ -35,15 +49,33 @@ final class DesktopDownloader._internal() extends BaseDownloader {
   static const unlimited = 1 << 20;
   static var maxResponseBodyBytes = 10 * 1024 * 1024; // 10 MB default cap
   static var maxErrorBodyBytes = 256 * 1024; // 256 KB default error body cap
+  static const _recentCompletionWindow = Duration(seconds: 10);
+  static const _dependentExpirationWindow = Duration(hours: 24);
+  static const _purgeEveryNAccesses = 100;
+
   var maxConcurrent = 10;
   var maxConcurrentByHost = unlimited;
   var maxConcurrentByGroup = unlimited;
   static final DesktopDownloader _singleton = DesktopDownloader._internal();
   final _queue = PriorityQueue<Task>();
   final _running = Queue<Task>(); // subset that is running
+  final _scheduledTasks = <String, (Task, Timer)>{};
+  final _dependentTasks = <String, _DependentEntry>{};
+  final _recentCompletions = <String, (TaskStatus, DateTime, String)>{};
+  var _dependentStoreAccessCount = 0;
   final _resume = <Task>{};
+  final _subTaskResumeData = <String, ResumeData>{};
   final _isolateSendPorts =
       <Task, SendPort?>{}; // isolate SendPort for running task
+  late final LogicalTaskCoordinator _logicalTaskCoordinator =
+      LogicalTaskCoordinator(
+        enqueueSubTask: _enqueueSubTask,
+        pauseSubTask: pause,
+        cancelSubTasks: cancelPlatformTasksWithIds,
+        emitStatusUpdate: processStatusUpdate,
+        emitProgressUpdate: super.processProgressUpdate,
+        emitCanResume: setCanResume,
+      );
   static final Map<String, http.Client> _clientsCache = {};
   static final Map<String, http.Client> _rawClientsCache = {};
   static http.Client? _defaultClient;
@@ -58,7 +90,24 @@ final class DesktopDownloader._internal() extends BaseDownloader {
   factory() => _singleton;
 
   @override
-  Future<bool> enqueue(Task task) async {
+  Future<bool> registerLogicalTaskHandler({
+    required String protocol,
+    required LogicalTaskHandlerFactory factory,
+    bool registerPlugins = false,
+  }) async {
+    _logicalTaskCoordinator.registerHandler(protocol, factory);
+    return true;
+  }
+
+  @override
+  Future<void> unregisterLogicalTaskHandler(String protocol) async {
+    _logicalTaskCoordinator.unregisterHandler(protocol);
+  }
+
+  bool _validateTaskUrls(Task task) {
+    if (task is LogicalTask) {
+      return true;
+    }
     try {
       Uri.decodeFull(task.url);
       if (!isValidHttpUrl(task.url)) {
@@ -82,11 +131,361 @@ final class DesktopDownloader._internal() extends BaseDownloader {
       _log.fine('Invalid url for taskId ${task.taskId} error: $e');
       return false;
     }
-    await super.enqueue(task);
+    return true;
+  }
+
+  Future<bool> _enqueueSubTask(Task task, {ResumeData? resumeData}) async {
+    if (!_validateTaskUrls(task)) {
+      return false;
+    }
+    if (resumeData != null) {
+      _subTaskResumeData[task.taskId] = resumeData;
+      _resume.add(task);
+    }
     _queue.add(task);
-    processStatusUpdate(TaskStatusUpdate(task, TaskStatus.enqueued));
     _advanceQueue();
     return true;
+  }
+
+  @override
+  Future<bool> enqueue(Task task) async {
+    if (!_validateTaskUrls(task)) {
+      return false;
+    }
+    _scheduledTasks.remove(task.taskId)?.$2.cancel();
+    _dependentTasks.remove(task.taskId);
+    if (!_resume.contains(task)) {
+      final (decision, remainingIds, matchedAny) = _evaluateDependencies(task);
+      switch (decision) {
+        case _DependencyDecisionKind.discard:
+          return false;
+        case _DependencyDecisionKind.wait:
+          if (task is LogicalTask &&
+              !_logicalTaskCoordinator.hasHandler(task.protocol)) {
+            _log.warning(
+              'No LogicalTaskHandler registered for protocol "${task.protocol}" '
+              '(taskId: ${task.taskId})',
+            );
+            return false;
+          }
+          await super.enqueue(task);
+          _dependentTasks[task.taskId] = _DependentEntry(
+            task,
+            remainingIds,
+            task.options?.startAfterRequires,
+            DateTime.now().toUtc(),
+            matchedAny: matchedAny,
+          );
+          processStatusUpdate(TaskStatusUpdate(task, TaskStatus.enqueued));
+          return true;
+        case _DependencyDecisionKind.startImmediately:
+          break;
+      }
+    }
+    await super.enqueue(task);
+    return _enqueueReadyTask(task, skipEnqueuedStatusUpdate: false);
+  }
+
+  Future<bool> _enqueueReadyTask(
+    Task task, {
+    required bool skipEnqueuedStatusUpdate,
+  }) async {
+    final earliest = task.options?.earliestStartTime;
+    final delay = earliest?.difference(DateTime.now().toUtc());
+    if (task is LogicalTask) {
+      if (delay != null && delay > Duration.zero) {
+        if (!_logicalTaskCoordinator.hasHandler(task.protocol)) {
+          _log.warning(
+            'No LogicalTaskHandler registered for protocol "${task.protocol}" '
+            '(taskId: ${task.taskId})',
+          );
+          return false;
+        }
+        _scheduleTask(
+          task,
+          delay,
+          skipEnqueuedStatusUpdate: skipEnqueuedStatusUpdate,
+        );
+        return true;
+      }
+      final enqueued = await _logicalTaskCoordinator.enqueue(
+        task,
+        skipEnqueuedStatusUpdate: skipEnqueuedStatusUpdate,
+      );
+      if (!enqueued) {
+        clearCanResumeTask(task);
+      }
+      return enqueued;
+    }
+    if (!_resume.contains(task) && delay != null && delay > Duration.zero) {
+      if (task is ParallelDownloadTask) {
+        _log.warning(
+          'earliestStartTime is not supported for ParallelDownloadTask '
+          '${task.taskId}; starting immediately',
+        );
+      } else {
+        _scheduleTask(
+          task,
+          delay,
+          skipEnqueuedStatusUpdate: skipEnqueuedStatusUpdate,
+        );
+        return true;
+      }
+    }
+    for (final existing
+        in _queue.unorderedElements
+            .where((e) => e.taskId == task.taskId)
+            .toList()) {
+      _queue.remove(existing);
+    }
+    _queue.add(task);
+    if (!skipEnqueuedStatusUpdate) {
+      processStatusUpdate(TaskStatusUpdate(task, TaskStatus.enqueued));
+    }
+    _advanceQueue();
+    return true;
+  }
+
+  void _scheduleTask(
+    Task task,
+    Duration delay, {
+    bool skipEnqueuedStatusUpdate = false,
+  }) {
+    if (!skipEnqueuedStatusUpdate) {
+      processStatusUpdate(TaskStatusUpdate(task, TaskStatus.enqueued));
+    }
+    final timer = Timer(
+      delay,
+      () => unawaited(_fireScheduledTask(task.taskId)),
+    );
+    _scheduledTasks[task.taskId] = (task, timer);
+  }
+
+  /// Exposed for testing the modulo-100 24-hour purge counter behavior.
+  @visibleForTesting
+  int get dependentStoreAccessCountForTesting => _dependentStoreAccessCount;
+
+  /// Purges dependent tasks older than 24 hours relative to [now] (for testing).
+  @visibleForTesting
+  void purgeExpiredDependentTasksForTesting({DateTime? now}) {
+    _maybePurgeExpiredDependents(now);
+  }
+
+  /// Resets in-memory dependency and recent-completion state (for testing).
+  @visibleForTesting
+  void resetDependentStateForTesting() {
+    _dependentTasks.clear();
+    _recentCompletions.clear();
+    _dependentStoreAccessCount = 0;
+  }
+
+  void _maybePurgeExpiredDependents([DateTime? now]) {
+    _dependentStoreAccessCount += 1;
+    if (_dependentStoreAccessCount % _purgeEveryNAccesses != 0) {
+      return;
+    }
+    _purgeExpiredDependents(now ?? DateTime.now().toUtc());
+  }
+
+  void _purgeExpiredDependents(DateTime now) {
+    final expired = _dependentTasks.values
+        .where(
+          (entry) =>
+              now.difference(entry.createdAt) >= _dependentExpirationWindow,
+        )
+        .toList(growable: false);
+    for (final entry in expired) {
+      _dependentTasks.remove(entry.task.taskId);
+    }
+    for (final entry in expired) {
+      processStatusUpdate(TaskStatusUpdate(entry.task, TaskStatus.canceled));
+    }
+  }
+
+  bool _isTaskActive(String taskId) =>
+      _logicalTaskCoordinator.hasTask(taskId) ||
+      _dependentTasks.containsKey(taskId) ||
+      _scheduledTasks.containsKey(taskId) ||
+      tasksWaitingToRetry.any((t) => t.taskId == taskId) ||
+      _queue.unorderedElements.any((t) => t.taskId == taskId) ||
+      _running.any((t) => t.taskId == taskId);
+
+  bool _hasDependencyCycle(String taskId, List<String> dependencyIds) {
+    final visited = <String>{};
+    final stack = List<String>.from(dependencyIds);
+    while (stack.isNotEmpty) {
+      final current = stack.removeLast();
+      if (current == taskId) {
+        return true;
+      }
+      if (!visited.add(current)) {
+        continue;
+      }
+      final entry = _dependentTasks[current];
+      if (entry != null) {
+        stack.addAll(entry.remainingIds);
+      }
+    }
+    return false;
+  }
+
+  bool _isAnyMatchMode(TaskStatus? requiresStatus) =>
+      requiresStatus != null && requiresStatus != TaskStatus.complete;
+
+  (_DependencyDecisionKind, Set<String>, bool) _evaluateDependencies(
+    Task task,
+  ) {
+    final now = DateTime.now().toUtc();
+    _maybePurgeExpiredDependents(now);
+    final deps = task.options?.startAfterTaskIds;
+    if (deps == null || deps.isEmpty) {
+      return (_DependencyDecisionKind.startImmediately, const {}, false);
+    }
+    final requiresStatus = task.options?.startAfterRequires;
+    if (requiresStatus != null && !requiresStatus.isFinalState) {
+      return (_DependencyDecisionKind.discard, const {}, false);
+    }
+    if (_hasDependencyCycle(task.taskId, deps)) {
+      _log.info('Dependency cycle detected for taskId ${task.taskId}');
+      return (_DependencyDecisionKind.discard, const {}, false);
+    }
+    final anyMatchMode = _isAnyMatchMode(requiresStatus);
+    var matchedAny = false;
+    final remaining = <String>{};
+    for (final depId in deps) {
+      if (_isTaskActive(depId)) {
+        remaining.add(depId);
+        continue;
+      }
+      final recent = _recentCompletions[depId];
+      if (recent != null) {
+        if (now.difference(recent.$2) > _recentCompletionWindow) {
+          _recentCompletions.remove(depId);
+          return (_DependencyDecisionKind.discard, const {}, false);
+        }
+        if (anyMatchMode) {
+          if (recent.$1 == requiresStatus) {
+            matchedAny = true;
+          }
+        } else if (requiresStatus != null && recent.$1 != requiresStatus) {
+          return (_DependencyDecisionKind.discard, const {}, false);
+        }
+        continue;
+      }
+      return (_DependencyDecisionKind.discard, const {}, false);
+    }
+    if (remaining.isEmpty) {
+      if (anyMatchMode && !matchedAny) {
+        return (_DependencyDecisionKind.discard, const {}, false);
+      }
+      return (_DependencyDecisionKind.startImmediately, const {}, matchedAny);
+    }
+    return (_DependencyDecisionKind.wait, remaining, matchedAny);
+  }
+
+  void _onTaskFinalStatus(
+    String taskId,
+    TaskStatus status, {
+    required String group,
+  }) {
+    if (!status.isFinalState) {
+      return;
+    }
+    final now = DateTime.now().toUtc();
+    _recentCompletions[taskId] = (status, now, group);
+    _recentCompletions.removeWhere(
+      (_, entry) => now.difference(entry.$2) > _recentCompletionWindow,
+    );
+    _maybePurgeExpiredDependents(now);
+
+    final toCancel = <Task>[];
+    final toLaunch = <Task>[];
+    final currentEntries = _dependentTasks.values.toList(growable: false);
+    for (final entry in currentEntries) {
+      if (!entry.remainingIds.contains(taskId)) {
+        continue;
+      }
+      if (_isAnyMatchMode(entry.requiresStatus)) {
+        if (entry.requiresStatus == status) {
+          entry.matchedAny = true;
+        }
+        entry.remainingIds.remove(taskId);
+        if (entry.remainingIds.isEmpty) {
+          _dependentTasks.remove(entry.task.taskId);
+          if (entry.matchedAny) {
+            toLaunch.add(entry.task);
+          } else {
+            toCancel.add(entry.task);
+          }
+        }
+        continue;
+      }
+      if (entry.requiresStatus != null && entry.requiresStatus != status) {
+        _dependentTasks.remove(entry.task.taskId);
+        toCancel.add(entry.task);
+        continue;
+      }
+      entry.remainingIds.remove(taskId);
+      if (entry.remainingIds.isEmpty) {
+        _dependentTasks.remove(entry.task.taskId);
+        toLaunch.add(entry.task);
+      }
+    }
+    for (final canceledTask in toCancel) {
+      processStatusUpdate(TaskStatusUpdate(canceledTask, TaskStatus.canceled));
+    }
+    for (final readyTask in toLaunch) {
+      unawaited(
+        _enqueueReadyTask(readyTask, skipEnqueuedStatusUpdate: true).then((ok) {
+          if (!ok) {
+            processStatusUpdate(
+              TaskStatusUpdate(
+                readyTask,
+                TaskStatus.failed,
+                TaskException(
+                  'Could not start dependent taskId ${readyTask.taskId}',
+                ),
+              ),
+            );
+          }
+        }),
+      );
+    }
+  }
+
+  Future<void> _fireScheduledTask(String taskId) async {
+    final entry = _scheduledTasks.remove(taskId);
+    if (entry == null) {
+      return;
+    }
+    final task = entry.$1;
+    if (task is LogicalTask) {
+      final ok = await _logicalTaskCoordinator.enqueue(
+        task,
+        skipEnqueuedStatusUpdate: true,
+      );
+      if (!ok) {
+        clearCanResumeTask(task);
+        processStatusUpdate(
+          TaskStatusUpdate(
+            task,
+            TaskStatus.failed,
+            TaskException(
+              'Could not start scheduled LogicalTask ${task.taskId}',
+            ),
+          ),
+        );
+      }
+      return;
+    }
+    for (final existing
+        in _queue.unorderedElements
+            .where((e) => e.taskId == task.taskId)
+            .toList()) {
+      _queue.remove(existing);
+    }
+    _queue.add(task);
+    _advanceQueue();
   }
 
   @override
@@ -186,11 +585,15 @@ final class DesktopDownloader._internal() extends BaseDownloader {
       }
     }
 
-    final resumeData = await getResumeData(task.taskId);
-    if (resumeData != null) {
+    final subTaskResumeData = _subTaskResumeData.remove(task.taskId);
+    final resumeData = subTaskResumeData ?? await getResumeData(task.taskId);
+    if (subTaskResumeData == null && resumeData != null) {
       await removeResumeData(task.taskId);
     }
-    final isResume = _resume.remove(task) && resumeData != null;
+    final isResume =
+        _resume.remove(task) &&
+        resumeData != null &&
+        resumeData.data.isNotEmpty;
     // spawn an isolate to do the task
     final receivePort = ReceivePort();
     final errorPort = ReceivePort();
@@ -310,7 +713,9 @@ final class DesktopDownloader._internal() extends BaseDownloader {
             }
 
           case ('taskCanResume', final bool taskCanResume):
-            setCanResume(task, taskCanResume);
+            if (task.options?.subTaskOptions == null) {
+              setCanResume(task, taskCanResume);
+            }
 
           case (
             'resumeData',
@@ -318,12 +723,15 @@ final class DesktopDownloader._internal() extends BaseDownloader {
             final int requiredStartByte,
             final String? eTag,
           ):
-            try {
-              await setResumeData(
-                ResumeData(task, data, requiredStartByte, eTag),
-              );
-            } catch (e) {
-              _log.warning('Failed to store resume data: $e');
+            final resumeData = ResumeData(task, data, requiredStartByte, eTag);
+            if (task.options?.subTaskOptions != null) {
+              await _logicalTaskCoordinator.handleSubTaskResumeData(resumeData);
+            } else {
+              try {
+                await setResumeData(resumeData);
+              } catch (e) {
+                _log.warning('Failed to store resume data: $e');
+              }
             }
 
           // from [ParallelDownloadTask]
@@ -374,9 +782,25 @@ final class DesktopDownloader._internal() extends BaseDownloader {
 
   @override
   void processStatusUpdate(TaskStatusUpdate update) {
+    if (update.task.options?.subTaskOptions != null) {
+      unawaited(_logicalTaskCoordinator.handleSubTaskStatusUpdate(update));
+      return;
+    }
     // Regular update if task's group is not chunkGroup
     if (update.task.group != FileDownloader.chunkGroup) {
-      return super.processStatusUpdate(update);
+      final willRetry =
+          !handlesRetriesNatively &&
+          update.status == TaskStatus.failed &&
+          update.task.retriesRemaining > 0;
+      super.processStatusUpdate(update);
+      if (update.status.isFinalState && !willRetry) {
+        _onTaskFinalStatus(
+          update.task.taskId,
+          update.status,
+          group: update.task.group,
+        );
+      }
+      return;
     }
     // If chunkGroup, send update to task's parent isolate.
     // The task's metadata contains taskId of parent
@@ -385,6 +809,9 @@ final class DesktopDownloader._internal() extends BaseDownloader {
 
   @override
   void processProgressUpdate(TaskProgressUpdate update) {
+    if (_logicalTaskCoordinator.handleSubTaskProgressUpdate(update)) {
+      return;
+    }
     // Regular update if task's group is not chunkGroup
     if (update.task.group != FileDownloader.chunkGroup) {
       return super.processProgressUpdate(update);
@@ -405,18 +832,46 @@ final class DesktopDownloader._internal() extends BaseDownloader {
 
   @override
   Future<int> reset(String group) async {
+    final dependentEntries = _dependentTasks.values
+        .where(
+          (entry) =>
+              entry.task.group == group &&
+              entry.task.options?.subTaskOptions == null,
+        )
+        .toList(growable: false);
+    for (final entry in dependentEntries) {
+      _dependentTasks.remove(entry.task.taskId);
+    }
+    for (final entry in dependentEntries) {
+      processStatusUpdate(TaskStatusUpdate(entry.task, TaskStatus.canceled));
+    }
     final retryAndPausedTaskCount = await super.reset(group);
+    final logicalCount = await _logicalTaskCoordinator.reset(group);
+    final scheduledIds = _scheduledTasks.values
+        .map((entry) => entry.$1)
+        .where(
+          (task) => task.group == group && task.options?.subTaskOptions == null,
+        )
+        .map((task) => task.taskId);
     final inQueueIds = _queue.unorderedElements
-        .where((task) => task.group == group)
+        .where(
+          (task) => task.group == group && task.options?.subTaskOptions == null,
+        )
         .map((task) => task.taskId);
     final runningIds = _running
-        .where((task) => task.group == group)
+        .where(
+          (task) => task.group == group && task.options?.subTaskOptions == null,
+        )
         .map((task) => task.taskId);
-    final taskIds = [...inQueueIds, ...runningIds];
+    final taskIds = [...scheduledIds, ...inQueueIds, ...runningIds];
     if (taskIds.isNotEmpty) {
       await cancelTasksWithIds(taskIds);
     }
-    return retryAndPausedTaskCount + taskIds.length;
+    _recentCompletions.removeWhere((_, entry) => entry.$3 == group);
+    return dependentEntries.length +
+        retryAndPausedTaskCount +
+        logicalCount +
+        taskIds.length;
   }
 
   @override
@@ -425,19 +880,61 @@ final class DesktopDownloader._internal() extends BaseDownloader {
     bool includeTasksWaitingToRetry,
     allGroups,
   ) async {
+    _maybePurgeExpiredDependents();
     final retryAndPausedTasks = await super.allTasks(
       group,
       includeTasksWaitingToRetry,
       allGroups,
     );
-    if (allGroups) {
-      return [...retryAndPausedTasks, ..._queue.unorderedElements, ..._running];
-    }
-    final inQueue = _queue.unorderedElements.where(
-      (task) => task.group == group,
+    final logicalTasks = _logicalTaskCoordinator.allTasks(
+      group: allGroups ? null : group,
     );
-    final running = _running.where((task) => task.group == group);
-    return [...retryAndPausedTasks, ...inQueue, ...running];
+    final logicalIds = logicalTasks.map((t) => t.taskId).toSet();
+    final filteredSuperTasks = retryAndPausedTasks.where(
+      (task) =>
+          task.options?.subTaskOptions == null &&
+          !logicalIds.contains(task.taskId),
+    );
+    if (allGroups) {
+      return [
+        ...filteredSuperTasks,
+        ...logicalTasks,
+        ..._dependentTasks.values
+            .map((entry) => entry.task)
+            .where((task) => task.options?.subTaskOptions == null),
+        ..._scheduledTasks.values
+            .map((entry) => entry.$1)
+            .where((task) => task.options?.subTaskOptions == null),
+        ..._queue.unorderedElements.where(
+          (task) => task.options?.subTaskOptions == null,
+        ),
+        ..._running.where((task) => task.options?.subTaskOptions == null),
+      ];
+    }
+    final dependent = _dependentTasks.values
+        .map((entry) => entry.task)
+        .where(
+          (task) => task.group == group && task.options?.subTaskOptions == null,
+        );
+    final scheduled = _scheduledTasks.values
+        .map((entry) => entry.$1)
+        .where(
+          (task) => task.group == group && task.options?.subTaskOptions == null,
+        );
+    final inQueue = _queue.unorderedElements.where(
+      (task) => task.group == group && task.options?.subTaskOptions == null,
+    );
+    final running = _running.where(
+      (task) => task.group == group && task.options?.subTaskOptions == null,
+    );
+    return [
+      ...filteredSuperTasks,
+      ...logicalTasks,
+      ...dependent,
+      ...scheduled,
+      ...inQueue,
+      ...running,
+    ];
   }
 
   /// Cancels ongoing platform tasks whose taskId is in the list provided
@@ -445,14 +942,49 @@ final class DesktopDownloader._internal() extends BaseDownloader {
   /// Returns true if all cancellations were successful
   @override
   Future<bool> cancelPlatformTasksWithIds(List<String> taskIds) async {
+    final remainingTaskIds = <String>[];
+    for (final id in taskIds) {
+      final depEntry = _dependentTasks.remove(id);
+      if (depEntry != null) {
+        processStatusUpdate(
+          TaskStatusUpdate(depEntry.task, TaskStatus.canceled),
+        );
+      } else {
+        remainingTaskIds.add(id);
+      }
+    }
+    final logicalIds = remainingTaskIds
+        .where(_logicalTaskCoordinator.hasTask)
+        .toList(growable: false);
+    final regularIds = remainingTaskIds
+        .where((id) => !_logicalTaskCoordinator.hasTask(id))
+        .toList(growable: false);
+    var allCanceled = true;
+    for (final id in logicalIds) {
+      if (!await _logicalTaskCoordinator.cancel(id)) {
+        allCanceled = false;
+      }
+    }
+    if (regularIds.isEmpty) {
+      return allCanceled;
+    }
+    for (final id in regularIds) {
+      final scheduled = _scheduledTasks.remove(id);
+      if (scheduled != null) {
+        scheduled.$2.cancel();
+        processStatusUpdate(
+          TaskStatusUpdate(scheduled.$1, TaskStatus.canceled),
+        );
+      }
+    }
     final inQueue = _queue.unorderedElements
-        .where((task) => taskIds.contains(task.taskId))
+        .where((task) => regularIds.contains(task.taskId))
         .toList(growable: false);
     for (final task in inQueue) {
       processStatusUpdate(TaskStatusUpdate(task, TaskStatus.canceled));
       _remove(task);
     }
-    final running = _running.where((task) => taskIds.contains(task.taskId));
+    final running = _running.where((task) => regularIds.contains(task.taskId));
     for (final task in running) {
       final sendPort = _isolateSendPorts[task];
       if (sendPort != null) {
@@ -464,21 +996,44 @@ final class DesktopDownloader._internal() extends BaseDownloader {
         _isolateSendPorts[task] = null;
       }
     }
-    return true;
+    return allCanceled;
   }
 
   @override
   Future<Task?> taskForId(String taskId) async {
+    _maybePurgeExpiredDependents();
+    final dependentTask = _dependentTasks[taskId]?.task;
+    if (dependentTask != null &&
+        dependentTask.options?.subTaskOptions == null) {
+      return dependentTask;
+    }
+    final logicalTask = _logicalTaskCoordinator.taskForId(taskId);
+    if (logicalTask != null) {
+      return logicalTask;
+    }
+    final scheduledTask = _scheduledTasks[taskId]?.$1;
+    if (scheduledTask != null &&
+        scheduledTask.options?.subTaskOptions == null) {
+      return scheduledTask;
+    }
     final task = await super.taskForId(taskId);
-    if (task != null) {
+    if (task != null && task.options?.subTaskOptions == null) {
       return task;
     }
     try {
-      return _running.where((task) => task.taskId == taskId).first;
+      return _running
+          .where(
+            (task) =>
+                task.taskId == taskId && task.options?.subTaskOptions == null,
+          )
+          .first;
     } on StateError {
       try {
         return _queue.unorderedElements
-            .where((task) => task.taskId == taskId)
+            .where(
+              (task) =>
+                  task.taskId == taskId && task.options?.subTaskOptions == null,
+            )
             .first;
       } on StateError {
         return null;
@@ -488,10 +1043,53 @@ final class DesktopDownloader._internal() extends BaseDownloader {
 
   @override
   Future<bool> pause(Task task) async {
+    final dependentEntry = _dependentTasks[task.taskId];
+    if (dependentEntry != null) {
+      final depTask = dependentEntry.task;
+      if (depTask is DownloadTask &&
+          depTask.allowPause &&
+          depTask.post == null) {
+        _dependentTasks.remove(task.taskId);
+        await setResumeData(ResumeData(depTask, ''));
+        processStatusUpdate(TaskStatusUpdate(depTask, TaskStatus.paused));
+        return true;
+      }
+      return false;
+    }
+    if (task is LogicalTask) {
+      if (_scheduledTasks.containsKey(task.taskId)) {
+        return false;
+      }
+      return _logicalTaskCoordinator.pause(task.taskId);
+    }
+    final scheduledEntry = _scheduledTasks[task.taskId];
+    if (scheduledEntry != null) {
+      final scheduledTask = scheduledEntry.$1;
+      if (scheduledTask is DownloadTask &&
+          scheduledTask.allowPause &&
+          scheduledTask.post == null) {
+        _scheduledTasks.remove(task.taskId)?.$2.cancel();
+        await setResumeData(ResumeData(scheduledTask, ''));
+        processStatusUpdate(TaskStatusUpdate(scheduledTask, TaskStatus.paused));
+        return true;
+      }
+      return false;
+    }
     final sendPort = _isolateSendPorts[task];
     if (sendPort != null) {
       sendPort.send('pause');
       return true;
+    }
+    if (task is DownloadTask && task.allowPause && task.post == null) {
+      final queued = _queue.unorderedElements
+          .where((e) => e.taskId == task.taskId)
+          .firstOrNull;
+      if (queued != null && _queue.remove(queued)) {
+        _resume.remove(queued);
+        await setResumeData(ResumeData(queued, ''));
+        processStatusUpdate(TaskStatusUpdate(queued, TaskStatus.paused));
+        return true;
+      }
     }
     return false;
   }
@@ -510,6 +1108,9 @@ final class DesktopDownloader._internal() extends BaseDownloader {
               (awaitTask) => awaitTask.taskId == task.taskId,
             )
           : task;
+      if (task is LogicalTask) {
+        return _logicalTaskCoordinator.resume(task);
+      }
       _resume.add(task);
       return enqueue(task);
     }
@@ -805,12 +1406,14 @@ final class DesktopDownloader._internal() extends BaseDownloader {
         maxConcurrent = maxConcurrentParam ?? 10;
         maxConcurrentByHost = maxConcurrentByHostParam ?? unlimited;
         maxConcurrentByGroup = maxConcurrentByGroupParam ?? unlimited;
+        _advanceQueue();
 
       case (Config.holdingQueue, Config.never):
       case (Config.holdingQueue, false):
         maxConcurrent = unlimited;
         maxConcurrentByHost = unlimited;
         maxConcurrentByGroup = unlimited;
+        _advanceQueue();
 
       case (Config.skipExistingFiles, final int value):
         _skipExistingFiles = value;
@@ -1063,9 +1666,11 @@ final class DesktopDownloader._internal() extends BaseDownloader {
   @override
   void destroy() {
     super.destroy();
+    _logicalTaskCoordinator.clear();
     _queue.clear();
     _running.clear();
     _isolateSendPorts.clear();
+    _subTaskResumeData.clear();
   }
 
   /// Remove all references to [task]

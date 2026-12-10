@@ -35,7 +35,10 @@ let package = Package(
             resources: [
                 .process("PrivacyInfo.xcprivacy"),
             ],
-            swiftSettings: swiftSettings.isEmpty ? nil : swiftSettings
+            swiftSettings: swiftSettings.isEmpty ? nil : swiftSettings,
+            linkerSettings: [
+                .linkedLibrary("sqlite3")
+            ]
         )
     ]
 )

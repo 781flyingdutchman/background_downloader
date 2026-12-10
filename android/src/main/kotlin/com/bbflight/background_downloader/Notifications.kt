@@ -94,7 +94,25 @@ class GroupNotification(
     val name: String,
     val notificationConfig: NotificationConfig
 ) {
+    companion object {
+        /** Minimum time between notification updates caused by progress alone */
+        const val PROGRESS_UPDATE_INTERVAL_MS = 1000L
+    }
+
     private var notifications = ConcurrentHashMap<Task, NotificationType>()
+
+    /** Progress (0 to 1) of running tasks, by taskId */
+    private val taskProgress = ConcurrentHashMap<String, Double>()
+
+    /** True if the notification shows progress, so progress updates are worth posting */
+    private val showsProgress = notificationConfig.running != null && (
+        notificationConfig.progressBar ||
+            notificationConfig.running.title.contains("{progress}", ignoreCase = true) ||
+            notificationConfig.running.body.contains("{progress}", ignoreCase = true)
+        )
+
+    private var shownProgressPercent = -1
+    private var shownProgressTime = 0L
 
     /** NotificationId derived from group name */
     val notificationId get() = "groupNotification$name".hashCode()
@@ -102,11 +120,17 @@ class GroupNotification(
     /** Total number of notifications in this group */
     val numTotal get() = notifications.size
 
-    /** Progress expressed as [numFinished]/[numTotal], except
-     * return 2.0 if numTotal is 0, to suggest that progress
-     * is undetermined
+    /** Progress of the group, from 0 to 1: a finished task counts whole and a
+     * running task as far as it got, so progress moves while tasks run rather
+     * than only when one finishes.
+     * Returns 2.0 if numTotal is 0, to suggest that progress is undetermined
      */
-    val progress get() = if (numTotal == 0) 2.0 else numFinished.toDouble() / numTotal.toDouble()
+    val progress get() = if (numTotal == 0) 2.0 else (numFinished + runningProgress) / numTotal.toDouble()
+
+    private val runningProgress
+        get() = notifications.entries.sumOf { (task, notificationType) ->
+            if (notificationType == NotificationType.running) taskProgress[task.taskId] ?: 0.0 else 0.0
+        }
 
     /** Number of "finished" notifications in this group.
      *
@@ -154,7 +178,30 @@ class GroupNotification(
         }
         val priorState = groupState
         notifications[task] = notificationType
+        taskProgress.remove(task.taskId)
         return priorState != groupState
+    }
+
+    /** Record the [progress] (0 to 1) of running [task], and return True if the
+     * notification should show it: it shows progress, the group's progress moved
+     * to another whole percentage, and the progress was last shown at least
+     * [PROGRESS_UPDATE_INTERVAL_MS] before [now]
+     *
+     * Must be synchronized to avoid concurrent modification
+     */
+    fun updateProgress(task: Task, progress: Double, now: Long): Boolean {
+        if (!showsProgress || notifications[task] != NotificationType.running) {
+            return false
+        }
+        taskProgress[task.taskId] = progress.coerceIn(0.0, 1.0)
+        return now - shownProgressTime >= PROGRESS_UPDATE_INTERVAL_MS &&
+                (this.progress * 100).roundToInt() != shownProgressPercent
+    }
+
+    /** Record that the notification now shows [progress], at time [now] */
+    fun progressShown(progress: Double, now: Long) {
+        shownProgressPercent = (progress * 100).roundToInt()
+        shownProgressTime = now
     }
 }
 
@@ -248,7 +295,11 @@ class NotificationReceiver : BroadcastReceiver() {
                 val taskJsonString = bundle.getString(keyTask)
                 if (taskJsonString != null) {
                     val task = bdJson.decodeFromString<Task>(taskJsonString)
-                    BDPlugin.cancelInactiveTask(context, task)
+                    if (task.isLogicalTask() || LogicalTaskManager.hasTask(context, task.taskId)) {
+                        LogicalTaskManager.cancel(context, task.taskId)
+                    } else {
+                        BDPlugin.cancelInactiveTask(context, task)
+                    }
                     with(NotificationManagerCompat.from(context)) {
                         cancel(task.taskId.hashCode())
                     }
@@ -258,15 +309,29 @@ class NotificationReceiver : BroadcastReceiver() {
             }
 
             actionPause -> {
-                BDPlugin.pauseTaskWithId(taskId)
+                if (LogicalTaskManager.hasTask(context, taskId)) {
+                    LogicalTaskManager.pause(context, taskId)
+                } else {
+                    BDPlugin.pauseTaskWithId(taskId)
+                }
             }
 
             actionResume -> {
+                val taskJsonString = bundle.getString(keyTask)
+                val notificationConfigJsonString = bundle.getString(keyNotificationConfig)
+                if (taskJsonString != null) {
+                    val parsedTask = try {
+                        bdJson.decodeFromString<Task>(taskJsonString)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (parsedTask != null && (parsedTask.isLogicalTask() || LogicalTaskManager.hasTask(context, taskId))) {
+                        LogicalTaskManager.resume(context, parsedTask, notificationConfigJsonString)
+                        return
+                    }
+                }
                 val resumeData = BDPlugin.localResumeData[taskId]
                 if (resumeData != null) {
-                    val notificationConfigJsonString = bundle.getString(
-                        keyNotificationConfig
-                    )
                     if (notificationConfigJsonString != null) {
                         try {
                             attemptResume(
@@ -362,7 +427,7 @@ class NotificationReceiver : BroadcastReceiver() {
             )
         ) {
             Log.i(TAG, "Could not enqueue taskId $taskId to resume")
-            BDPlugin.holdingQueue?.taskFinished(resumeData.task)
+            BDPlugin.ensureHoldingQueue(context)?.taskFinished(resumeData.task)
         } else {
             Log.i(TAG, "Resumed taskId $taskId from notification")
         }
@@ -539,8 +604,11 @@ object NotificationService {
         val groupNotificationId = notificationConfig.groupNotificationId
         if (groupNotificationId.isNotEmpty()) {
             if (progress == 2.0 && timeRemaining == -1000L) {
-                // filter out progress updates, as they are irrelevant for group notifications
                 updateGroupNotification(taskWorker, groupNotificationId, notificationType)
+            } else if (notificationType == NotificationType.running && progress in 0.0..1.0) {
+                updateGroupNotification(
+                    taskWorker, groupNotificationId, notificationType, taskProgress = progress
+                )
             }
             return
         }
@@ -566,7 +634,7 @@ object NotificationService {
             createNotificationChannel(taskWorker.appContext)
         }
         val iconDrawable = when (notificationType) {
-            NotificationType.running -> if (taskWorker.task.isDownloadTask()) R.drawable.outline_file_download_24 else R.drawable.outline_file_upload_24
+            NotificationType.running -> if (taskWorker.task.isDownloadTask() || taskWorker.task.isLogicalTask()) R.drawable.outline_file_download_24 else R.drawable.outline_file_upload_24
             NotificationType.complete -> R.drawable.outline_download_done_24
             NotificationType.error -> R.drawable.outline_error_outline_24
             NotificationType.paused -> R.drawable.outline_pause_24
@@ -653,16 +721,28 @@ object NotificationService {
      *
      * A group notification aggregates the state of all tasks in a group and
      * presents a notification based on that value
+     *
+     * With [taskProgress], this is a progress update of a running task, which only
+     * refreshes the progress an existing group notification shows, at a limited rate
      */
     private suspend fun updateGroupNotification(
-        taskWorker: TaskJobContext, groupNotificationId: String, notificationType: NotificationType
+        taskWorker: TaskJobContext,
+        groupNotificationId: String,
+        notificationType: NotificationType,
+        taskProgress: Double? = null
     ) {
         mutex.withLock {
             val groupNotification =
-                groupNotifications[groupNotificationId] ?: GroupNotification(
+                groupNotifications[groupNotificationId] ?: if (taskProgress != null) return else GroupNotification(
                     groupNotificationId, taskWorker.notificationConfig!!
                 )
-            val stateChange = groupNotification.update(taskWorker.task, notificationType)
+            val stateChange = if (taskProgress != null) {
+                if (!groupNotification.updateProgress(
+                        taskWorker.task, taskProgress, System.currentTimeMillis()
+                    )
+                ) return
+                true
+            } else groupNotification.update(taskWorker.task, notificationType)
             groupNotifications[groupNotificationId] = groupNotification
             if (stateChange || taskWorker.runInForeground) {
                 // need to update the group notification
@@ -694,6 +774,9 @@ object NotificationService {
                     }
                     // title and body interpolation of tokens
                     val progress = groupNotification.progress
+                    if (!isFinished) {
+                        groupNotification.progressShown(progress, System.currentTimeMillis())
+                    }
                     val numTotal = groupNotification.numTotal
                     val numFinished = groupNotification.numFinished
                     val numFailed = groupNotification.numFailed
@@ -1393,22 +1476,25 @@ internal interface TapBackingStore {
     fun size(): Int
 }
 
-internal class SharedPreferencesTapBackingStore(
-    private val prefs: SharedPreferences
+internal class SqliteTapBackingStore(
+    private val store: KeyValueStore
 ) : TapBackingStore {
-    override fun get(key: String): String? = prefs.getString(key, null)
+    override fun get(key: String): String? =
+        store.get(NativeStoreNamespaces.NOTIFICATION_TAPS, key)
 
     override fun put(key: String, value: String) {
-        prefs.edit { putString(key, value) }
+        store.put(NativeStoreNamespaces.NOTIFICATION_TAPS, key, value)
     }
 
     override fun remove(key: String) {
-        prefs.edit { remove(key) }
+        store.delete(NativeStoreNamespaces.NOTIFICATION_TAPS, key)
     }
 
-    override fun getAllKeys(): Set<String> = prefs.all.keys.toSet()
+    override fun getAllKeys(): Set<String> =
+        store.keys(NativeStoreNamespaces.NOTIFICATION_TAPS)
 
-    override fun size(): Int = prefs.all.size
+    override fun size(): Int =
+        store.count(NativeStoreNamespaces.NOTIFICATION_TAPS)
 }
 
 /**
@@ -1565,17 +1651,13 @@ internal class NotificationTapStoreEngine(
 }
 
 internal object NotificationTapStore {
-    private const val PREFS_NAME = "com.bbflight.background_downloader.notification_taps"
-
     @Volatile
     private var engine: NotificationTapStoreEngine? = null
 
     private fun getEngine(context: Context): NotificationTapStoreEngine {
         return engine ?: synchronized(this) {
             engine ?: NotificationTapStoreEngine(
-                SharedPreferencesTapBackingStore(
-                    context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                )
+                SqliteTapBackingStore(NativeStore.getInstance(context))
             ).also { engine = it }
         }
     }

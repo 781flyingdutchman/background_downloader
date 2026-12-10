@@ -134,7 +134,13 @@ class Auth {
     OnAuthCallback? onAuth,
   }) : _onAuthRawHandle = onAuth != null
            ? PluginUtilities.getCallbackHandle(onAuth)?.toRawHandle()
-           : null;
+           : null {
+    assert(onAuth == null || _onAuthRawHandle != null, _notTopLevel('onAuth'));
+  }
+
+  static String _notTopLevel(String callbackName) =>
+      '$callbackName callback must be a top level or static function, '
+      'and marked with @pragma("vm:entry-point")';
 
   /// Convert the Auth instance to JSON
   Map<String, dynamic> toJson() => {
@@ -173,18 +179,24 @@ class Auth {
           : const {},
       _onAuthRawHandle = json['onAuthRawHandle'] as int?;
 
+  /// True if [Auth] has a registered [OnAuthCallback] handle
+  bool get hasOnAuthCallback => _onAuthRawHandle != null;
+
   /// Returns the [OnAuthCallback] registered with this [Auth], or null
   OnAuthCallback? get onAuthCallback => _onAuthRawHandle != null
       ? PluginUtilities.getCallbackFromHandle(
           CallbackHandle.fromRawHandle(_onAuthRawHandle!),
-        ) as OnAuthCallback
+        ) as OnAuthCallback?
       : null;
 
   /// Set the [OnAuthCallback]
-  set onAuthCallback(OnAuthCallback? onAuth) =>
-      _onAuthRawHandle = onAuth != null
-      ? PluginUtilities.getCallbackHandle(onAuth)?.toRawHandle()
-      : null;
+  set onAuthCallback(OnAuthCallback? onAuth) {
+    final handle = onAuth != null
+        ? PluginUtilities.getCallbackHandle(onAuth)?.toRawHandle()
+        : null;
+    assert(onAuth == null || handle != null, _notTopLevel('onAuth'));
+    _onAuthRawHandle = handle;
+  }
 
   /// Returns the Uri for accessing the resource
   ///

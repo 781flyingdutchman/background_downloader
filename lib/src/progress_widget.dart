@@ -248,7 +248,7 @@ class const _DownloadProgressItem(
               ),
             ),
             if (showPauseButton &&
-                currentTask is DownloadTask &&
+                (currentTask is DownloadTask || currentTask is LogicalTask) &&
                 currentTask.allowPause &&
                 !pausedTasks.contains(currentTask))
               IconButton(
@@ -257,7 +257,7 @@ class const _DownloadProgressItem(
                 color: Theme.of(context).primaryColor,
               ),
             if (showPauseButton &&
-                currentTask is DownloadTask &&
+                (currentTask is DownloadTask || currentTask is LogicalTask) &&
                 currentTask.allowPause &&
                 pausedTasks.contains(currentTask))
               IconButton(

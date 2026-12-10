@@ -127,3 +127,11 @@ Alternatively, resolve the suggested filename before starting:
 final task = await DownloadTask(url: 'https://example.com/download')
     .withSuggestedFilename(unique: true); // triggers a HEAD call
 ```
+
+---
+
+## 6. Multi-Step, HLS & DASH Downloads (`LogicalTask`)
+
+For multi-step download protocols that discover or transform sub-tasks at runtime—such as downloading an HLS (`.m3u8`) or MPEG-DASH (`.mpd`) manifest and its segments—use [`LogicalTask`](logical_tasks.md), or the built-in opt-in [`HlsDownloadTask`](logical_tasks.md#31-hls-m3u8-streams) (`package:background_downloader/hls.dart`) and [`DashDownloadTask`](logical_tasks.md#32-mpeg-dash-mpd-streams) (`package:background_downloader/dash.dart`).
+
+See the **[Logical Tasks (HLS & DASH) Guide](logical_tasks.md)** for full details and examples.

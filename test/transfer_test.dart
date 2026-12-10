@@ -671,7 +671,7 @@ void main() {
     });
   });
 
-  group('startAll & startOrGetAll (Batch)', () {
+  group('startAll & getOrStartAll (Batch)', () {
     late FileDownloader downloader;
 
     setUp(() {
@@ -723,7 +723,7 @@ void main() {
       },
     );
 
-    test('startOrGetAll reuses existing and starts remaining', () async {
+    test('getOrStartAll reuses existing and starts remaining', () async {
       final task1 = DownloadTask(
         taskId: 'part_1',
         url: 'https://example.com/p1.bin',
@@ -739,8 +739,8 @@ void main() {
       final t1 = await downloader.transfers.start(task1);
       t1.updateStatus(TaskStatusUpdate(task1, TaskStatus.complete));
 
-      // Now call startOrGetAll with task1 (completed) and task2 (new)
-      final allResults = await downloader.transfers.startOrGetAll([
+      // Now call getOrStartAll with task1 (completed) and task2 (new)
+      final allResults = await downloader.transfers.getOrStartAll([
         task1,
         task2,
       ]);
@@ -748,6 +748,31 @@ void main() {
       expect(allResults[0], equals(t1));
       expect(allResults[0].status, equals(TaskStatus.complete));
       expect(allResults[1].taskId, equals('part_2'));
+    });
+
+    test('deprecated startOrGetAll forwards to getOrStartAll', () async {
+      final task1 = DownloadTask(
+        taskId: 'dep_part_1',
+        url: 'https://example.com/dp1.bin',
+        filename: 'dp1.bin',
+      );
+      final task2 = DownloadTask(
+        taskId: 'dep_part_2',
+        url: 'https://example.com/dp2.bin',
+        filename: 'dp2.bin',
+      );
+
+      final t1 = await downloader.transfers.start(task1);
+      t1.updateStatus(TaskStatusUpdate(task1, TaskStatus.complete));
+
+      // ignore: deprecated_member_use_from_same_package
+      final allResults = await downloader.transfers.startOrGetAll([
+        task1,
+        task2,
+      ]);
+      expect(allResults.length, equals(2));
+      expect(allResults[0], equals(t1));
+      expect(allResults[1].taskId, equals('dep_part_2'));
     });
 
     test(
@@ -1090,6 +1115,365 @@ void main() {
       expect(find.byType(TransferProgressBar), findsOneWidget);
       expect(find.byType(TransferButton), findsOneWidget);
     });
+
+    testWidgets(
+      'TransferProgressBar does not overflow under tight widths and large text scale',
+      (tester) async {
+        transfer.updateStatus(TaskStatusUpdate(task, TaskStatus.running));
+        transfer.updateProgress(
+          TaskProgressUpdate(
+            task,
+            1.0,
+            1024 * 1024,
+            12.3,
+            const Duration(seconds: 1),
+          ),
+        );
+
+        for (final width in [170.0, 100.0, 80.0]) {
+          await tester.pumpWidget(
+            MaterialApp(
+              home: MediaQuery(
+                data: const MediaQueryData(textScaler: TextScaler.linear(1.5)),
+                child: Scaffold(
+                  body: SizedBox(
+                    width: width,
+                    child: TransferProgressBar(transfer: transfer),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+          expect(tester.takeException(), isNull);
+          expect(find.text('Transferring'), findsOneWidget);
+          expect(find.text('12.3 MB/s'), findsOneWidget);
+          expect(find.text('100%'), findsOneWidget);
+        }
+
+        transfer.holdReasonNotifier.value = TransferHoldReason.offline;
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        expect(find.text('Waiting for network'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'TransferProgressBar stops indeterminate animation on canceled, failed, notFound, and paused',
+      (tester) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(body: TransferProgressBar(transfer: transfer)),
+          ),
+        );
+
+        LinearProgressIndicator indicator() =>
+            tester.widget<LinearProgressIndicator>(
+              find.byType(LinearProgressIndicator),
+            );
+
+        // Enqueued without numeric progress is indeterminate (value == null)
+        expect(transfer.status, equals(TaskStatus.enqueued));
+        expect(indicator().value, isNull);
+
+        // Transition directly from enqueued -> canceled must become determinate 0.0
+        transfer.updateStatus(TaskStatusUpdate(task, TaskStatus.canceled));
+        await tester.pump();
+        expect(find.text('Canceled'), findsOneWidget);
+        expect(indicator().value, equals(0.0));
+        expect(transfer.progress, equals(0.0));
+
+        // Transition directly from enqueued -> failed or notFound becomes determinate 0.0
+        for (final status in [TaskStatus.failed, TaskStatus.notFound]) {
+          final t = Transfer(task, downloader);
+          await tester.pumpWidget(
+            MaterialApp(
+              home: Scaffold(body: TransferProgressBar(transfer: t)),
+            ),
+          );
+          expect(indicator().value, isNull);
+          t.updateStatus(TaskStatusUpdate(task, status));
+          await tester.pump();
+          expect(indicator().value, equals(0.0));
+          expect(t.progress, equals(0.0));
+        }
+
+        // Transition running (50%) -> canceled resets bar to 0.0 and hides percentage
+        final active = Transfer(task, downloader);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(body: TransferProgressBar(transfer: active)),
+          ),
+        );
+        active.updateStatus(TaskStatusUpdate(task, TaskStatus.running));
+        active.updateProgress(
+          TaskProgressUpdate(
+            task,
+            0.5,
+            1024 * 1024,
+            1.0,
+            const Duration(seconds: 2),
+          ),
+        );
+        await tester.pump();
+        expect(indicator().value, equals(0.5));
+        expect(find.text('50%'), findsOneWidget);
+
+        active.updateStatus(TaskStatusUpdate(task, TaskStatus.canceled));
+        await tester.pump();
+        expect(find.text('Canceled'), findsOneWidget);
+        expect(find.text('50%'), findsNothing);
+        expect(indicator().value, equals(0.0));
+      },
+    );
+
+    testWidgets(
+      'TransferButton aligns all status icons consistently near the right edge',
+      (tester) async {
+        final completeT = Transfer(
+          task.copyWith(taskId: 'align_complete'),
+          downloader,
+          TaskStatus.complete,
+        );
+        final notFoundT = Transfer(
+          task.copyWith(taskId: 'align_notFound'),
+          downloader,
+          TaskStatus.notFound,
+        );
+        final failedT = Transfer(
+          task.copyWith(taskId: 'align_failed'),
+          downloader,
+          TaskStatus.failed,
+        );
+        final canceledT = Transfer(
+          task.copyWith(taskId: 'align_canceled'),
+          downloader,
+          TaskStatus.canceled,
+        );
+        final pausedT = Transfer(
+          task.copyWith(taskId: 'align_paused'),
+          downloader,
+          TaskStatus.paused,
+        );
+        final runningT = Transfer(
+          task.copyWith(taskId: 'align_running'),
+          downloader,
+          TaskStatus.running,
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 400,
+                child: Column(
+                  children: [
+                    TransferListTile(
+                      transfer: completeT,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                    TransferListTile(
+                      transfer: notFoundT,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                    TransferListTile(
+                      transfer: failedT,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                    TransferListTile(
+                      transfer: canceledT,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                    TransferListTile(
+                      transfer: pausedT,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                    TransferListTile(
+                      transfer: runningT,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        final checkX = tester.getCenter(find.byIcon(Icons.check_circle)).dx;
+        final refreshCenters = tester
+            .widgetList<Icon>(find.byIcon(Icons.refresh))
+            .toList();
+        expect(refreshCenters, hasLength(3));
+        expect(find.byIcon(Icons.replay), findsNothing);
+        final notFoundX = tester.getCenter(find.byIcon(Icons.refresh).at(0)).dx;
+        final failedX = tester.getCenter(find.byIcon(Icons.refresh).at(1)).dx;
+        final canceledX = tester.getCenter(find.byIcon(Icons.refresh).at(2)).dx;
+        final pausedX = tester
+            .getCenter(find.byIcon(Icons.play_circle_outline))
+            .dx;
+        final runningX = tester
+            .getCenter(find.byIcon(Icons.pause_circle_outline))
+            .dx;
+
+        expect(notFoundX, equals(checkX));
+        expect(failedX, equals(checkX));
+        expect(canceledX, equals(checkX));
+        expect(pausedX, equals(checkX));
+        expect(runningX, equals(checkX));
+
+        // Each 24px icon inside 4px padding sits 16px from the 400px right edge.
+        expect(checkX, closeTo(400.0 - 16.0, 0.01));
+      },
+    );
+
+    testWidgets(
+      'showRetryButton: false hides retry icon on failed, notFound, and canceled while preserving progress bar width',
+      (tester) async {
+        final completeT = Transfer(
+          task.copyWith(taskId: 'hide_complete'),
+          downloader,
+          TaskStatus.complete,
+        );
+        final failedT = Transfer(
+          task.copyWith(taskId: 'hide_failed'),
+          downloader,
+          TaskStatus.failed,
+        );
+        final notFoundT = Transfer(
+          task.copyWith(taskId: 'hide_notFound'),
+          downloader,
+          TaskStatus.notFound,
+        );
+        final canceledT = Transfer(
+          task.copyWith(taskId: 'hide_canceled'),
+          downloader,
+          TaskStatus.canceled,
+        );
+        final pausedT = Transfer(
+          task.copyWith(taskId: 'hide_paused'),
+          downloader,
+          TaskStatus.paused,
+        );
+        final runningT = Transfer(
+          task.copyWith(taskId: 'hide_running'),
+          downloader,
+          TaskStatus.running,
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 400,
+                child: Column(
+                  children: [
+                    TransferListTile(
+                      transfer: completeT,
+                      showRetryButton: false,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                    TransferListTile(
+                      transfer: failedT,
+                      showRetryButton: false,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                    TransferListTile(
+                      transfer: notFoundT,
+                      showRetryButton: false,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                    TransferListTile(
+                      transfer: canceledT,
+                      showRetryButton: false,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                    TransferListTile(
+                      transfer: pausedT,
+                      showRetryButton: false,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                    TransferListTile(
+                      transfer: runningT,
+                      showRetryButton: false,
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(find.byIcon(Icons.refresh), findsNothing);
+        expect(find.byIcon(Icons.replay), findsNothing);
+        expect(find.byIcon(Icons.check_circle), findsOneWidget);
+        expect(find.byIcon(Icons.play_circle_outline), findsOneWidget);
+        expect(find.byIcon(Icons.pause_circle_outline), findsOneWidget);
+        // Only paused + running have interactive IconButtons when retry is hidden.
+        expect(find.byType(IconButton), findsNWidgets(2));
+
+        final bars = tester
+            .widgetList<TransferProgressBar>(find.byType(TransferProgressBar))
+            .toList();
+        expect(bars, hasLength(6));
+        final firstWidth = tester
+            .getSize(find.byType(TransferProgressBar).at(0))
+            .width;
+        for (var i = 1; i < bars.length; i++) {
+          expect(
+            tester.getSize(find.byType(TransferProgressBar).at(i)).width,
+            equals(firstWidth),
+          );
+        }
+      },
+    );
+
+    testWidgets(
+      'TransferListTile does not overflow inside padded Card at 402px width',
+      (tester) async {
+        transfer.updateStatus(TaskStatusUpdate(task, TaskStatus.running));
+        transfer.updateProgress(
+          TaskProgressUpdate(
+            task,
+            1.0,
+            1024 * 1024,
+            12.3,
+            const Duration(seconds: 1),
+          ),
+        );
+
+        for (final padding in <EdgeInsetsGeometry?>[null, EdgeInsets.zero]) {
+          await tester.pumpWidget(
+            MaterialApp(
+              home: Scaffold(
+                body: SizedBox(
+                  width: 402.0,
+                  child: Padding(
+                    padding: const EdgeInsets.all(16.0),
+                    child: Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(16.0),
+                        child: TransferListTile(
+                          transfer: transfer,
+                          contentPadding: padding,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pump();
+          expect(tester.takeException(), isNull);
+          expect(find.text('Transferring'), findsOneWidget);
+          expect(find.text('12.3 MB/s'), findsOneWidget);
+          expect(find.text('100%'), findsOneWidget);
+        }
+      },
+    );
   });
 
   group('Issue 3: Transfer.resume() and allowCellular() fallbacks', () {
@@ -1196,6 +1580,15 @@ void main() {
     });
 
     test('resume() does not deadlock when task with allowPause: true is waitingToRetry and removes retry entry', () async {
+      FileDownloader().downloaderForTesting.handlesRetriesNativelyForTesting =
+          false;
+      addTearDown(
+        () =>
+            FileDownloader()
+                    .downloaderForTesting
+                    .handlesRetriesNativelyForTesting =
+                null,
+      );
       final task = DownloadTask(
         taskId: 'c1_retry_task',
         url: 'https://example.com/retry_deadlock.mp4',

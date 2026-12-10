@@ -1,4 +1,6 @@
 from flask import Flask, request, Response, send_from_directory, redirect, jsonify, stream_with_context
+import hashlib
+import re
 import time
 import select
 import socket
@@ -7,6 +9,8 @@ import json
 import logging
 import threading
 import signal
+import uuid
+import xml.etree.ElementTree as ET
 
 app = Flask(__name__)
 
@@ -531,6 +535,819 @@ def delay(seconds):
     """
     time.sleep(seconds)
     return Response(f"Delayed {seconds}s", mimetype='text/plain')
+
+callback_events_lock = threading.Lock()
+callback_events = []
+
+@app.route('/callback_event', methods=['POST'])
+def record_callback_event():
+    """
+    Records a callback lifecycle event from integration/E2E drivers.
+    """
+    data = get_json_data(request) or {}
+    data['server_time'] = time.time()
+    with callback_events_lock:
+        callback_events.append(data)
+    logger.info(f'Callback event: {data}')
+    return jsonify({'ok': True}), 200
+
+@app.route('/callback_events', methods=['GET', 'DELETE'])
+def get_callback_events():
+    """
+    Returns recorded callback events (optionally clearing when ?clear=true or DELETE).
+    """
+    if request.method == 'DELETE':
+        with callback_events_lock:
+            callback_events.clear()
+        return jsonify({'cleared': True}), 200
+    clear = request.args.get('clear') == 'true'
+    with callback_events_lock:
+        events = list(callback_events)
+        if clear:
+            callback_events.clear()
+    return jsonify(events), 200
+
+@app.route('/callback_events/clear', methods=['POST'])
+def clear_callback_events():
+    """
+    Clears recorded callback events.
+    """
+    with callback_events_lock:
+        callback_events.clear()
+    return jsonify({'cleared': True}), 200
+
+
+hls_lock = threading.Lock()
+hls_seen_fail_once = set()
+
+
+@app.route('/hls/reset', methods=['POST'])
+def hls_reset():
+    """Clears transient fail_once state for HLS tests."""
+    with hls_lock:
+        hls_seen_fail_once.clear()
+    return jsonify({'reset': True}), 200
+
+
+@app.route('/hls/master.m3u8', methods=['GET'])
+def hls_master_playlist():
+    """Serves a two-variant HLS master playlist."""
+    forward_keys = ('segments', 'delay', 'fail_once', 'encrypted', 'init_map', 'live', 'size')
+    forwarded = {k: request.args[k] for k in forward_keys if k in request.args}
+
+    def variant_url(variant_name):
+        params = dict(forwarded)
+        params['variant'] = variant_name
+        query = '&'.join(f'{k}={v}' for k, v in params.items())
+        return f'playlist.m3u8?{query}'
+
+    content = (
+        '#EXTM3U\n'
+        '#EXT-X-VERSION:3\n'
+        '#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS="avc1.4d401e,mp4a.40.2"\n'
+        f'{variant_url("low")}\n'
+        '#EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2"\n'
+        f'{variant_url("high")}\n'
+    )
+    return Response(content, status=200, mimetype='application/vnd.apple.mpegurl')
+
+
+@app.route('/hls/playlist.m3u8', methods=['GET'])
+def hls_media_playlist():
+    """Serves a deterministic HLS media playlist with configurable options."""
+    variant = request.args.get('variant', 'high')
+    num_segments = int(request.args.get('segments', '4'))
+    delay = request.args.get('delay')
+    fail_once = request.args.get('fail_once')
+    encrypted = request.args.get('encrypted') == 'true'
+    init_map = request.args.get('init_map') == 'true'
+    live = request.args.get('live') == 'true'
+    size = request.args.get('size')
+
+    durations = [2.0, 3.0, 2.0, 3.0]
+    lines = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:7' if init_map else '#EXT-X-VERSION:3',
+        '#EXT-X-TARGETDURATION:4',
+        '#EXT-X-MEDIA-SEQUENCE:0',
+    ]
+    if not live:
+        lines.append('#EXT-X-PLAYLIST-TYPE:VOD')
+    if encrypted:
+        lines.append('#EXT-X-KEY:METHOD=AES-128,URI="key.bin"')
+    if init_map:
+        lines.append('#EXT-X-MAP:URI="init.mp4"')
+
+    for idx in range(num_segments):
+        dur = durations[idx % len(durations)]
+        lines.append(f'#EXTINF:{dur:.1f},segment {idx}')
+        params = [f'variant={variant}']
+        if delay is not None:
+            params.append(f'delay={delay}')
+        if size is not None:
+            params.append(f'size={size}')
+        if idx == 0 and fail_once:
+            params.append(f'fail_once={fail_once}')
+        query = '&'.join(params)
+        lines.append(f'segment_{idx}.ts?{query}')
+
+    if not live:
+        lines.append('#EXT-X-ENDLIST')
+
+    return Response('\n'.join(lines) + '\n', status=200, mimetype='application/vnd.apple.mpegurl')
+
+
+@app.route('/hls/segment_<int:idx>.ts', methods=['GET'])
+def hls_segment(idx):
+    """Serves a deterministic HLS segment with optional Range, delay, and fail_once."""
+    fail_key = request.args.get('fail_once')
+    if fail_key:
+        with hls_lock:
+            first_failure = fail_key not in hls_seen_fail_once
+            if first_failure:
+                hls_seen_fail_once.add(fail_key)
+        if first_failure:
+            return Response(f'Transient failure for {fail_key}', status=500, mimetype='text/plain')
+
+    variant = request.args.get('variant', 'high')
+    size = int(request.args.get('size', '4096'))
+    delay = float(request.args.get('delay', '0'))
+
+    prefix = f'SEG-{idx:04d}-{variant}:'.encode('ascii')
+    fill_len = max(0, size - len(prefix))
+    payload = prefix + bytes([(idx % 251)] * fill_len)
+    total_size = len(payload)
+
+    range_header = request.headers.get('Range')
+    status_code = 200
+    start_byte = 0
+    end_byte = total_size - 1
+    if range_header:
+        match = re.search(r'bytes=(\d+)-(\d*)', range_header)
+        if match:
+            start_byte = int(match.group(1))
+            if match.group(2):
+                end_byte = min(int(match.group(2)), total_size - 1)
+            if start_byte > end_byte or start_byte >= total_size:
+                return Response('Requested Range Not Satisfiable', status=416)
+            status_code = 206
+
+    sliced = payload[start_byte:end_byte + 1]
+    headers = {
+        'Accept-Ranges': 'bytes',
+        'Content-Length': str(len(sliced)),
+    }
+    if status_code == 206:
+        headers['Content-Range'] = f'bytes {start_byte}-{end_byte}/{total_size}'
+
+    def generate():
+        chunk_count = 4
+        if delay <= 0 or len(sliced) < chunk_count:
+            if delay > 0:
+                time.sleep(delay)
+            yield sliced
+            return
+        step = max(1, len(sliced) // chunk_count)
+        per_chunk_delay = delay / chunk_count
+        for offset in range(0, len(sliced), step):
+            time.sleep(per_chunk_delay)
+            yield sliced[offset:offset + step]
+
+    return Response(stream_with_context(generate()), status=status_code, headers=headers, mimetype='video/mp2t')
+
+
+@app.route('/hls/key.bin', methods=['GET'])
+def hls_key():
+    """Serves a deterministic 16-byte encryption key."""
+    return Response(bytes(range(16)), status=200, mimetype='application/octet-stream')
+
+
+@app.route('/hls/init.mp4', methods=['GET'])
+def hls_init_map():
+    """Serves a deterministic fMP4 init segment header."""
+    return Response(b'FTYP-INIT-HEADER', status=200, mimetype='video/mp4')
+
+
+dash_lock = threading.Lock()
+dash_seen_fail_once = set()
+
+
+@app.route('/dash/reset', methods=['POST'])
+def dash_reset():
+    """Clears transient fail_once state for DASH tests."""
+    with dash_lock:
+        dash_seen_fail_once.clear()
+    return jsonify({'reset': True}), 200
+
+
+@app.route('/dash/manifest.mpd', methods=['GET'])
+def dash_manifest():
+    """Serves a configurable static or dynamic MPEG-DASH MPD manifest."""
+    from xml.sax.saxutils import escape as xml_escape
+
+    mode = request.args.get('mode', 'template')
+    num_segments = int(request.args.get('segments', '4'))
+    include_audio = request.args.get('audio', 'true') == 'true'
+    dynamic = request.args.get('dynamic') == 'true'
+    encrypted = request.args.get('encrypted') == 'true'
+    delay = request.args.get('delay')
+    fail_once = request.args.get('fail_once')
+    size = request.args.get('size')
+
+    params = []
+    if delay is not None:
+        params.append(f'delay={delay}')
+    if size is not None:
+        params.append(f'size={size}')
+    if fail_once:
+        params.append(f'fail_once={fail_once}')
+    query = ('?' + '&'.join(params)) if params else ''
+    escaped_query = xml_escape(query, {'"': '&quot;', "'": '&apos;'})
+
+    mpd_type = 'dynamic' if dynamic else 'static'
+    total_seconds = num_segments * 2
+    protection_xml = (
+        '      <ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" '
+        'value="cenc" default_KID="12345678-1234-1234-1234-123456789012"/>\n'
+        if encrypted
+        else ''
+    )
+
+    def rep_media_xml(rep_id):
+        if mode == 'list':
+            seg_lines = [
+                '        <SegmentList timescale="1000" duration="2000">',
+                f'          <Initialization sourceURL="init_{rep_id}.mp4"/>',
+            ]
+            for idx in range(num_segments):
+                seg_lines.append(
+                    f'          <SegmentURL media="seg_{rep_id}_{idx:04d}.m4s{escaped_query}"/>'
+                )
+            seg_lines.append('        </SegmentList>')
+            return '\n'.join(seg_lines)
+        if mode == 'timeline':
+            return (
+                f'        <SegmentTemplate timescale="1000" startNumber="0" '
+                f'initialization="init_{rep_id}.mp4" '
+                f'media="seg_$RepresentationID$_$Number%04d$.m4s{escaped_query}">\n'
+                f'          <SegmentTimeline>\n'
+                f'            <S t="0" d="2000" r="{max(0, num_segments - 1)}"/>\n'
+                f'          </SegmentTimeline>\n'
+                f'        </SegmentTemplate>'
+            )
+        return (
+            f'        <SegmentTemplate timescale="1000" duration="2000" startNumber="0" '
+            f'initialization="init_$RepresentationID$.mp4" '
+            f'media="seg_$RepresentationID$_$Number%04d$.m4s{escaped_query}"/>'
+        )
+
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        f'<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="{mpd_type}" '
+        f'mediaPresentationDuration="PT{total_seconds}S" minBufferTime="PT2S" '
+        f'profiles="urn:mpeg:dash:profile:isoff-live:2011">',
+        f'  <Period id="0" duration="PT{total_seconds}S">',
+        '    <AdaptationSet id="0" contentType="video" mimeType="video/mp4" codecs="avc1.4d401f">',
+    ]
+    if protection_xml:
+        lines.append(protection_xml.rstrip('\n'))
+    lines.extend([
+        '      <Representation id="v_low" bandwidth="800000" width="640" height="360">',
+        rep_media_xml('v_low'),
+        '      </Representation>',
+        '      <Representation id="v_high" bandwidth="2400000" width="1280" height="720">',
+        rep_media_xml('v_high'),
+        '      </Representation>',
+        '    </AdaptationSet>',
+    ])
+
+    if include_audio:
+        for as_id, rep_id, lang in (('1', 'a_en', 'en'), ('2', 'a_es', 'es')):
+            lines.append(
+                f'    <AdaptationSet id="{as_id}" contentType="audio" '
+                f'mimeType="audio/mp4" codecs="mp4a.40.2" lang="{lang}">'
+            )
+            if protection_xml:
+                lines.append(protection_xml.rstrip('\n'))
+            lines.extend([
+                f'      <Representation id="{rep_id}" bandwidth="128000" audioSamplingRate="48000">',
+                rep_media_xml(rep_id),
+                '      </Representation>',
+                '    </AdaptationSet>',
+            ])
+
+    lines.extend([
+        '  </Period>',
+        '</MPD>',
+    ])
+    return Response('\n'.join(lines) + '\n', status=200, mimetype='application/dash+xml')
+
+
+@app.route('/dash/init_<track>.mp4', methods=['GET'])
+def dash_init(track):
+    """Serves a deterministic fMP4 initialization segment for a DASH track."""
+    payload = f'DASH-INIT-{track}:'.encode('ascii')
+    return Response(payload, status=200, mimetype='video/mp4')
+
+
+@app.route('/dash/seg_<track>_<int:idx>.m4s', methods=['GET'])
+def dash_segment(track, idx):
+    """Serves a deterministic DASH media segment with Range, delay, and fail_once."""
+    fail_key = request.args.get('fail_once')
+    if fail_key:
+        with dash_lock:
+            first_failure = fail_key not in dash_seen_fail_once
+            if first_failure:
+                dash_seen_fail_once.add(fail_key)
+        if first_failure:
+            return Response(f'Transient DASH failure for {fail_key}', status=500, mimetype='text/plain')
+
+    size = int(request.args.get('size', '4096'))
+    delay = float(request.args.get('delay', '0'))
+
+    prefix = f'DASH-SEG-{track}-{idx:04d}:'.encode('ascii')
+    fill_len = max(0, size - len(prefix))
+    payload = prefix + bytes([((idx + sum(ord(c) for c in track)) % 251)] * fill_len)
+    total_size = len(payload)
+
+    range_header = request.headers.get('Range')
+    status_code = 200
+    start_byte = 0
+    end_byte = total_size - 1
+    if range_header:
+        match = re.search(r'bytes=(\d+)-(\d*)', range_header)
+        if match:
+            start_byte = int(match.group(1))
+            if match.group(2):
+                end_byte = min(int(match.group(2)), total_size - 1)
+            if start_byte > end_byte or start_byte >= total_size:
+                return Response('Requested Range Not Satisfiable', status=416)
+            status_code = 206
+
+    sliced = payload[start_byte:end_byte + 1]
+    headers = {
+        'Accept-Ranges': 'bytes',
+        'Content-Length': str(len(sliced)),
+    }
+    if status_code == 206:
+        headers['Content-Range'] = f'bytes {start_byte}-{end_byte}/{total_size}'
+
+    def generate():
+        chunk_count = 4
+        if delay <= 0 or len(sliced) < chunk_count:
+            if delay > 0:
+                time.sleep(delay)
+            yield sliced
+            return
+        step = max(1, len(sliced) // chunk_count)
+        per_chunk_delay = delay / chunk_count
+        for offset in range(0, len(sliced), step):
+            time.sleep(per_chunk_delay)
+            yield sliced[offset:offset + step]
+
+    return Response(stream_with_context(generate()), status=status_code, headers=headers, mimetype='video/iso.segment')
+
+
+# ---------------------------------------------------------------------------
+# TUS 1.0.0 Mock Endpoints
+# ---------------------------------------------------------------------------
+
+tus_lock = threading.Lock()
+tus_uploads = {}
+tus_seen_fail_once = set()
+
+
+def _tus_check_auth():
+    required = request.args.get('require_token')
+    if required and request.headers.get('Authorization') != f'Bearer {required}':
+        return Response('Unauthorized', status=401, mimetype='text/plain')
+    return None
+
+
+@app.route('/tus/reset', methods=['POST'])
+def tus_reset():
+    """Clears TUS mock state."""
+    with tus_lock:
+        tus_uploads.clear()
+        tus_seen_fail_once.clear()
+    return jsonify({'reset': True}), 200
+
+
+@app.route('/tus/files', methods=['POST'])
+def tus_create():
+    """Creates a TUS upload resource and returns 201 with Location."""
+    auth_err = _tus_check_auth()
+    if auth_err is not None:
+        return auth_err
+    if request.headers.get('Tus-Resumable') != '1.0.0':
+        return Response('Missing or unsupported Tus-Resumable', status=412)
+    raw_len = request.headers.get('Upload-Length')
+    if raw_len is None or not raw_len.isdigit():
+        return Response('Invalid Upload-Length', status=400)
+    upload_length = int(raw_len)
+    upload_id = uuid.uuid4().hex[:12]
+    with tus_lock:
+        tus_uploads[upload_id] = {
+            'length': upload_length,
+            'data': bytearray(),
+            'metadata': request.headers.get('Upload-Metadata', ''),
+        }
+    forward_keys = ('fail_once', 'partial_fail', 'delay', 'require_token')
+    forwarded = {k: request.args[k] for k in forward_keys if k in request.args}
+    query = '&'.join(f'{k}={v}' for k, v in forwarded.items())
+    location = f'/tus/files/{upload_id}' + (f'?{query}' if query else '')
+    return Response(
+        '',
+        status=201,
+        headers={
+            'Location': location,
+            'Tus-Resumable': '1.0.0',
+            'Upload-Offset': '0',
+        },
+    )
+
+
+@app.route('/tus/files/<upload_id>', methods=['HEAD', 'PATCH'])
+def tus_resource(upload_id):
+    """Handles TUS HEAD offset queries and PATCH chunk uploads."""
+    auth_err = _tus_check_auth()
+    if auth_err is not None:
+        return auth_err
+    if request.headers.get('Tus-Resumable') != '1.0.0':
+        return Response('Missing or unsupported Tus-Resumable', status=412)
+    with tus_lock:
+        entry = tus_uploads.get(upload_id)
+    if entry is None:
+        return Response('Upload not found', status=404)
+
+    if request.method == 'HEAD':
+        with tus_lock:
+            offset = len(entry['data'])
+            total = entry['length']
+        return Response(
+            '',
+            status=200,
+            headers={
+                'Tus-Resumable': '1.0.0',
+                'Upload-Offset': str(offset),
+                'Upload-Length': str(total),
+                'Cache-Control': 'no-store',
+            },
+        )
+
+    # PATCH
+    if request.headers.get('Content-Type') != 'application/offset+octet-stream':
+        return Response('Invalid Content-Type for TUS PATCH', status=415)
+    raw_offset = request.headers.get('Upload-Offset')
+    if raw_offset is None or not raw_offset.isdigit():
+        return Response('Invalid Upload-Offset', status=400)
+    req_offset = int(raw_offset)
+    body = request.get_data()
+
+    delay = float(request.args.get('delay', '0'))
+    if delay > 0:
+        time.sleep(delay)
+
+    fail_key = request.args.get('fail_once')
+    if fail_key:
+        with tus_lock:
+            first_fail = fail_key not in tus_seen_fail_once
+            if first_fail:
+                tus_seen_fail_once.add(fail_key)
+                if request.args.get('partial_fail') == 'true' and len(body) > 1:
+                    if req_offset == len(entry['data']):
+                        entry['data'].extend(body[:len(body) // 2])
+        if first_fail:
+            return Response(f'Simulated TUS PATCH failure for {fail_key}', status=500)
+
+    with tus_lock:
+        current_offset = len(entry['data'])
+        if req_offset != current_offset:
+            return Response(
+                f'Offset mismatch: expected {current_offset}, got {req_offset}',
+                status=409,
+            )
+        if current_offset + len(body) > entry['length']:
+            return Response('Chunk exceeds Upload-Length', status=400)
+        entry['data'].extend(body)
+        new_offset = len(entry['data'])
+
+    return Response(
+        '',
+        status=204,
+        headers={
+            'Tus-Resumable': '1.0.0',
+            'Upload-Offset': str(new_offset),
+        },
+    )
+
+
+@app.route('/tus/files/<upload_id>/data', methods=['GET'])
+def tus_get_data(upload_id):
+    """Returns uploaded bytes and stored TUS metadata for test verification."""
+    with tus_lock:
+        entry = tus_uploads.get(upload_id)
+        if entry is None:
+            return Response('Upload not found', status=404)
+        payload = bytes(entry['data'])
+        metadata = entry['metadata']
+    return Response(
+        payload,
+        status=200,
+        headers={'X-Tus-Metadata': metadata},
+        mimetype='application/octet-stream',
+    )
+
+
+# ---------------------------------------------------------------------------
+# AWS S3 Multipart Upload Mock Endpoints
+# ---------------------------------------------------------------------------
+
+s3_lock = threading.Lock()
+s3_uploads = {}
+s3_objects = {}
+s3_seen_fail_once = set()
+s3_active_uploads = 0
+s3_max_concurrent = 0
+
+
+@app.route('/s3/reset', methods=['POST'])
+def s3_reset():
+    """Clears S3 multipart mock state."""
+    global s3_active_uploads, s3_max_concurrent
+    with s3_lock:
+        s3_uploads.clear()
+        s3_objects.clear()
+        s3_seen_fail_once.clear()
+        s3_active_uploads = 0
+        s3_max_concurrent = 0
+    return jsonify({'reset': True}), 200
+
+
+@app.route('/s3/stats', methods=['GET'])
+def s3_stats():
+    """Returns concurrency telemetry for S3 multipart tests."""
+    with s3_lock:
+        return jsonify({'maxConcurrent': s3_max_concurrent}), 200
+
+
+@app.route('/s3/object/<path:key>/data', methods=['GET'])
+def s3_get_object(key):
+    """Returns assembled S3 object bytes for verification."""
+    with s3_lock:
+        payload = s3_objects.get(key)
+    if payload is None:
+        return Response('Object not found', status=404)
+    return Response(payload, status=200, mimetype='application/octet-stream')
+
+
+@app.route('/s3/object/<path:key>', methods=['POST', 'PUT'])
+def s3_object_handler(key):
+    """Handles S3 InitiateMultipartUpload, UploadPart, and CompleteMultipartUpload."""
+    global s3_active_uploads, s3_max_concurrent
+
+    if request.method == 'POST' and 'uploads' in request.args:
+        upload_id = f's3up-{uuid.uuid4().hex[:12]}'
+        with s3_lock:
+            s3_uploads[upload_id] = {'key': key, 'parts': {}}
+        xml_body = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<InitiateMultipartUploadResult>'
+            '<Bucket>test-bucket</Bucket>'
+            f'<Key>{key}</Key>'
+            f'<UploadId>{upload_id}</UploadId>'
+            '</InitiateMultipartUploadResult>'
+        )
+        return Response(xml_body, status=200, mimetype='application/xml')
+
+    if request.method == 'PUT':
+        if request.args.get('sig') == 'expired':
+            return Response(
+                '<Error><Code>AccessDenied</Code><Message>Request has expired</Message></Error>',
+                status=403,
+                mimetype='application/xml',
+            )
+        upload_id = request.args.get('uploadId')
+        part_num_raw = request.args.get('partNumber')
+        if not upload_id or not part_num_raw or not part_num_raw.isdigit():
+            return Response('Missing uploadId or partNumber', status=400)
+        part_number = int(part_num_raw)
+
+        with s3_lock:
+            s3_active_uploads += 1
+            if s3_active_uploads > s3_max_concurrent:
+                s3_max_concurrent = s3_active_uploads
+        try:
+            delay = float(request.args.get('delay', '0'))
+            if delay > 0:
+                time.sleep(delay)
+
+            fail_key = request.args.get('fail_once')
+            if fail_key:
+                with s3_lock:
+                    first_fail = fail_key not in s3_seen_fail_once
+                    if first_fail:
+                        s3_seen_fail_once.add(fail_key)
+                if first_fail:
+                    return Response('Simulated S3 part error', status=500)
+
+            body = request.get_data()
+            etag = f'"{hashlib.md5(body).hexdigest()}"'
+            with s3_lock:
+                upload_entry = s3_uploads.get(upload_id)
+                if upload_entry is None:
+                    return Response('NoSuchUpload', status=404)
+                upload_entry['parts'][part_number] = {'bytes': body, 'etag': etag}
+        finally:
+            with s3_lock:
+                s3_active_uploads -= 1
+
+        return Response('', status=200, headers={'ETag': etag})
+
+    if request.method == 'POST' and 'uploadId' in request.args:
+        upload_id = request.args.get('uploadId')
+        try:
+            root = ET.fromstring(request.get_data(as_text=True))
+        except ET.ParseError:
+            return Response('MalformedXML', status=400)
+
+        requested_parts = []
+        for part_elem in root.findall('Part'):
+            num_el = part_elem.find('PartNumber')
+            etag_el = part_elem.find('ETag')
+            if num_el is None or etag_el is None or not (num_el.text or '').strip().isdigit():
+                return Response('InvalidPart', status=400)
+            requested_parts.append((int(num_el.text.strip()), (etag_el.text or '').strip()))
+
+        with s3_lock:
+            upload_entry = s3_uploads.get(upload_id)
+            if upload_entry is None:
+                return Response('NoSuchUpload', status=404)
+            assembled = bytearray()
+            for part_num, etag in requested_parts:
+                stored = upload_entry['parts'].get(part_num)
+                if stored is None or stored['etag'] != etag:
+                    return Response('InvalidPart', status=400)
+                assembled.extend(stored['bytes'])
+            s3_objects[key] = bytes(assembled)
+
+        final_etag = f'"{hashlib.md5(assembled).hexdigest()}-{len(requested_parts)}"'
+        xml_body = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<CompleteMultipartUploadResult>'
+            '<Bucket>test-bucket</Bucket>'
+            f'<Key>{key}</Key>'
+            f'<ETag>{final_etag}</ETag>'
+            '</CompleteMultipartUploadResult>'
+        )
+        return Response(xml_body, status=200, mimetype='application/xml')
+
+    return Response('Bad S3 request', status=400)
+
+
+# ---------------------------------------------------------------------------
+# Google Cloud Storage (GCS) Resumable Upload Mock Endpoints
+# ---------------------------------------------------------------------------
+
+gcs_lock = threading.Lock()
+gcs_sessions = {}
+gcs_seen_fail_once = set()
+
+
+def _gcs_check_auth():
+    required = request.args.get('require_token')
+    if required and request.headers.get('Authorization') != f'Bearer {required}':
+        return Response('Unauthorized', status=401, mimetype='text/plain')
+    return None
+
+
+@app.route('/gcs/reset', methods=['POST'])
+def gcs_reset():
+    """Clears GCS resumable upload mock state."""
+    with gcs_lock:
+        gcs_sessions.clear()
+        gcs_seen_fail_once.clear()
+    return jsonify({'reset': True}), 200
+
+
+@app.route('/gcs/upload', methods=['POST'])
+def gcs_initiate():
+    """Initiates a GCS resumable upload session and returns Location URI."""
+    auth_err = _gcs_check_auth()
+    if auth_err is not None:
+        return auth_err
+    if request.args.get('uploadType') != 'resumable':
+        return Response('Expected uploadType=resumable', status=400)
+
+    session_id = uuid.uuid4().hex[:12]
+    raw_len = request.headers.get('X-Upload-Content-Length')
+    declared_len = int(raw_len) if raw_len and raw_len.isdigit() else None
+    content_type = request.headers.get('X-Upload-Content-Type', 'application/octet-stream')
+    metadata = request.get_json(silent=True)
+
+    with gcs_lock:
+        gcs_sessions[session_id] = {
+            'length': declared_len,
+            'contentType': content_type,
+            'metadata': metadata,
+            'data': bytearray(),
+        }
+
+    forward_keys = ('fail_once', 'commit_before_fail', 'delay', 'require_token', 'gone')
+    forwarded = {k: request.args[k] for k in forward_keys if k in request.args}
+    query = '&'.join(f'{k}={v}' for k, v in forwarded.items())
+    location = f'/gcs/session/{session_id}' + (f'?{query}' if query else '')
+    return Response('', status=200, headers={'Location': location})
+
+
+@app.route('/gcs/session/<session_id>', methods=['PUT'])
+def gcs_upload_chunk(session_id):
+    """Handles GCS resumable PUT chunks with 308 Resume Incomplete + Range."""
+    auth_err = _gcs_check_auth()
+    if auth_err is not None:
+        return auth_err
+    if request.args.get('gone') == 'true':
+        return Response('Session expired', status=410)
+
+    with gcs_lock:
+        sess = gcs_sessions.get(session_id)
+    if sess is None:
+        return Response('Session not found', status=404)
+
+    delay = float(request.args.get('delay', '0'))
+    if delay > 0:
+        time.sleep(delay)
+
+    content_range = request.headers.get('Content-Range', '')
+    if content_range.strip() == 'bytes */0':
+        with gcs_lock:
+            sess['length'] = 0
+            metadata = sess['metadata']
+            content_type = sess['contentType']
+        return jsonify({
+            'name': session_id,
+            'size': '0',
+            'contentType': content_type,
+            'metadata': metadata,
+        }), 200
+
+    match = re.match(r'^bytes\s+(\d+)-(\d+)/(\d+|\*)$', content_range.strip())
+    if not match:
+        return Response(f'Invalid Content-Range: {content_range}', status=400)
+    start = int(match.group(1))
+    end = int(match.group(2))
+    total = int(match.group(3)) if match.group(3) != '*' else sess['length']
+    body = request.get_data()
+    if len(body) != end - start + 1:
+        return Response('Body length does not match Content-Range', status=400)
+
+    fail_key = request.args.get('fail_once')
+    if fail_key:
+        with gcs_lock:
+            first_fail = fail_key not in gcs_seen_fail_once
+            if first_fail:
+                gcs_seen_fail_once.add(fail_key)
+                if request.args.get('commit_before_fail') == 'true':
+                    cur = len(sess['data'])
+                    if start <= cur <= end:
+                        sess['data'].extend(body[cur - start:])
+        if first_fail:
+            return Response(f'Simulated GCS 503 for {fail_key}', status=503)
+
+    with gcs_lock:
+        cur = len(sess['data'])
+        if start > cur:
+            return Response('Discontiguous byte range', status=400)
+        if end + 1 > cur:
+            sess['data'].extend(body[cur - start:])
+        new_len = len(sess['data'])
+        if total is None or new_len < total:
+            return Response(
+                '',
+                status=308,
+                headers={'Range': f'bytes=0-{new_len - 1}'} if new_len > 0 else {},
+            )
+        metadata = sess['metadata']
+        content_type = sess['contentType']
+
+    return jsonify({
+        'name': session_id,
+        'size': str(new_len),
+        'contentType': content_type,
+        'metadata': metadata,
+    }), 200
+
+
+@app.route('/gcs/session/<session_id>/data', methods=['GET'])
+def gcs_get_data(session_id):
+    """Returns assembled GCS object bytes for verification."""
+    with gcs_lock:
+        sess = gcs_sessions.get(session_id)
+        if sess is None:
+            return Response('Session not found', status=404)
+        payload = bytes(sess['data'])
+    return Response(payload, status=200, mimetype='application/octet-stream')
+
 
 if __name__ == '__main__':
     # Use threaded=True to handle multiple concurrent requests if needed (Flask dev server default is threaded)

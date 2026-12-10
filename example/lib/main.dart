@@ -3,8 +3,37 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:background_downloader/background_downloader.dart';
+import 'package:background_downloader/callback_task.dart';
+import 'package:background_downloader/hls.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:logging/logging.dart';
+
+String _formatTimeOfDay(DateTime dt) {
+  String twoDigits(int n) => n.toString().padLeft(2, '0');
+  return '${twoDigits(dt.hour)}:${twoDigits(dt.minute)}:${twoDigits(dt.second)}';
+}
+
+/// Top-level callback executed by [CallbackTask] when the scheduled time arrives.
+///
+/// Runs in the background/callback isolate (or main isolate on Desktop) and
+/// returns a [TaskStatusUpdate] carrying [responseBody] so the foreground UI
+/// receives the result via `transfer.result` without polling.
+@pragma('vm:entry-point')
+Future<TaskStatusUpdate?> scheduledExampleCallback(
+  LogicalTaskContext context,
+) async {
+  final scheduledLabel =
+      CallbackTask.dataOf(context)['scheduledAt'] as String? ?? '?';
+  // Brief delay so the UI visibly reflects TaskStatus.running before completion
+  await Future<void>.delayed(const Duration(seconds: 2));
+  final executedLabel = _formatTimeOfDay(DateTime.now());
+  return TaskStatusUpdate(
+    context.task,
+    TaskStatus.complete,
+    null,
+    'Callback ran at $executedLabel (scheduled for $scheduledLabel)',
+  );
+}
 
 void main() {
   Logger.root.onRecord.listen((LogRecord rec) {
@@ -29,6 +58,14 @@ class _MyAppState extends State<MyApp> {
   bool loadAndOpenInProgress = false;
   bool loadABunchInProgress = false;
   String batchProgressMessage = '';
+  late final Future<void> _downloaderReady;
+  bool hlsInProgress = false;
+  String hlsStatusMessage = '';
+  bool callbackInProgress = false;
+  String callbackStatusMessage = '';
+  bool dependentInProgress = false;
+  String dependentStatusMessage = '';
+  final _scaffoldMessengerKey = GlobalKey<ScaffoldMessengerState>();
 
   @override
   void initState() {
@@ -109,7 +146,7 @@ class _MyAppState extends State<MyApp> {
     // Calling FileDownloader().start(autoCleanDatabase: true) enables persistent tracking,
     // automatically handles tasks completed while suspended, reschedules killed tasks,
     // and cleans up old completed records.
-    _initDownloaderAndResumeTransfers();
+    _downloaderReady = _initDownloaderAndResumeTransfers();
   }
 
   /// Initializes the downloader and picks up any transfers that are still in progress
@@ -123,10 +160,14 @@ class _MyAppState extends State<MyApp> {
   /// for any non-final tasks. This re-attaches a `Transfer` handle and automatically populates
   /// `FileDownloader().transfers.notifier` so your UI instantly reflects running transfers.
   Future<void> _initDownloaderAndResumeTransfers() async {
-    // 1. Start downloader with autoCleanDatabase: true
+    // 1. Register built-in LogicalTaskHandlers before starting/resuming
+    await registerHlsLogicalTaskHandler();
+    await registerCallbackLogicalTaskHandler();
+
+    // 2. Start downloader with autoCleanDatabase: true
     await FileDownloader().start(autoCleanDatabase: true);
 
-    // 2. Query persistent database for active tasks from previous sessions
+    // 3. Query persistent database for active tasks from previous sessions
     final records = await FileDownloader().database.allRecords();
     for (final record in records) {
       if (record.status.isNotFinalState) {
@@ -342,6 +383,261 @@ class _MyAppState extends State<MyApp> {
     }
   }
 
+  /// Downloads a public HLS (`.m3u8`) video stream using the built-in
+  /// [HlsDownloadTask] (`LogicalTask` for the `'hls'` protocol).
+  ///
+  /// Demonstrates:
+  /// - Importing `package:background_downloader/hls.dart` and registering the
+  ///   built-in handler via [registerHlsLogicalTaskHandler].
+  /// - Using [HlsDownloadTask.create] to download a multi-variant VOD master
+  ///   playlist (Big Buck Bunny, Blender Foundation open movie hosted by Mux),
+  ///   select a bitrate variant, download segments concurrently with weighted
+  ///   progress, and write a rewritten local `.m3u8` playlist.
+  /// - Tracking live progress and Pause/Resume controls in `Tracked Transfers`,
+  ///   while awaiting `transfer.file` for the local `.m3u8` output.
+  Future<void> processDownloadHls() async {
+    if (hlsInProgress) return;
+    setState(() {
+      hlsInProgress = true;
+      hlsStatusMessage = 'Downloading HLS playlist & segments...';
+    });
+
+    Transfer? transfer;
+    try {
+      await _downloaderReady;
+      await getPermission(PermissionType.notifications);
+      final task = HlsDownloadTask.create(
+        url: 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8',
+        filename: 'big_buck_bunny.m3u8',
+        directory: 'hls/big_buck_bunny',
+        variantSelection: HlsVariantSelection.lowestBandwidth,
+        maxConcurrentSegments: 4,
+        outputMode: HlsOutputMode.localPlaylist,
+        subTaskRetries: 2,
+        allowPause: true,
+        updates: Updates.statusAndProgress,
+        displayName: 'Big Buck Bunny (HLS)',
+      );
+
+      transfer = await FileDownloader().transfers.start(task);
+      final file = await transfer.file;
+
+      final outputFiles = await file.parent
+          .list()
+          .where((entity) => entity is File)
+          .cast<File>()
+          .toList();
+      final segmentFiles = outputFiles.where(
+        (f) => f.uri.pathSegments.last.startsWith('big_buck_bunny_seg_'),
+      );
+      var totalBytes = await file.length();
+      for (final seg in segmentFiles) {
+        totalBytes += await seg.length();
+      }
+      final segmentCount = segmentFiles.length;
+      final totalMb = (totalBytes / (1024 * 1024)).toStringAsFixed(1);
+
+      log.info(
+        'HLS download complete: ${file.path} '
+        '($segmentCount segments, $totalMb MB)',
+      );
+      if (mounted) {
+        setState(() {
+          hlsStatusMessage =
+              'Saved ${file.uri.pathSegments.last} + $segmentCount segments ($totalMb MB)';
+        });
+      }
+    } catch (e) {
+      log.warning('HLS download error: $e');
+      if (mounted) {
+        setState(() {
+          hlsStatusMessage = switch (transfer?.status) {
+            TaskStatus.canceled => '',
+            _ => 'HLS download failed: $e',
+          };
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          hlsInProgress = false;
+        });
+      }
+    }
+  }
+
+  /// Schedules a [CallbackTask] to execute 1 minute from now via
+  /// [TaskOptions.earliestStartTime].
+  ///
+  /// Demonstrates:
+  /// - Importing `package:background_downloader/callback_task.dart` and
+  ///   registering [registerCallbackLogicalTaskHandler].
+  /// - Scheduling a top-level `@pragma('vm:entry-point')` Dart function
+  ///   1 minute in the future.
+  /// - Communicating the callback's output back to the foreground UI via
+  ///   `TaskStatusUpdate.responseBody` / `transfer.result` without polling.
+  Future<void> processScheduledCallback() async {
+    if (callbackInProgress) return;
+    final runAt = DateTime.now().add(const Duration(minutes: 1));
+    final scheduledLabel = _formatTimeOfDay(runAt);
+    setState(() {
+      callbackInProgress = true;
+      callbackStatusMessage =
+          'Scheduled for $scheduledLabel (waiting ~1 min)...';
+    });
+
+    Transfer? transfer;
+    void onStatusChanged() {
+      if (transfer?.status == TaskStatus.running && mounted) {
+        setState(() {
+          callbackStatusMessage = 'Running Dart callback...';
+        });
+      }
+    }
+
+    try {
+      await _downloaderReady;
+      await getPermission(PermissionType.notifications);
+      final task = CallbackTask.create(
+        callback: scheduledExampleCallback,
+        earliestStartTime: runAt,
+        data: {'scheduledAt': scheduledLabel},
+        displayName: 'Scheduled Callback (1 min)',
+        updates: Updates.statusAndProgress,
+      );
+
+      transfer = await FileDownloader().transfers.start(task);
+      transfer.statusNotifier.addListener(onStatusChanged);
+      final result = await transfer.result;
+      if (!mounted) return;
+      final message = switch (result.status) {
+        .complete => result.responseBody ?? 'Scheduled callback complete!',
+        .canceled => '',
+        _ =>
+          'Callback ${result.status.name}: ${result.exception?.description ?? ''}',
+      };
+      setState(() {
+        callbackStatusMessage = message;
+      });
+      if (result.status == TaskStatus.complete) {
+        _scaffoldMessengerKey.currentState?.showSnackBar(
+          SnackBar(content: Text(message)),
+        );
+      }
+    } catch (e) {
+      log.warning('Scheduled callback error: $e');
+      if (mounted) {
+        setState(() {
+          callbackStatusMessage = 'Scheduled callback error: $e';
+        });
+      }
+    } finally {
+      transfer?.statusNotifier.removeListener(onStatusChanged);
+      if (mounted) {
+        setState(() {
+          callbackInProgress = false;
+        });
+      }
+    }
+  }
+
+  /// Demonstrates multi-task dependencies (`startAfterTaskIds` and `startAfterRequires`).
+  ///
+  /// Starts two concurrent downloads (`Step 1A` and `Step 1B`) and immediately
+  /// enqueues `Step 2`, which stays queued until both `Step 1A` and `Step 1B`
+  /// finish with `TaskStatus.complete` (or is canceled if either fails/cancels).
+  Future<void> processDependentTasks() async {
+    if (dependentInProgress) return;
+    setState(() {
+      dependentInProgress = true;
+      dependentStatusMessage = 'Starting Step 1A & Step 1B; Step 2 waiting...';
+    });
+
+    final suffix = Random().nextInt(10000);
+    final task1a = DownloadTask(
+      url: 'https://storage.googleapis.com/approachcharts/test/57MB-test.ZIP',
+      filename: 'Step_1A_$suffix.zip',
+      displayName: 'Step 1A (57 MB)',
+      updates: Updates.statusAndProgress,
+    );
+    final task1b = DownloadTask(
+      url: downloadWithError
+          ? 'https://storage.googleapis.com/approachcharts/test/does_not_exist.zip'
+          : 'https://storage.googleapis.com/approachcharts/test/57MB-test.ZIP',
+      headers: downloadWithError
+          ? const {}
+          : const {'Range': 'bytes=0-29999999'},
+      filename: 'Step_1B_$suffix.zip',
+      displayName: 'Step 1B (30 MB)',
+      updates: Updates.statusAndProgress,
+    );
+    final task2 = DownloadTask(
+      url: 'https://storage.googleapis.com/approachcharts/test/5MB-test.ZIP',
+      filename: 'Step_2_Final_$suffix.zip',
+      displayName: 'Step 2 (Waits for 1A & 1B)',
+      updates: Updates.statusAndProgress,
+      options: TaskOptions(
+        startAfterTaskIds: [task1a.taskId, task1b.taskId],
+        startAfterRequires: TaskStatus.complete,
+      ),
+    );
+
+    Transfer? transfer2;
+    void onStep2StatusChanged() {
+      final status = transfer2?.status;
+      if (!mounted || status == null) return;
+      final message = switch (status) {
+        TaskStatus.enqueued => 'Step 2 queued, waiting for Step 1A & Step 1B',
+        TaskStatus.running => 'Prerequisites complete — running Step 2...',
+        TaskStatus.complete =>
+          'All steps complete! Step 2 finished after 1A & 1B.',
+        TaskStatus.canceled =>
+          'Step 2 canceled (prerequisite did not complete)',
+        _ => 'Step 2 status: ${status.name}',
+      };
+      setState(() {
+        dependentStatusMessage = message;
+      });
+    }
+
+    try {
+      await Future.wait([
+        FileDownloader().transfers.start(task1a),
+        FileDownloader().transfers.start(task1b),
+      ]);
+      transfer2 = await FileDownloader().transfers.start(task2);
+      transfer2.statusNotifier.addListener(onStep2StatusChanged);
+      onStep2StatusChanged();
+
+      final result = await transfer2.result;
+      if (!mounted) return;
+      final snackMessage = switch (result.status) {
+        TaskStatus.complete => 'Dependent Step 2 completed after 1A & 1B!',
+        TaskStatus.canceled => 'Dependent Step 2 canceled because a prerequisite failed or canceled.',
+        _ => 'Dependent Step 2 ended with ${result.status.name}',
+      };
+      setState(() {
+        dependentStatusMessage = snackMessage;
+      });
+      _scaffoldMessengerKey.currentState?.showSnackBar(
+        SnackBar(content: Text(snackMessage)),
+      );
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          dependentStatusMessage = 'Dependent tasks error: $e';
+        });
+      }
+    } finally {
+      transfer2?.statusNotifier.removeListener(onStep2StatusChanged);
+      if (mounted) {
+        setState(() {
+          dependentInProgress = false;
+        });
+      }
+    }
+  }
+
   /// Process destination directory picker on mobile using UriDownloadTask and transfers.start.
   Future<void> processPickDirectory() async {
     final uri = await FileDownloader().uri.pickDirectory();
@@ -384,6 +680,7 @@ class _MyAppState extends State<MyApp> {
     final theme = Theme.of(context);
 
     return MaterialApp(
+      scaffoldMessengerKey: _scaffoldMessengerKey,
       theme: ThemeData(
         useMaterial3: true,
         colorScheme: ColorScheme.fromSeed(
@@ -404,6 +701,9 @@ class _MyAppState extends State<MyApp> {
                 setState(() {
                   mainTransfer = null;
                   batchProgressMessage = '';
+                  hlsStatusMessage = '';
+                  callbackStatusMessage = '';
+                  dependentStatusMessage = '';
                 });
               },
             ),
@@ -516,6 +816,9 @@ class _MyAppState extends State<MyApp> {
                                 transfer: mainTransfer!,
                                 showSpeed: true,
                                 showPercentage: true,
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                ),
                               ),
 
                               // Reactive helper to override Wi-Fi restriction if held
@@ -604,7 +907,7 @@ class _MyAppState extends State<MyApp> {
               const SizedBox(height: 16),
 
               // ---------------------------------------------------------------
-              // SECTION 3: Other Transfer Flows (Load & Open, Batch, URI)
+              // SECTION 3: Other Transfer Flows (Load & Open, Batch, HLS, URI)
               // ---------------------------------------------------------------
               Card(
                 elevation: 1,
@@ -688,8 +991,90 @@ class _MyAppState extends State<MyApp> {
                               : const Text('Start 5'),
                         ),
                       ),
+                      const Divider(),
 
-                      // Workflow 3: URI Directory Picker (Mobile only)
+                      // Workflow 3: HLS Video Download (LogicalTask)
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text(
+                          'Download HLS Video (LogicalTask)',
+                          style: TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        subtitle: Text(
+                          hlsStatusMessage.isNotEmpty ? hlsStatusMessage : 'Downloads Big Buck Bunny (.m3u8) via HlsDownloadTask',
+                        ),
+                        trailing: ElevatedButton(
+                          onPressed: hlsInProgress ? null : processDownloadHls,
+                          child: hlsInProgress
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Text('Download'),
+                        ),
+                      ),
+                      const Divider(),
+
+                      // Workflow 4: Scheduled CallbackTask (1 min)
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text(
+                          'Scheduled Callback (1 min)',
+                          style: TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        subtitle: Text(
+                          callbackStatusMessage.isNotEmpty
+                              ? callbackStatusMessage
+                              : 'Runs a Dart CallbackTask 1 minute from now via earliestStartTime',
+                        ),
+                        trailing: ElevatedButton(
+                          onPressed: callbackInProgress
+                              ? null
+                              : processScheduledCallback,
+                          child: callbackInProgress
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Text('Schedule'),
+                        ),
+                      ),
+
+                      // Workflow 5: Chained / Dependent Tasks
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text(
+                          'Chained / Dependent Tasks',
+                          style: TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        subtitle: Text(
+                          dependentStatusMessage.isNotEmpty
+                              ? dependentStatusMessage
+                              : 'Starts Step 1A & Step 1B concurrently, then runs Step 2 via startAfterTaskIds',
+                        ),
+                        trailing: ElevatedButton(
+                          onPressed: dependentInProgress
+                              ? null
+                              : processDependentTasks,
+                          child: dependentInProgress
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Text('Run Chain'),
+                        ),
+                      ),
+
+                      // Workflow 4: URI Directory Picker (Mobile only)
                       if (onMobile) ...[
                         const Divider(),
                         ListTile(
@@ -753,6 +1138,9 @@ class _MyAppState extends State<MyApp> {
                                   setState(() {
                                     mainTransfer = null;
                                     batchProgressMessage = '';
+                                    hlsStatusMessage = '';
+                                    callbackStatusMessage = '';
+                                    dependentStatusMessage = '';
                                   });
                                 },
                                 child: const Text('Clear All'),
@@ -801,6 +1189,8 @@ class _MyAppState extends State<MyApp> {
                                 transfer: transfer,
                                 showSpeed: true,
                                 showPercentage: true,
+                                showRetryButton: false,
+                                contentPadding: EdgeInsets.zero,
                               );
                             },
                           );

@@ -23,7 +23,7 @@ enum TransferHoldReason {
 /// Represents a single managed background file transfer (download, upload, or data task).
 ///
 /// Returned by [Transfers.start], [Transfers.getOrStart],
-/// and [Transfers.startAll].
+/// [Transfers.startAll], and [Transfers.getOrStartAll].
 ///
 /// Provides reactive [ValueNotifier] handles for Flutter UI data-binding,
 /// broadcast streams for events, and awaitable [result] and [file] Futures.
@@ -185,6 +185,10 @@ class Transfer(
       if (await downloader.resume(dTask)) {
         return true;
       }
+    } else if (updatedTask case final LogicalTask lTask when lTask.allowPause) {
+      if (await downloader.resume(lTask)) {
+        return true;
+      }
     }
     if (status == TaskStatus.enqueued || status == TaskStatus.running) {
       _suppressNextCanceled = true;
@@ -200,6 +204,7 @@ class Transfer(
   /// Pauses this transfer if supported.
   Future<bool> pause() => switch (task) {
     final DownloadTask dTask => downloader.pause(dTask),
+    final LogicalTask lTask => downloader.pause(lTask),
     _ => Future.value(false),
   };
 
@@ -214,6 +219,10 @@ class Transfer(
     }
     if (task case final DownloadTask dTask when dTask.allowPause) {
       if (await downloader.resume(dTask)) {
+        return true;
+      }
+    } else if (task case final LogicalTask lTask when lTask.allowPause) {
+      if (await downloader.resume(lTask)) {
         return true;
       }
     }
@@ -266,8 +275,15 @@ class Transfer(
       _stopStallWatchdog();
       if (update.status == TaskStatus.complete) {
         progressNotifier.value = 1.0;
+        networkSpeedNotifier.value = -1.0;
+        holdReasonNotifier.value = TransferHoldReason.none;
+      } else if (update.status == TaskStatus.canceled) {
+        progressNotifier.value = 0.0;
+        networkSpeedNotifier.value = -1.0;
         holdReasonNotifier.value = TransferHoldReason.none;
       } else if (update.status.isFinalState) {
+        progressNotifier.value ??= 0.0;
+        networkSpeedNotifier.value = -1.0;
         holdReasonNotifier.value = TransferHoldReason.none;
       } else if (update.status == TaskStatus.waitingToRetry) {
         if (!downloader.isConnected) {
@@ -338,7 +354,8 @@ class Transfer(
       try {
         _lastProgressTime = DateTime.now();
         var shouldResume = false;
-        if (task case final DownloadTask dTask when dTask.allowPause) {
+        if (task case final Task t
+            when (t is DownloadTask || t is LogicalTask) && t.allowPause) {
           final pauseWaiter = Completer<void>();
           _pauseCompleter = pauseWaiter;
           final pauseRequested = await pause();

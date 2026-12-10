@@ -43,7 +43,11 @@ private actor ReEnqueueProcessor {
             if timeSinceCreated < 0.3 {
                 try? await _Concurrency.Task.sleep(nanoseconds: UInt64((0.3 - timeSinceCreated) * 1_000_000_000))
             }
-            await item.enqueue()
+            if let hq = BDPlugin.currentHoldingQueue() {
+                await hq.add(item: item)
+            } else {
+                await item.enqueue()
+            }
             try? await _Concurrency.Task.sleep(nanoseconds: 20_000_000)
         }
         isProcessing = false
@@ -75,14 +79,21 @@ class WiFiQueue {
                     self.reEnqueuesDone()
                     return
                 }
+                let retryIds = NativeRetry.allTaskIds()
+                let scheduledIds = NativeScheduled.allTaskIds()
+                let candidates: [(URLSessionTask, Task)] = urlSessionTasks.compactMap { urlSessionTask in
+                    guard (urlSessionTask is URLSessionDownloadTask || urlSessionTask is URLSessionUploadTask),
+                          (urlSessionTask.state == .running || urlSessionTask.state == .suspended),
+                          let task = getTaskFrom(urlSessionTask: urlSessionTask),
+                          !retryIds.contains(task.taskId),
+                          !scheduledIds.contains(task.taskId) else {
+                        return nil
+                    }
+                    return (urlSessionTask, task)
+                }
                 let tasksToCancel = BDPlugin.propertyLock.withLock { () -> [URLSessionTask] in
                     var toCancel = [URLSessionTask]()
-                    for urlSessionTask in urlSessionTasks {
-                        guard (urlSessionTask is URLSessionDownloadTask || urlSessionTask is URLSessionUploadTask),
-                              (urlSessionTask.state == .running || urlSessionTask.state == .suspended),
-                              let task = getTaskFrom(urlSessionTask: urlSessionTask) else {
-                            continue
-                        }
+                    for (urlSessionTask, task) in candidates {
                         // compare with the request the task was created with, which the URLSession
                         // keeps across app launches, so tasks created by an earlier launch are included
                         let urlSessionTaskRequiresWiFi = urlSessionTask.originalRequest?.allowsCellularAccess == false
