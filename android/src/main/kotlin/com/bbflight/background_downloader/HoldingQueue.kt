@@ -251,7 +251,11 @@ class HoldingQueue internal constructor(
         val removedIds = ArrayList<String>(removedStored.size)
         for (stored in removedStored) {
             val task = runCatching { bdJson.decodeFromString<Task>(stored.taskJson) }.getOrNull()
+            val resumeData = stored.resumeDataJson?.let {
+                runCatching { bdJson.decodeFromString<ResumeData>(it) }.getOrNull()
+            }
             if (task != null) {
+                BDPlugin.deleteTempFilesForResumeData(context, task, resumeData)
                 statusEmitter(task, TaskStatus.canceled, null, null, stored.notificationConfigJson)
                 Log.i(BDPlugin.TAG, "Canceled task with id ${task.taskId}")
             }
@@ -277,7 +281,11 @@ class HoldingQueue internal constructor(
         val removedStored = store.deleteByGroup(group)
         for (stored in removedStored) {
             val task = runCatching { bdJson.decodeFromString<Task>(stored.taskJson) }.getOrNull()
+            val resumeData = stored.resumeDataJson?.let {
+                runCatching { bdJson.decodeFromString<ResumeData>(it) }.getOrNull()
+            }
             if (task != null) {
+                BDPlugin.deleteTempFilesForResumeData(context, task, resumeData)
                 statusEmitter(task, TaskStatus.canceled, null, null, stored.notificationConfigJson)
                 Log.i(BDPlugin.TAG, "Canceled task with id ${task.taskId}")
             }

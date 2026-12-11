@@ -176,12 +176,19 @@ open class TaskRunner(
                 BDPlugin.tasksToReEnqueue.remove(task)
             ) {
                 if (status == TaskStatus.paused || status == TaskStatus.canceled || status == TaskStatus.failed) {
+                    val nativeStore = NativeStore.getInstance(context)
+                    val reEnqueueResumeData = if (status == TaskStatus.paused) {
+                        nativeStore.getResumeData(task.taskId)
+                    } else {
+                        nativeStore.deleteResumeData(task.taskId)
+                        null
+                    }
                     WiFi.reEnqueue(
                         EnqueueItem(
                             context,
                             task,
                             BDPlugin.notificationConfigJsonStrings[task.taskId],
-                            BDPlugin.localResumeData[task.taskId]
+                            reEnqueueResumeData
                         )
                     )
                 }
@@ -364,6 +371,43 @@ open class TaskRunner(
                     charSet = null
                 )
 
+            if (modifiedStatus == TaskStatus.paused && task.logicalParentId() == null) {
+                val nativeStore = NativeStore.getInstance(context)
+                if (task.group != chunkGroup) {
+                    nativeStore.putPausedTask(task)
+                }
+                val resolvedCanResume = if (task.isLogicalTask()) {
+                    BDPlugin.getTaskCanResume(task.taskId) ?: task.allowPause
+                } else {
+                    nativeStore.hasResumeData(task.taskId)
+                }
+                if (task.isLogicalTask() && resolvedCanResume) {
+                    nativeStore.putResumeData(ResumeData(task, "", 0L, null))
+                }
+                if (resolvedCanResume) {
+                    BDPlugin.clearTaskCanResume(task.taskId, completeWaitersWith = true)
+                } else {
+                    BDPlugin.setTaskCanResume(task.taskId, false)
+                }
+            }
+            if (modifiedStatus.isFinalState() && task.logicalParentId() == null) {
+                val nativeStore = NativeStore.getInstance(context)
+                nativeStore.deletePausedTask(task.taskId)
+                if (modifiedStatus != TaskStatus.failed) {
+                    nativeStore.deleteResumeData(task.taskId)
+                }
+                val finalCanResume = if (modifiedStatus == TaskStatus.failed) {
+                    nativeStore.hasResumeData(task.taskId)
+                } else {
+                    false
+                }
+                if (finalCanResume) {
+                    BDPlugin.clearTaskCanResume(task.taskId, completeWaitersWith = true)
+                } else {
+                    BDPlugin.setTaskCanResume(task.taskId, false)
+                }
+            }
+
             // Post update if task expects one
             if (canSendStatusUpdate && task.providesStatusUpdates()) {
                 val statusUpdateJson = bdJson.encodeToString<TaskStatusUpdate>(taskStatusUpdate)
@@ -496,20 +540,15 @@ open class TaskRunner(
         }
 
         /**
-         * Send 'canResume' message via the background channel to Flutter
+         * Record whether [task] supports pause/resume natively
          */
         suspend fun processCanResume(task: Task, canResume: Boolean) {
             if (task.logicalParentId() != null) return
-            postOnBackgroundChannel("canResume", task, canResume)
+            BDPlugin.setTaskCanResume(task.taskId, canResume)
         }
 
         /**
-         * Process resume information
-         *
-         * Attempts to post this to the Dart side via background channel. If that is not
-         * successful, stores the resume data locally for later retrieval by the Dart side.
-         *
-         * Also stores a copy in memory locally, to allow notifications to resume a task
+         * Process resume information by storing [resumeData] natively in [NativeStore].
          */
         suspend fun processResumeData(
             resumeData: ResumeData,
@@ -522,24 +561,9 @@ open class TaskRunner(
                 }
                 return
             }
-            BDPlugin.localResumeData[resumeData.task.taskId] = resumeData
-            postOnBackgroundChannel(
-                "resumeData", resumeData.task, mutableListOf(
-                    resumeData.data,
-                    resumeData.requiredStartByte,
-                    resumeData.eTag
-                ), onFail =
-                    {
-                        // unsuccessful post, so store locally
-                        Log.d(TAG, "Could not post resume data -> storing locally")
-                        if (context != null) {
-                            NativeStore.getInstance(context).put(
-                                NativeStoreNamespaces.RESUME_DATA,
-                                resumeData.task.taskId,
-                                bdJson.encodeToString<ResumeData>(resumeData)
-                            )
-                        }
-                    })
+            if (context != null) {
+                NativeStore.getInstance(context).putResumeData(resumeData)
+            }
         }
 
     }

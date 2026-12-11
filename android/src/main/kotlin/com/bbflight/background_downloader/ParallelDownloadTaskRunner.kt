@@ -81,6 +81,8 @@ class ParallelDownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) 
                                     chunks = it
                                 }
                             }
+                            taskCanResume = task.allowPause
+                            processCanResume(task, taskCanResume)
                             for (chunk in createdChunks) {
                                 // Ask Dart side to enqueue the child task. Updates related to the child
                                 // will be sent to this (parent) task (the child's metaData is the parent taskId).
@@ -123,14 +125,25 @@ class ParallelDownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) 
                             }
                         }
                     } else {
-                        // resume: reconstruct [chunks] and wait for all chunk tasks to complete.
-                        // The Dart side will resume each chunk task, so we just wait for the
-                        // completer to complete
+                        // resume: reconstruct [chunks] and enqueue each non-complete chunk natively
                         val decoded = bdJson.decodeFromString<List<Chunk>>(chunksJsonString)
                         stateMutex.withLock {
                             chunks = decoded
                             parallelDownloadContentLength = decoded.fold(0L) { acc, chunk ->
                                 acc + chunk.toByte - chunk.fromByte + 1
+                            }
+                        }
+                        taskCanResume = task.allowPause
+                        processCanResume(task, taskCanResume)
+                        val nativeStore = NativeStore.getInstance(context.appContext)
+                        for (chunk in decoded) {
+                            if (chunk.status != TaskStatus.complete) {
+                                val chunkResumeData = nativeStore.getResumeData(chunk.task.taskId)
+                                BDPlugin.enqueueChunkTask(
+                                    context.appContext,
+                                    chunk.task,
+                                    chunkResumeData
+                                )
                             }
                         }
                     }
@@ -148,11 +161,23 @@ class ParallelDownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) 
                         // 'pause' is signalled by adding the taskId to a static list
                         if (BDPlugin.pausedTaskIds.remove(task.taskId)) {
                             pauseAllChunkTasks()
+                            val nativeStore = NativeStore.getInstance(context.appContext)
+                            val deadline = System.currentTimeMillis() + 2000L
+                            while (System.currentTimeMillis() < deadline) {
+                                val pendingChunkIds = stateMutex.withLock {
+                                    chunks.filter {
+                                        it.status != TaskStatus.complete && !it.status.isFinalState()
+                                    }.map { it.task.taskId }
+                                }
+                                if (pendingChunkIds.all { nativeStore.hasResumeData(it) }) {
+                                    break
+                                }
+                                delay(50)
+                            }
                             val chunksSnapshot = stateMutex.withLock { chunks.toList() }
-                            postOnBackgroundChannel(
-                                "resumeData",
-                                task,
-                                bdJson.encodeToString<List<Chunk>>(chunksSnapshot)
+                            val chunksJson = bdJson.encodeToString<List<Chunk>>(chunksSnapshot)
+                            nativeStore.putResumeData(
+                                ResumeData(task, chunksJson, -1L, null)
                             )
                             parallelTaskStatusUpdateCompleter.complete(TaskStatus.paused)
                             break
@@ -320,27 +345,32 @@ class ParallelDownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) 
 
     /**
      * Cancel the tasks associated with each chunk
-     *
-     * Accomplished by sending list of taskIds to cancel to the NativeDownloader
      */
     suspend fun cancelAllChunkTasks() {
-        val chunkIds = stateMutex.withLock { chunks.map { it.task.taskId } }
-        postOnBackgroundChannel(
-            "cancelTasksWithId",
-            task,
-            bdJson.encodeToString<List<String>>(chunkIds)
-        )
+        val chunkTasks = stateMutex.withLock { chunks.map { it.task } }
+        val chunkIds = chunkTasks.map { it.taskId }
+        BDPlugin.cancelTasksWithIds(context.appContext, chunkIds)
+        val store = NativeStore.getInstance(context.appContext)
+        for (chunkTask in chunkTasks) {
+            val chunkResume = store.getResumeData(chunkTask.taskId)
+            if (chunkResume != null && chunkResume.data.isNotEmpty()) {
+                runCatching { File(chunkResume.data).delete() }
+            }
+            store.deleteResumeData(chunkTask.taskId)
+            runCatching { File(chunkTask.filePath(context.appContext)).delete() }
+        }
     }
 
     /**
-     * Pause the tasks associated with each chunk
-     *
-     * Accomplished by sending a json decoded list of tasks to cancel
-     * to the NativeDownloader
+     * Pause the tasks associated with each non-complete chunk natively
      */
     private suspend fun pauseAllChunkTasks() {
-        val chunkTasks = stateMutex.withLock { chunks.map { it.task } }
-        postOnBackgroundChannel("pauseTasks", task, bdJson.encodeToString<List<Task>>(chunkTasks))
+        val chunkTasks = stateMutex.withLock {
+            chunks.filter { it.status != TaskStatus.complete }.map { it.task }
+        }
+        for (chunkTask in chunkTasks) {
+            BDPlugin.pauseSingleTask(context.appContext, chunkTask.taskId)
+        }
     }
 
     /**

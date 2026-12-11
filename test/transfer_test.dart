@@ -117,9 +117,43 @@ void main() {
                 }
                 return true;
               case 'pause':
-              case 'resume':
               case 'cancelTasksWithIds':
                 return true;
+              case 'resume':
+                final args = call.arguments as List;
+                final taskJson =
+                    jsonDecode(args[0] as String) as Map<String, dynamic>;
+                final taskId = taskJson['taskId'] as String?;
+                return taskId != null &&
+                    testStorage.resumeData.containsKey(taskId);
+              case 'taskCanResume':
+                final taskJson = jsonDecode(
+                  call.arguments as String,
+                ) as Map<String, dynamic>;
+                final taskId = taskJson['taskId'] as String?;
+                return taskId != null &&
+                    testStorage.resumeData.containsKey(taskId);
+              case 'pausedTasks':
+                final group = call.arguments as String?;
+                return testStorage.pausedTasks.values
+                    .where((t) => group == null || t.group == group)
+                    .map((t) => jsonEncode(t.toJson()))
+                    .toList();
+              case 'getResumeData':
+                final rd = testStorage.resumeData[call.arguments as String];
+                return rd == null ? null : jsonEncode(rd.toJson());
+              case 'setResumeData':
+                final rd = ResumeData.fromJsonString(call.arguments as String);
+                testStorage.resumeData[rd.taskId] = rd;
+                return true;
+              case 'removeResumeData':
+                final taskId = call.arguments as String?;
+                if (taskId == null) {
+                  testStorage.resumeData.clear();
+                } else {
+                  testStorage.resumeData.remove(taskId);
+                }
+                return null;
               case 'enqueueAll':
                 final tasksJson =
                     jsonDecode(call.arguments[0] as String) as List;
@@ -143,6 +177,8 @@ void main() {
 
   setUp(() {
     testStorage.records.clear();
+    testStorage.resumeData.clear();
+    testStorage.pausedTasks.clear();
     methodCalls.clear();
   });
 
@@ -2165,12 +2201,12 @@ void main() {
       await Future.delayed(const Duration(milliseconds: 220));
       expect(methodCalls, equals(['pause']));
 
-      // Emit paused -> unblocks stall recovery to call resume (NativeDownloader invokes 'enqueue' with resumeData)
+      // Emit paused -> unblocks stall recovery to call resume (NativeDownloader invokes 'resume')
       FileDownloader().downloaderForTesting.processStatusUpdate(
         TaskStatusUpdate(task, TaskStatus.paused),
       );
       await Future.delayed(const Duration(milliseconds: 50));
-      expect(methodCalls, equals(['pause', 'enqueue']));
+      expect(methodCalls, equals(['pause', 'resume']));
 
       // 3. Disposing stops timer and guards late updates without error
       transfer.dispose();

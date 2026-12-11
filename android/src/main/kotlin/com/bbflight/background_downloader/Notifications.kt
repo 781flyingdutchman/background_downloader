@@ -6,6 +6,7 @@ import android.app.ForegroundServiceStartNotAllowedException
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.job.JobScheduler
 import android.app.job.JobService
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
@@ -239,6 +240,80 @@ class NotificationReceiver : BroadcastReceiver() {
             "com.bbflight.background_downloader.notificationType" // ordinal of enum
         const val keyNotificationId = "com.bbflight.background_downloader.notificationId"
         const val keyTapToken = "com.bbflight.background_downloader.tapToken"
+
+        private val resumeMutex = Mutex()
+
+        internal enum class ResumeActionKind {
+            resumeWithData,
+            restartWithoutResumeData,
+            ignoreAlreadyActive,
+            cancelMissingTask
+        }
+
+        internal data class ResumeActionPlan(
+            val kind: ResumeActionKind,
+            val task: Task? = null,
+            val resumeData: ResumeData? = null
+        )
+
+        internal fun resolveResumeData(
+            taskId: String,
+            store: KeyValueStore
+        ): ResumeData? =
+            store.getResumeData(taskId)
+
+        internal fun planResumeAction(
+            taskId: String,
+            parsedTask: Task?,
+            notificationConfigJsonString: String?,
+            isTaskAlreadyActive: Boolean,
+            store: KeyValueStore
+        ): ResumeActionPlan {
+            if (isTaskAlreadyActive) {
+                return ResumeActionPlan(ResumeActionKind.ignoreAlreadyActive)
+            }
+            val resumeData = resolveResumeData(taskId, store)
+            return when {
+                resumeData != null && notificationConfigJsonString != null -> ResumeActionPlan(
+                    ResumeActionKind.resumeWithData,
+                    task = resumeData.task,
+                    resumeData = resumeData
+                )
+                parsedTask != null && notificationConfigJsonString != null -> ResumeActionPlan(
+                    ResumeActionKind.restartWithoutResumeData,
+                    task = parsedTask,
+                    resumeData = null
+                )
+                else -> ResumeActionPlan(
+                    ResumeActionKind.cancelMissingTask,
+                    task = parsedTask
+                )
+            }
+        }
+
+        internal suspend fun isTaskActiveOnPlatform(context: Context, taskId: String): Boolean {
+            if (BDPlugin.activeUidtJobTaskIds.contains(taskId)) {
+                return true
+            }
+            if (Build.VERSION.SDK_INT >= 34) {
+                val jobScheduler =
+                    context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
+                jobScheduler?.getPendingJob(taskId.hashCode())?.let { jobInfo ->
+                    val jobTaskJson = jobInfo.extras.getString(TaskWorker.keyTask)
+                    if (jobTaskJson != null) {
+                        val jobTask =
+                            runCatching { bdJson.decodeFromString<Task>(jobTaskJson) }.getOrNull()
+                        if (jobTask?.taskId == taskId) {
+                            return true
+                        }
+                    }
+                }
+            }
+            val workInfos = withContext(Dispatchers.IO) {
+                WorkManager.getInstance(context).getWorkInfosByTag("taskId=$taskId").get()
+            }
+            return workInfos.any { !it.state.isFinished }
+        }
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -293,12 +368,13 @@ class NotificationReceiver : BroadcastReceiver() {
 
             actionCancelInactive -> {
                 val taskJsonString = bundle.getString(keyTask)
+                val notificationConfigJsonString = bundle.getString(keyNotificationConfig)
                 if (taskJsonString != null) {
                     val task = bdJson.decodeFromString<Task>(taskJsonString)
                     if (task.isLogicalTask() || LogicalTaskManager.hasTask(context, task.taskId)) {
                         LogicalTaskManager.cancel(context, task.taskId)
                     } else {
-                        BDPlugin.cancelInactiveTask(context, task)
+                        BDPlugin.cancelInactiveTask(context, task, notificationConfigJsonString)
                     }
                     with(NotificationManagerCompat.from(context)) {
                         cancel(task.taskId.hashCode())
@@ -319,92 +395,70 @@ class NotificationReceiver : BroadcastReceiver() {
             actionResume -> {
                 val taskJsonString = bundle.getString(keyTask)
                 val notificationConfigJsonString = bundle.getString(keyNotificationConfig)
-                if (taskJsonString != null) {
-                    val parsedTask = try {
+                val parsedTask = if (taskJsonString != null) {
+                    try {
                         bdJson.decodeFromString<Task>(taskJsonString)
                     } catch (_: Exception) {
                         null
                     }
-                    if (parsedTask != null && (parsedTask.isLogicalTask() || LogicalTaskManager.hasTask(context, taskId))) {
-                        LogicalTaskManager.resume(context, parsedTask, notificationConfigJsonString)
-                        return
-                    }
+                } else {
+                    null
                 }
-                val resumeData = BDPlugin.localResumeData[taskId]
-                if (resumeData != null) {
-                    if (notificationConfigJsonString != null) {
-                        try {
-                            attemptResume(
-                                context,
-                                taskId,
-                                resumeData,
-                                notificationConfigJsonString
+                if (parsedTask != null && (parsedTask.isLogicalTask() || LogicalTaskManager.hasTask(context, taskId))) {
+                    LogicalTaskManager.resume(context, parsedTask, notificationConfigJsonString)
+                    return
+                }
+                resumeMutex.withLock {
+                    val plan = planResumeAction(
+                        taskId = taskId,
+                        parsedTask = parsedTask,
+                        notificationConfigJsonString = notificationConfigJsonString,
+                        isTaskAlreadyActive = isTaskActiveOnPlatform(context, taskId),
+                        store = NativeStore.getInstance(context)
+                    )
+                    when (plan.kind) {
+                        ResumeActionKind.ignoreAlreadyActive -> {
+                            Log.i(TAG, "TaskId $taskId is already active; ignoring duplicate resume")
+                        }
+
+                        ResumeActionKind.resumeWithData -> {
+                            attemptResumeWithForegroundRetry(
+                                context = context,
+                                taskId = taskId,
+                                task = plan.task!!,
+                                resumeData = plan.resumeData,
+                                notificationConfigJsonString = notificationConfigJsonString
                             )
-                        } catch (e: Exception) {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
-                                // If resume button is clicked when app is in background,
-                                // bring app to foreground before attempting resume.
-                                val launchIntent =
-                                    context.packageManager.getLaunchIntentForPackage(
-                                        context.packageName
-                                    )?.apply {
-                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    }
-                                if (launchIntent != null) {
-                                    CoroutineScope(Dispatchers.Main).launch {
-                                        try {
-                                            // Start the activity, wait, then resume
-                                            context.startActivity(launchIntent)
-                                            delay(3000)
-                                            attemptResume(
-                                                context,
-                                                taskId,
-                                                resumeData,
-                                                notificationConfigJsonString
-                                            )
-                                        } catch (activityException: ActivityNotFoundException) {
-                                            Log.e(
-                                                TAG,
-                                                "When resuming taskId $taskId, could not find activity to launch for package ${context.packageName}",
-                                                activityException
-                                            )
-                                        } catch (securityException: SecurityException) {
-                                            Log.e(
-                                                TAG,
-                                                "When resuming taskId $taskId, SecurityException starting activity: ${securityException.message}",
-                                                securityException
-                                            )
-                                        } catch (e: Exception) {
-                                            Log.e(
-                                                TAG,
-                                                "Exception resuming taskId $taskId: ${e.message}",
-                                                e
-                                            )
-                                        }
-                                    }
-                                } else {
-                                    Log.e(
-                                        TAG,
-                                        "When resuming taskId $taskId, could not get launch intent for package ${context.packageName}"
-                                    )
-                                }
+                        }
+
+                        ResumeActionKind.restartWithoutResumeData -> {
+                            Log.i(TAG, "Resume data for taskId $taskId no longer available: restarting")
+                            attemptResumeWithForegroundRetry(
+                                context = context,
+                                taskId = taskId,
+                                task = plan.task!!,
+                                resumeData = null,
+                                notificationConfigJsonString = notificationConfigJsonString
+                            )
+                        }
+
+                        ResumeActionKind.cancelMissingTask -> {
+                            if (plan.task != null) {
+                                BDPlugin.cancelInactiveTask(
+                                    context,
+                                    plan.task,
+                                    notificationConfigJsonString
+                                )
                             } else {
-                                Log.e(
-                                    TAG,
-                                    "Error resuming taskId $taskId: ${e.message}",
-                                    e
+                                BDPlugin.cancelActiveTaskWithId(
+                                    context, taskId, WorkManager.getInstance(context)
                                 )
                             }
+                            with(NotificationManagerCompat.from(context)) {
+                                cancel(taskId.hashCode())
+                            }
                         }
-                    } else {
-                        BDPlugin.cancelActiveTaskWithId(
-                            context, taskId, WorkManager.getInstance(context)
-                        )
                     }
-                } else {
-                    BDPlugin.cancelActiveTaskWithId(
-                        context, taskId, WorkManager.getInstance(context)
-                    )
                 }
             }
 
@@ -412,22 +466,97 @@ class NotificationReceiver : BroadcastReceiver() {
         }
     }
 
+    private suspend fun attemptResumeWithForegroundRetry(
+        context: Context,
+        taskId: String,
+        task: Task,
+        resumeData: ResumeData?,
+        notificationConfigJsonString: String?
+    ) {
+        try {
+            attemptResume(
+                context,
+                taskId,
+                task,
+                resumeData,
+                notificationConfigJsonString
+            )
+        } catch (e: Exception) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
+                // If resume button is clicked when app is in background,
+                // bring app to foreground before attempting resume.
+                val launchIntent =
+                    context.packageManager.getLaunchIntentForPackage(
+                        context.packageName
+                    )?.apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                if (launchIntent != null) {
+                    CoroutineScope(Dispatchers.Main).launch {
+                        try {
+                            // Start the activity, wait, then resume
+                            context.startActivity(launchIntent)
+                            delay(3000)
+                            attemptResume(
+                                context,
+                                taskId,
+                                task,
+                                resumeData,
+                                notificationConfigJsonString
+                            )
+                        } catch (activityException: ActivityNotFoundException) {
+                            Log.e(
+                                TAG,
+                                "When resuming taskId $taskId, could not find activity to launch for package ${context.packageName}",
+                                activityException
+                            )
+                        } catch (securityException: SecurityException) {
+                            Log.e(
+                                TAG,
+                                "When resuming taskId $taskId, SecurityException starting activity: ${securityException.message}",
+                                securityException
+                            )
+                        } catch (e: Exception) {
+                            Log.e(
+                                TAG,
+                                "Exception resuming taskId $taskId: ${e.message}",
+                                e
+                            )
+                        }
+                    }
+                } else {
+                    Log.e(
+                        TAG,
+                        "When resuming taskId $taskId, could not get launch intent for package ${context.packageName}"
+                    )
+                }
+            } else {
+                Log.e(
+                    TAG,
+                    "Error resuming taskId $taskId: ${e.message}",
+                    e
+                )
+            }
+        }
+    }
+
     private suspend fun attemptResume(
         context: Context,
         taskId: String,
-        resumeData: ResumeData,
+        task: Task,
+        resumeData: ResumeData?,
         notificationConfigJsonString: String?
     ) {
         BDPlugin.pausedTaskIds.remove(taskId) // reset flag from an earlier pause
         if (!BDPlugin.doEnqueue(
                 context,
-                resumeData.task,
+                task,
                 notificationConfigJsonString,
                 resumeData
             )
         ) {
             Log.i(TAG, "Could not enqueue taskId $taskId to resume")
-            BDPlugin.ensureHoldingQueue(context)?.taskFinished(resumeData.task)
+            BDPlugin.ensureHoldingQueue(context)?.taskFinished(task)
         } else {
             Log.i(TAG, "Resumed taskId $taskId from notification")
         }
@@ -843,6 +972,15 @@ object NotificationService {
         }
     }
 
+    internal fun resolveNotificationButtonText(
+        key: String,
+        buttonTextMap: Map<String, String> = BDPlugin.notificationButtonText,
+        fallbackProvider: () -> String
+    ): String = buttonTextMap[key]?.takeIf { it.isNotEmpty() } ?: fallbackProvider()
+
+    private fun notificationButtonText(context: Context, key: String, resId: Int): String =
+        resolveNotificationButtonText(key) { context.getString(resId) }
+
     /**
      * Add action to notification via buttons or tap
      *
@@ -871,11 +1009,15 @@ object NotificationService {
                     taskWorker.appContext,
                     taskWorker.notificationId,
                     cancelIntent,
-                    PendingIntent.FLAG_IMMUTABLE
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
                 builder.addAction(
                     R.drawable.outline_cancel_24,
-                    BDPlugin.notificationButtonText["Cancel"],
+                    notificationButtonText(
+                        taskWorker.appContext,
+                        "Cancel",
+                        R.string.bg_downloader_cancel
+                    ),
                     cancelPendingIntent
                 )
                 if (taskWorker.taskCanResume && (taskWorker.notificationConfig?.paused != null)) {
@@ -890,11 +1032,15 @@ object NotificationService {
                         taskWorker.appContext,
                         taskWorker.notificationId,
                         pauseIntent,
-                        PendingIntent.FLAG_IMMUTABLE
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                     )
                     builder.addAction(
                         R.drawable.outline_pause_24,
-                        BDPlugin.notificationButtonText["Pause"],
+                        notificationButtonText(
+                            taskWorker.appContext,
+                            "Pause",
+                            R.string.bg_downloader_pause
+                        ),
                         pausePendingIntent
                     )
                 }
@@ -907,6 +1053,10 @@ object NotificationService {
                     putString(
                         NotificationReceiver.keyTask, taskJsonString
                     )
+                    putString(
+                        NotificationReceiver.keyNotificationConfig,
+                        taskWorker.notificationConfigJsonString
+                    )
                 }
                 val cancelIntent = Intent(
                     taskWorker.appContext, NotificationReceiver::class.java
@@ -918,11 +1068,15 @@ object NotificationService {
                     taskWorker.appContext,
                     taskWorker.notificationId,
                     cancelIntent,
-                    PendingIntent.FLAG_IMMUTABLE
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
                 builder.addAction(
                     R.drawable.outline_cancel_24,
-                    BDPlugin.notificationButtonText["Cancel"],
+                    notificationButtonText(
+                        taskWorker.appContext,
+                        "Cancel",
+                        R.string.bg_downloader_cancel
+                    ),
                     cancelPendingIntent
                 )
                 // resume button
@@ -946,11 +1100,15 @@ object NotificationService {
                     taskWorker.appContext,
                     taskWorker.notificationId,
                     resumeIntent,
-                    PendingIntent.FLAG_IMMUTABLE
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
                 builder.addAction(
                     R.drawable.outline_play_arrow_24,
-                    BDPlugin.notificationButtonText["Resume"],
+                    notificationButtonText(
+                        taskWorker.appContext,
+                        "Resume",
+                        R.string.bg_downloader_resume
+                    ),
                     resumePendingIntent
                 )
             }
@@ -1027,11 +1185,15 @@ object NotificationService {
                 taskWorker.appContext,
                 groupNotification.notificationId,
                 cancelIntent,
-                PendingIntent.FLAG_IMMUTABLE
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             builder.addAction(
                 R.drawable.outline_cancel_24,
-                BDPlugin.notificationButtonText["Cancel"],
+                notificationButtonText(
+                    taskWorker.appContext,
+                    "Cancel",
+                    R.string.bg_downloader_cancel
+                ),
                 cancelPendingIntent
             )
         }

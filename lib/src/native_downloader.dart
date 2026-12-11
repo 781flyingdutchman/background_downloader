@@ -103,6 +103,9 @@ abstract base class NativeDownloader extends BaseDownloader {
   @override
   bool get handlesRetriesNatively => handlesRetriesNativelyForTesting ?? true;
 
+  @override
+  bool get handlesResumeNatively => true;
+
   /// Initializes the background channel and starts listening for messages from
   /// the native side
   @override
@@ -271,18 +274,24 @@ abstract base class NativeDownloader extends BaseDownloader {
         }
 
       case ('canResume', final bool canResume):
-        setCanResume(task, canResume);
+        if (!handlesResumeNatively) {
+          setCanResume(task, canResume);
+        }
 
       // resumeData Android and Desktop variant
       case (
         'resumeData',
         [final String data, final int requiredStartByte, final String? eTag],
       ):
-        setResumeData(ResumeData(task, data, requiredStartByte, eTag));
+        if (!handlesResumeNatively) {
+          await setResumeData(ResumeData(task, data, requiredStartByte, eTag));
+        }
 
       // resumeData iOS and ParallelDownloads variant
       case ('resumeData', final String data):
-        setResumeData(ResumeData(task, data));
+        if (!handlesResumeNatively) {
+          await setResumeData(ResumeData(task, data));
+        }
 
       case ('notificationTap', final int notificationTypeOrdinal):
         final notificationType =
@@ -360,8 +369,10 @@ abstract base class NativeDownloader extends BaseDownloader {
         }
       }
     }
-    for (final task in taskList.where((task) => task.allowPause)) {
-      canResumeTask[task] = Completer();
+    if (!handlesResumeNatively) {
+      for (final task in taskList.where((task) => task.allowPause)) {
+        canResumeTask[task] = Completer();
+      }
     }
     taskList.forEach(registerTaskNotificationConfig);
     final (
@@ -415,7 +426,11 @@ abstract base class NativeDownloader extends BaseDownloader {
         ]) ??
         [];
     final tasks = await JsonProcessor().decodeTaskList(result);
-    return [...retryAndPausedTasks, ...tasks];
+    final seenIds = <String>{};
+    return [
+      for (final task in [...retryAndPausedTasks, ...tasks])
+        if (seenIds.add(task.taskId)) task,
+    ];
   }
 
   @override
@@ -457,48 +472,76 @@ abstract base class NativeDownloader extends BaseDownloader {
 
   @override
   Future<bool> resume(Task task) async {
-    if (await super.resume(task)) {
-      task = awaitTasks.containsKey(task)
-          ? awaitTasks.keys.firstWhere(
-              (awaitTask) => awaitTask.taskId == task.taskId,
-            )
-          : task;
-      if (task is LogicalTask) {
-        await _registerCallbackDispatcher(task);
-        final notificationConfig = notificationConfigForTask(task);
-        return await methodChannel.invokeMethod<bool>('resumeLogicalTask', [
-              jsonEncode(task.toJson()),
-              if (notificationConfig != null)
-                jsonEncode(notificationConfig.toJson())
-              else
-                null,
-            ]) ??
-            false;
-      }
-      final taskResumeData = await getResumeData(task.taskId);
-      if (taskResumeData != null) {
-        await _registerCallbackDispatcher(task);
-        final notificationConfig = notificationConfigForTask(task);
-        final enqueueSuccess =
-            await methodChannel.invokeMethod<bool>('enqueue', [
-              jsonEncode(task.toJson()),
-              if (notificationConfig != null)
-                jsonEncode(notificationConfig.toJson())
-              else
-                null,
-              taskResumeData.data,
-              taskResumeData.requiredStartByte,
-              taskResumeData.eTag,
-            ]) ??
-            false;
-        if (enqueueSuccess && task is ParallelDownloadTask) {
-          return resumeChunkTasks(task, taskResumeData);
-        }
-        return enqueueSuccess;
+    await super.resume(task);
+    task = awaitTasks.containsKey(task)
+        ? awaitTasks.keys.firstWhere(
+            (awaitTask) => awaitTask.taskId == task.taskId,
+          )
+        : task;
+    await _registerCallbackDispatcher(task);
+    registerTaskNotificationConfig(task);
+    final notificationConfig = notificationConfigForTask(task);
+    return await methodChannel.invokeMethod<bool>('resume', [
+          jsonEncode(task.toJson()),
+          if (notificationConfig != null)
+            jsonEncode(notificationConfig.toJson())
+          else
+            null,
+        ]) ??
+        false;
+  }
+
+  @override
+  Future<bool> taskCanResume(Task task) async =>
+      await methodChannel.invokeMethod<bool>(
+        'taskCanResume',
+        jsonEncode(task.toJson()),
+      ) ??
+      false;
+
+  @override
+  Future<List<Task>> getPausedTasks() async {
+    final result =
+        await methodChannel.invokeMethod<List<dynamic>?>('pausedTasks') ?? [];
+    return JsonProcessor().decodeTaskList(result);
+  }
+
+  @override
+  Future<Task?> getPausedTask(String taskId) async {
+    final tasks = await getPausedTasks();
+    for (final task in tasks) {
+      if (task.taskId == taskId) {
+        return task;
       }
     }
-    return false;
+    return null;
   }
+
+  @override
+  Future<void> setPausedTask(Task task) async {}
+
+  @override
+  Future<void> removePausedTask([String? taskId]) async {}
+
+  @override
+  Future<ResumeData?> getResumeData(String taskId) async {
+    final raw = await methodChannel.invokeMethod<String?>(
+      'getResumeData',
+      taskId,
+    );
+    if (raw == null || raw.isEmpty) {
+      return null;
+    }
+    return ResumeData.fromJsonString(raw);
+  }
+
+  @override
+  Future<void> setResumeData(ResumeData resumeData) => methodChannel
+      .invokeMethod<bool>('setResumeData', jsonEncode(resumeData.toJson()));
+
+  @override
+  Future<void> removeResumeData([String? taskId]) =>
+      methodChannel.invokeMethod<void>('removeResumeData', taskId);
 
   @override
   Future<bool> requireWiFi(

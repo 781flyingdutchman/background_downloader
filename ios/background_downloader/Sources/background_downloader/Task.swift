@@ -390,7 +390,7 @@ struct TaskProgressUpdate: Encodable {
 }
 
 /** Holds data associated with a resume, for local storage */
-struct ResumeData: Encodable {
+struct ResumeData: Codable {
     var task: Task
     var data: String
 }
