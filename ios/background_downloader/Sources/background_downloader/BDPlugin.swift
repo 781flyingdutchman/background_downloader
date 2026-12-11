@@ -1593,9 +1593,11 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                     break
                 }
                 UrlSessionDelegate.createUrlSession()
-                let isAlreadyActive = await UrlSessionDelegate.getUrlSessionTaskWithId(taskId: task.taskId) != nil
+                let hasActiveSessionTask = await UrlSessionDelegate.getUrlSessionTaskWithId(taskId: task.taskId) != nil
+                let isHeldInQueue = await BDPlugin.currentHoldingQueue()?.isEnqueued(task.taskId) ?? false
+                let isAlreadyActive = hasActiveSessionTask
                     || ParallelDownloader.getDownload(for: task.taskId) != nil
-                    || (await BDPlugin.currentHoldingQueue()?.isEnqueued(task.taskId) ?? false)
+                    || isHeldInQueue
                 if isAlreadyActive {
                     os_log("TaskId %@ is already active; ignoring duplicate resume", log: log, type: .info, task.taskId)
                     break
