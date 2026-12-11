@@ -1018,7 +1018,8 @@ abstract base class BaseDownloader {
   }
 
   /// Per-task progress-aware retry tracking for non-native (Desktop) retries.
-  final _retryProgressStates = <String, ({int highWaterMarkBytes, int totalRetriesUsed})>{};
+  final _retryProgressStates =
+      <String, ({int highWaterMarkBytes, int totalRetriesUsed})>{};
   static final _retryJitterRandom = Random();
 
   /// Evaluates whether a failed [task] should be retried, taking into account
@@ -1033,7 +1034,8 @@ abstract base class BaseDownloader {
     Duration delay,
     int highWaterMarkBytes,
     int totalRetriesUsed,
-  }) evaluateRetry({
+  })
+  evaluateRetry({
     required Task task,
     required int durableBytes,
     required int highWaterMarkBytes,
@@ -1072,10 +1074,13 @@ abstract base class BaseDownloader {
       );
     }
 
-    final madeProgress = config.resetRetriesOnProgress &&
+    final madeProgress =
+        config.resetRetriesOnProgress &&
         durableBytes > 0 &&
         (durableBytes - highWaterMarkBytes) >= config.minProgressBytes;
-    final effectiveRemaining = madeProgress ? task.retries : task.retriesRemaining;
+    final effectiveRemaining = madeProgress
+        ? task.retries
+        : task.retriesRemaining;
     if (effectiveRemaining <= 0) {
       return (
         willRetry: false,
@@ -1089,15 +1094,16 @@ abstract base class BaseDownloader {
     final nextRemaining = effectiveRemaining - 1;
     final consecutiveIndex = max(0, task.retries - nextRemaining - 1);
     final rawMs =
-        config.firstRetryDelay.inMilliseconds * (1 << min(consecutiveIndex, 16));
+        config.firstRetryDelay.inMilliseconds *
+        (1 << min(consecutiveIndex, 16));
     final cappedMs = min(rawMs, config.maxRetryDelay.inMilliseconds);
     final jitteredMs = config.jitter > 0.0
         ? (cappedMs *
-                (jitterFactorOverride ??
-                    (1.0 +
-                        ((_retryJitterRandom.nextDouble() * 2.0 - 1.0) *
-                            config.jitter))))
-            .round()
+                  (jitterFactorOverride ??
+                      (1.0 +
+                          ((_retryJitterRandom.nextDouble() * 2.0 - 1.0) *
+                              config.jitter))))
+              .round()
         : cappedMs;
     final delay = Duration(milliseconds: max(1000, jitteredMs));
     return (
@@ -1119,7 +1125,8 @@ abstract base class BaseDownloader {
     }
     final resumeData = await getResumeData(task.taskId);
     final durableBytes = resumeData?.requiredStartByte ?? 0;
-    final state = _retryProgressStates[task.taskId] ??
+    final state =
+        _retryProgressStates[task.taskId] ??
         (highWaterMarkBytes: 0, totalRetriesUsed: 0);
     return evaluateRetry(
       task: task,
@@ -1156,7 +1163,8 @@ abstract base class BaseDownloader {
     final task = update.task;
     final resumeData = await getResumeData(task.taskId);
     final durableBytes = resumeData?.requiredStartByte ?? 0;
-    final state = _retryProgressStates[task.taskId] ??
+    final state =
+        _retryProgressStates[task.taskId] ??
         (highWaterMarkBytes: 0, totalRetriesUsed: 0);
     final decision = evaluateRetry(
       task: task,

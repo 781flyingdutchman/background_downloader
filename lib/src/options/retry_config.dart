@@ -15,7 +15,6 @@ final class const RetryConfig({
   /// Minimum net new durable bytes required beyond the previous high-water mark
   /// to trigger a retry refill.
   final int minProgressBytes = 1 << 20, // 1 MB
-
   /// Hard cap on total retries for a single task across all refills.
   final int maxTotalRetries = 25,
 

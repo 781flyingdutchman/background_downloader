@@ -1,3 +1,20 @@
+## 9.8.0
+
+### Added
+* **All:** Add opt-in per-task `RetryConfig` (`TaskOptions.retryConfig`) and `TransferHint.unreliableNetwork` for progress-aware retries on flaky or slow connections, supporting `resetRetriesOnProgress`, `minProgressBytes` (default 1 MB), `maxTotalRetries`, backoff/jitter configuration, and persisted `highWaterMarkBytes` tracking across Dart/Desktop, Android, and iOS
+* **All:** Add HLS audio and subtitle rendition support to `HlsDownloadTask` (`preferredAudioLanguage`, `subtitleSelection`, `subtitleLanguages`, `HlsSubtitleSelection`, and `CLOSED-CAPTIONS` preservation in rewritten local master playlists) (refs #557, #774)
+
+### Changed
+* **Android, iOS:** Move local resume data storage and resume handling fully into native `NativeStore` (#777)
+
+### Fixed
+* **Android:** Fix notification resume action and button labels after process kill (fixes #775, #777)
+* **Android, iOS:** Fix `taskCanResume` race condition on task completion (#777)
+* **All:** Fix Flutter web builds by conditionally importing `web_downloader` in `auth.dart` (fixes #772, #773)
+
+### Docs
+* Document HLS audio, subtitle, and closed-caption rendition selection in `doc/logical_tasks.md`
+
 ## 9.7.1
 
 ### Added

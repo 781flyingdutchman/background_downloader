@@ -104,7 +104,10 @@ void main() {
         totalRetriesUsed: 2,
       );
       expect(d.willRetry, isTrue);
-      expect(d.nextRetriesRemaining, 1); // refilled to 2, minus 1 for this retry
+      expect(
+        d.nextRetriesRemaining,
+        1,
+      ); // refilled to 2, minus 1 for this retry
       expect(d.delay, const Duration(seconds: 2)); // reset to firstRetryDelay
       expect(d.highWaterMarkBytes, 2 << 20);
       expect(d.totalRetriesUsed, 3);

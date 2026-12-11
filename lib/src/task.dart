@@ -510,10 +510,7 @@ sealed class Task extends Request implements Comparable {
       ? 10
       : priority;
 
-  static int _retriesFromHints(
-    int retries,
-    Set<TransferHint>? transferHints,
-  ) =>
+  static int _retriesFromHints(int retries, Set<TransferHint>? transferHints) =>
       (transferHints?.contains(TransferHint.unreliableNetwork) == true &&
           retries == 0)
       ? 5
