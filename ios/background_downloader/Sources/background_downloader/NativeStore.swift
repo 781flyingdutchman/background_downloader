@@ -14,7 +14,7 @@ enum NativeStoreNamespace: String {
     case statusUpdates = "status_updates"
     case progressUpdates = "progress_updates"
     case resumeData = "resume_data"
-    case localResumeData = "local_resume_data"
+    case pausedTasks = "paused_tasks"
     case tempUploadFiles = "temp_upload_files"
     case logicalTasks = "logical_tasks"
     case retryTasks = "retry_tasks"
@@ -644,16 +644,16 @@ final class NativeStore {
 }
 
 extension NativeStore {
-    func putLocalResumeData(_ resumeData: ResumeData) {
+    func putResumeData(_ resumeData: ResumeData) {
         do {
             let encoded = try JSONEncoder().encode(resumeData)
             guard let payload = String(data: encoded, encoding: .utf8) else {
                 return
             }
-            put(namespace: .localResumeData, key: resumeData.task.taskId, payload: payload)
+            put(namespace: .resumeData, key: resumeData.task.taskId, payload: payload)
         } catch {
             os_log(
-                "Failed to encode local resume data for taskId %@: %@",
+                "Failed to encode resume data for taskId %@: %@",
                 log: log,
                 type: .error,
                 resumeData.task.taskId,
@@ -681,37 +681,114 @@ extension NativeStore {
         }
     }
 
-    func getLocalResumeData(taskId: String) -> ResumeData? {
-        guard let raw = get(namespace: .localResumeData, key: taskId) else {
-            return nil
-        }
-        return decodeResumeData(raw, context: "local resume data", taskId: taskId)
-    }
-
-    func popLocalResumeData(taskId: String) -> ResumeData? {
-        guard let raw = pop(namespace: .localResumeData, key: taskId) else {
-            return nil
-        }
-        return decodeResumeData(raw, context: "local resume data", taskId: taskId)
-    }
-
-    func getUndeliveredResumeData(taskId: String) -> ResumeData? {
+    func getResumeData(taskId: String) -> ResumeData? {
         guard let raw = get(namespace: .resumeData, key: taskId) else {
             return nil
         }
-        return decodeResumeData(raw, context: "undelivered resume data", taskId: taskId)
+        return decodeResumeData(raw, context: "resume data", taskId: taskId)
     }
 
-    func deleteLocalResumeData(taskId: String) {
-        _ = delete(namespace: .localResumeData, key: taskId)
+    func hasResumeData(taskId: String) -> Bool {
+        getResumeData(taskId: taskId) != nil
     }
 
-    func deleteLocalResumeDataForGroup(_ group: String) {
-        for (taskId, raw) in getAll(namespace: .localResumeData) {
-            if let resumeData = decodeResumeData(raw, context: "local resume data", taskId: taskId),
+    func popResumeData(taskId: String) -> ResumeData? {
+        guard let raw = pop(namespace: .resumeData, key: taskId) else {
+            return nil
+        }
+        return decodeResumeData(raw, context: "resume data", taskId: taskId)
+    }
+
+    func deleteResumeData(taskId: String) {
+        _ = delete(namespace: .resumeData, key: taskId)
+    }
+
+    @discardableResult
+    func deleteResumeDataForGroup(_ group: String) -> [ResumeData] {
+        var deleted: [ResumeData] = []
+        for (taskId, raw) in getAll(namespace: .resumeData) {
+            if let resumeData = decodeResumeData(raw, context: "resume data", taskId: taskId),
                resumeData.task.group == group {
-                _ = delete(namespace: .localResumeData, key: taskId)
+                _ = delete(namespace: .resumeData, key: taskId)
+                deleted.append(resumeData)
             }
         }
+        return deleted
+    }
+
+    func clearResumeData() {
+        clear(namespace: .resumeData)
+    }
+
+    func putPausedTask(_ task: Task) {
+        do {
+            let encoded = try JSONEncoder().encode(task)
+            guard let payload = String(data: encoded, encoding: .utf8) else {
+                return
+            }
+            put(namespace: .pausedTasks, key: task.taskId, payload: payload)
+        } catch {
+            os_log(
+                "Failed to encode paused task for taskId %@: %@",
+                log: log,
+                type: .error,
+                task.taskId,
+                error.localizedDescription
+            )
+        }
+    }
+
+    private func decodePausedTask(_ raw: String, taskId: String) -> Task? {
+        guard let data = raw.data(using: .utf8) else {
+            return nil
+        }
+        do {
+            return try JSONDecoder().decode(Task.self, from: data)
+        } catch {
+            os_log(
+                "Skipping undecodable paused task for taskId %@: %@",
+                log: log,
+                type: .error,
+                taskId,
+                error.localizedDescription
+            )
+            return nil
+        }
+    }
+
+    func getPausedTask(taskId: String) -> Task? {
+        guard let raw = get(namespace: .pausedTasks, key: taskId) else {
+            return nil
+        }
+        return decodePausedTask(raw, taskId: taskId)
+    }
+
+    func getAllPausedTasks(group: String? = nil) -> [Task] {
+        var result: [Task] = []
+        for (taskId, raw) in getAll(namespace: .pausedTasks) {
+            if let task = decodePausedTask(raw, taskId: taskId),
+               group == nil || task.group == group {
+                result.append(task)
+            }
+        }
+        return result
+    }
+
+    @discardableResult
+    func deletePausedTask(taskId: String) -> Bool {
+        delete(namespace: .pausedTasks, key: taskId) != nil
+    }
+
+    @discardableResult
+    func deletePausedTasksForGroup(_ group: String) -> [Task] {
+        var deleted: [Task] = []
+        for (taskId, raw) in getAll(namespace: .pausedTasks) {
+            if let task = decodePausedTask(raw, taskId: taskId),
+               task.group == group {
+                _ = delete(namespace: .pausedTasks, key: taskId)
+                deleted.append(task)
+            }
+        }
+        return deleted
     }
 }

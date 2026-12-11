@@ -361,7 +361,7 @@ class NativeStoreTest {
     }
 
     @Test
-    fun localResumeDataHelpersRoundTripDeleteByGroupAndIsolatePoisonPills() {
+    fun resumeDataAndPausedTaskHelpersRoundTripDeleteByGroupAndIsolatePoisonPills() {
         val store = FakeKeyValueStore()
         val taskA = makeTask("a1").copyWith(group = "groupA")
         val taskA2 = makeTask("a2").copyWith(group = "groupA")
@@ -370,37 +370,59 @@ class NativeStoreTest {
         val resumeA2 = ResumeData(taskA2, "/tmp/a2.tmp", 2048L, null)
         val resumeB = ResumeData(taskB, "/tmp/b1.tmp", 4096L, "\"etag-b1\"")
 
-        store.putLocalResumeData(resumeA)
-        store.putLocalResumeData(resumeA2)
-        store.putLocalResumeData(resumeB)
-        store.put(NativeStoreNamespaces.LOCAL_RESUME_DATA, "corrupt", "{not valid json")
+        store.putResumeData(resumeA)
+        store.putResumeData(resumeA2)
+        store.putResumeData(resumeB)
+        store.put(NativeStoreNamespaces.RESUME_DATA, "corrupt", "{not valid json")
 
         // Round-trip & poison-pill resilience
-        assertEquals(resumeA, store.getLocalResumeData("a1"))
-        assertEquals(resumeB, store.getLocalResumeData("b1"))
-        assertNull(store.getLocalResumeData("corrupt"))
-        assertNull(store.getLocalResumeData("missing"))
+        assertEquals(resumeA, store.getResumeData("a1"))
+        assertTrue(store.hasResumeData("a1"))
+        assertEquals(resumeB, store.getResumeData("b1"))
+        assertNull(store.getResumeData("corrupt"))
+        assertFalse(store.hasResumeData("corrupt"))
+        assertNull(store.getResumeData("missing"))
+        assertFalse(store.hasResumeData("missing"))
 
-        // Completely isolated from Dart RESUME_DATA outbox
-        assertTrue(store.popAll(NativeStoreNamespaces.RESUME_DATA).isEmpty())
-        assertEquals(resumeA, store.getLocalResumeData("a1"))
+        // Non-destructive get vs destructive pop & delete
+        assertEquals(resumeA, store.popResumeData("a1"))
+        assertNull(store.getResumeData("a1"))
+        assertNotNull(store.getResumeData("a2"))
 
-        val undelivered = ResumeData(taskB, "/tmp/b1_undelivered.tmp", 512L, null)
-        store.put(NativeStoreNamespaces.RESUME_DATA, "b1", bdJson.encodeToString(undelivered))
-        assertEquals(undelivered, store.getUndeliveredResumeData("b1"))
-        assertEquals(resumeB, store.getLocalResumeData("b1"))
-        assertEquals(1, store.popAll(NativeStoreNamespaces.RESUME_DATA).size)
-        assertEquals(resumeB, store.getLocalResumeData("b1"))
+        store.putResumeData(resumeA)
+        assertTrue(store.deleteResumeData("a1"))
+        assertFalse(store.deleteResumeData("a1"))
+        assertNull(store.getResumeData("a1"))
 
-        // Single delete & group delete
-        store.deleteLocalResumeData("a1")
-        assertNull(store.getLocalResumeData("a1"))
-        assertNotNull(store.getLocalResumeData("a2"))
+        val deletedGroupA = store.deleteResumeDataForGroup("groupA")
+        assertEquals(listOf(resumeA2), deletedGroupA)
+        assertNull(store.getResumeData("a2"))
+        assertEquals(resumeB, store.getResumeData("b1"))
+        assertTrue(store.contains(NativeStoreNamespaces.RESUME_DATA, "corrupt"))
 
-        store.deleteLocalResumeDataForGroup("groupA")
-        assertNull(store.getLocalResumeData("a2"))
-        assertEquals(resumeB, store.getLocalResumeData("b1"))
-        // Poison-pill row in another/unknown group does not crash group cleanup
-        assertTrue(store.contains(NativeStoreNamespaces.LOCAL_RESUME_DATA, "corrupt"))
+        store.clearResumeData()
+        assertFalse(store.hasResumeData("b1"))
+        assertFalse(store.contains(NativeStoreNamespaces.RESUME_DATA, "corrupt"))
+
+        // PAUSED_TASKS namespace round-trip, group filter, and cleanup
+        store.putPausedTask(taskA)
+        store.putPausedTask(taskA2)
+        store.putPausedTask(taskB)
+        store.put(NativeStoreNamespaces.PAUSED_TASKS, "corrupt", "{not valid json")
+
+        assertEquals(taskA, store.getPausedTask("a1"))
+        assertNull(store.getPausedTask("corrupt"))
+        assertEquals(3, store.getAllPausedTasks().size)
+        assertEquals(2, store.getAllPausedTasks(group = "groupA").size)
+        assertEquals(1, store.getAllPausedTasks(group = "groupB").size)
+
+        assertTrue(store.deletePausedTask("a1"))
+        assertFalse(store.deletePausedTask("a1"))
+        assertNull(store.getPausedTask("a1"))
+
+        val deletedPausedA = store.deletePausedTasksForGroup("groupA")
+        assertEquals(listOf(taskA2), deletedPausedA)
+        assertEquals(listOf(taskB), store.getAllPausedTasks())
+        assertTrue(store.contains(NativeStoreNamespaces.PAUSED_TASKS, "corrupt"))
     }
 }

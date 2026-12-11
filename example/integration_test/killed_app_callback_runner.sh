@@ -8,6 +8,7 @@ set -euo pipefail
 #   ./killed_app_callback_runner.sh --ios
 #   ./killed_app_callback_runner.sh --android
 #   ./killed_app_callback_runner.sh --logical --ios
+#   ./killed_app_callback_runner.sh --resume --android
 #   ./killed_app_callback_runner.sh          # runs both iOS and Android
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -18,6 +19,7 @@ cd "$EXAMPLE_DIR"
 RUN_IOS=false
 RUN_ANDROID=false
 LOGICAL_MODE=false
+RESUME_MODE=false
 IOS_DEVICE_ID=""
 ANDROID_DEVICE_ID=""
 
@@ -33,6 +35,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --logical|-l)
       LOGICAL_MODE=true
+      shift
+      ;;
+    --resume|-r)
+      RESUME_MODE=true
       shift
       ;;
     --ios-device)
@@ -368,10 +374,172 @@ print(matches[-1] if matches else '0')
   echo "SUCCESS (Android): Killed appPid=$app_pid, headless callbackPid=$callback_pid executed $completion_event!"
 }
 
+run_ios_killed_resume_test() {
+  echo ""
+  echo "=== Running iOS Simulator Killed-App Pause -> Kill -> Start -> Resume E2E Test ==="
+  local bundle_id="com.bbflight.fileDownloaderExample"
+  if [ -z "$IOS_DEVICE_ID" ]; then
+    IOS_DEVICE_ID=$(xcrun simctl list devices booted -j | "$PYTHON_EXEC" -c "
+import json, sys
+data = json.load(sys.stdin)
+for runtime, devs in data.get('devices', {}).items():
+    for d in devs:
+        if d.get('state') == 'Booted':
+            print(d['udid'])
+            sys.exit(0)
+" || true)
+  fi
+  if [ -z "$IOS_DEVICE_ID" ]; then
+    echo "No booted iOS simulator found." >&2
+    return 1
+  fi
+  echo "Using iOS simulator: $IOS_DEVICE_ID"
+
+  local driver_target="integration_test/killed_app_resume_driver.dart"
+  clear_events
+  echo "Building iOS simulator app with $driver_target..."
+  flutter build ios --simulator --debug -t "$driver_target"
+
+  local app_path="$EXAMPLE_DIR/build/ios/iphonesimulator/Runner.app"
+  if [ ! -d "$app_path" ]; then
+    echo "Built app not found at $app_path" >&2
+    return 1
+  fi
+
+  xcrun simctl terminate "$IOS_DEVICE_ID" "$bundle_id" > /dev/null 2>&1 || true
+  xcrun simctl uninstall "$IOS_DEVICE_ID" "$bundle_id" > /dev/null 2>&1 || true
+  xcrun simctl install "$IOS_DEVICE_ID" "$app_path"
+  echo "Phase 1: Launching app to start and pause download..."
+  xcrun simctl launch "$IOS_DEVICE_ID" "$bundle_id"
+
+  local paused_json
+  if ! paused_json=$(wait_for_event "paused" 60); then
+    echo "Timed out waiting for 'paused' event on iOS. Events:" >&2
+    curl -s "$SERVER_URL/callback_events" >&2
+    echo "" >&2
+    return 1
+  fi
+  local app_pid task_id
+  app_pid=$(json_field "$paused_json" "pid")
+  task_id=$(json_field "$paused_json" "taskId")
+  echo "Paused taskId=$task_id in appPid=$app_pid; killing app..."
+
+  xcrun simctl terminate "$IOS_DEVICE_ID" "$bundle_id" > /dev/null 2>&1 || true
+  kill -9 "$app_pid" 2>/dev/null || true
+  sleep 1
+  if kill -0 "$app_pid" 2>/dev/null; then
+    echo "Process $app_pid is still alive after kill!" >&2
+    return 1
+  fi
+
+  echo "Phase 2: Re-launching app and resuming task..."
+  xcrun simctl launch "$IOS_DEVICE_ID" "$bundle_id"
+
+  local complete_json
+  if ! complete_json=$(wait_for_event "resume_complete" 90 "$task_id"); then
+    echo "Timed out waiting for 'resume_complete' after restarting iOS app. Events:" >&2
+    curl -s "$SERVER_URL/callback_events" >&2
+    echo "" >&2
+    return 1
+  fi
+
+  local resume_pid status file_len
+  resume_pid=$(json_field "$complete_json" "pid")
+  status=$(json_field "$complete_json" "status")
+  file_len=$(json_field "$complete_json" "fileLength")
+  if [ "$status" != "complete" ] || [ -z "$resume_pid" ] || [ "$resume_pid" = "$app_pid" ]; then
+    echo "Unexpected resume_complete payload on iOS: $complete_json" >&2
+    return 1
+  fi
+  echo "SUCCESS (iOS): Paused appPid=$app_pid, killed, restarted resumePid=$resume_pid, completed size=$file_len!"
+}
+
+run_android_killed_resume_test() {
+  echo ""
+  echo "=== Running Android Emulator Killed-App Pause -> Kill -> Start -> Resume E2E Test ==="
+  local pkg="com.bbflight.background_downloader_example"
+  if [ -z "$ANDROID_DEVICE_ID" ]; then
+    ANDROID_DEVICE_ID=$(adb devices | awk 'NR>1 && $2=="device" {print $1; exit}')
+  fi
+  if [ -z "$ANDROID_DEVICE_ID" ]; then
+    echo "No booted Android device/emulator found." >&2
+    return 1
+  fi
+  echo "Using Android device: $ANDROID_DEVICE_ID"
+
+  local driver_target="integration_test/killed_app_resume_driver.dart"
+  clear_events
+  echo "Building Android debug APK with $driver_target..."
+  flutter build apk --debug -t "$driver_target"
+
+  local apk_path="$EXAMPLE_DIR/build/app/outputs/flutter-apk/app-debug.apk"
+  if [ ! -f "$apk_path" ]; then
+    echo "Built APK not found at $apk_path" >&2
+    return 1
+  fi
+
+  adb -s "$ANDROID_DEVICE_ID" shell am force-stop "$pkg" || true
+  adb -s "$ANDROID_DEVICE_ID" uninstall "$pkg" > /dev/null 2>&1 || true
+  adb -s "$ANDROID_DEVICE_ID" install -r "$apk_path"
+  adb -s "$ANDROID_DEVICE_ID" shell dumpsys deviceidle whitelist "+$pkg" > /dev/null 2>&1 || true
+  echo "Phase 1: Launching MainActivity to start and pause download..."
+  adb -s "$ANDROID_DEVICE_ID" shell am start -n "$pkg/.example.MainActivity"
+
+  local paused_json
+  if ! paused_json=$(wait_for_event "paused" 60); then
+    echo "Timed out waiting for 'paused' event on Android. Events:" >&2
+    curl -s "$SERVER_URL/callback_events" >&2
+    echo "" >&2
+    return 1
+  fi
+  local app_pid task_id
+  app_pid=$(json_field "$paused_json" "pid")
+  task_id=$(json_field "$paused_json" "taskId")
+  echo "Paused taskId=$task_id in appPid=$app_pid; killing app process..."
+
+  adb -s "$ANDROID_DEVICE_ID" shell am force-stop "$pkg" || true
+  sleep 1
+  local remaining_pid
+  remaining_pid=$(adb -s "$ANDROID_DEVICE_ID" shell pidof "$pkg" | tr -d '\r' || true)
+  if [ -n "$remaining_pid" ]; then
+    echo "Process $remaining_pid still alive after force-stop!" >&2
+    return 1
+  fi
+
+  echo "Phase 2: Re-launching MainActivity and resuming task..."
+  adb -s "$ANDROID_DEVICE_ID" shell am start -n "$pkg/.example.MainActivity"
+
+  local complete_json
+  if ! complete_json=$(wait_for_event "resume_complete" 90 "$task_id"); then
+    echo "Timed out waiting for 'resume_complete' after restarting Android app. Events:" >&2
+    curl -s "$SERVER_URL/callback_events" >&2
+    echo "" >&2
+    return 1
+  fi
+
+  local resume_pid status file_len
+  resume_pid=$(json_field "$complete_json" "pid")
+  status=$(json_field "$complete_json" "status")
+  file_len=$(json_field "$complete_json" "fileLength")
+  if [ "$status" != "complete" ] || [ -z "$resume_pid" ] || [ "$resume_pid" = "$app_pid" ]; then
+    echo "Unexpected resume_complete payload on Android: $complete_json" >&2
+    return 1
+  fi
+  echo "SUCCESS (Android): Paused appPid=$app_pid, killed, restarted resumePid=$resume_pid, completed size=$file_len!"
+}
+
 if [ "$RUN_IOS" = true ]; then
-  run_ios_killed_test
+  if [ "$RESUME_MODE" = true ]; then
+    run_ios_killed_resume_test
+  else
+    run_ios_killed_test
+  fi
 fi
 
 if [ "$RUN_ANDROID" = true ]; then
-  run_android_killed_test
+  if [ "$RESUME_MODE" = true ]; then
+    run_android_killed_resume_test
+  else
+    run_android_killed_test
+  fi
 fi

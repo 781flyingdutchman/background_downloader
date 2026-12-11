@@ -566,9 +566,9 @@ func processStatusUpdate(
         if interceptedResult.reEnqueue {
             let resumeDataAsBase64String: String
             if status == .paused {
-                resumeDataAsBase64String = NativeStore.shared.getLocalResumeData(taskId: task.taskId)?.data ?? ""
+                resumeDataAsBase64String = NativeStore.shared.getResumeData(taskId: task.taskId)?.data ?? ""
             } else {
-                NativeStore.shared.deleteLocalResumeData(taskId: task.taskId)
+                NativeStore.shared.deleteResumeData(taskId: task.taskId)
                 resumeDataAsBase64String = ""
             }
             let reEnqueueData = EnqueueItem(
@@ -612,10 +612,10 @@ func processStatusUpdate(
                 BDPlugin.taskIdsProgrammaticallyCanceledAfterStart.remove(task.taskId)
                 BDPlugin.initialResponseDataProcessed.remove(task.taskId)
             }
-            // Keep localResumeData when a failed sub-task still has retries remaining
+            // Keep resumeData when a failed sub-task still has retries remaining
             // so LogicalTaskManager.onSubTaskStatusUpdate can consume it on auto-retry.
             if status != .failed || task.retriesRemaining == 0 {
-                NativeStore.shared.deleteLocalResumeData(taskId: task.taskId)
+                NativeStore.shared.deleteResumeData(taskId: task.taskId)
             }
         }
         LogicalTaskManager.shared.onSubTaskStatusUpdate(
@@ -643,10 +643,11 @@ func processStatusUpdate(
             BDPlugin.tasksWithContentLengthOverride.removeValue(forKey: task.taskId)
             BDPlugin.responseBodyData.removeValue(forKey: task.taskId)
             BDPlugin.taskIdsThatCanResume.remove(task.taskId)
+            BDPlugin.taskCanResumeById.removeValue(forKey: task.taskId)
             BDPlugin.taskIdsProgrammaticallyCanceledAfterStart.remove(task.taskId)
             return notif
         }
-        let localResume = NativeStore.shared.popLocalResumeData(taskId: task.taskId)?.data ?? ""
+        let localResume = NativeStore.shared.popResumeData(taskId: task.taskId)?.data ?? ""
         let fallbackResume = !retryResumeDataBase64.isEmpty ? retryResumeDataBase64 : localResume
         NativeRetry.scheduleRetry(
             task: task,
@@ -669,6 +670,32 @@ func processStatusUpdate(
             processProgressUpdate(task: task, progress: -5.0)
         default:
             break
+    }
+    if status == .paused && logicalParentId(task: task) == nil {
+        if task.group != chunkGroup {
+            NativeStore.shared.putPausedTask(task)
+        }
+        let resolvedCanResume: Bool
+        if isLogicalTask(task: task) {
+            let logicalCanResume = BDPlugin.getTaskCanResume(taskId: task.taskId) ?? task.allowPause
+            if logicalCanResume {
+                NativeStore.shared.putResumeData(ResumeData(task: task, data: ""))
+            }
+            resolvedCanResume = logicalCanResume
+        } else {
+            resolvedCanResume = NativeStore.shared.hasResumeData(taskId: task.taskId)
+        }
+        BDPlugin.clearTaskCanResume(taskId: task.taskId, completeWaitersWith: resolvedCanResume)
+    }
+    if isFinalState(status: status) && logicalParentId(task: task) == nil {
+        NativeStore.shared.deletePausedTask(taskId: task.taskId)
+        if status != .failed {
+            NativeStore.shared.deleteResumeData(taskId: task.taskId)
+        }
+        let finalCanResume = status == .failed
+            ? NativeStore.shared.hasResumeData(taskId: task.taskId)
+            : false
+        BDPlugin.clearTaskCanResume(taskId: task.taskId, completeWaitersWith: finalCanResume)
     }
     // determine the TaskStatusUpdate
     let finalResponseStatusCode = status == .complete || status == .notFound
@@ -715,10 +742,6 @@ func processStatusUpdate(
             BDPlugin.notificationConfigJsonStrings.removeValue(forKey: task.taskId)
             BDPlugin.taskIdsThatCanResume.remove(task.taskId)
             BDPlugin.taskIdsProgrammaticallyCanceledAfterStart.remove(task.taskId)
-        }
-        NativeStore.shared.deleteLocalResumeData(taskId: task.taskId)
-        if status != .failed {
-            _ = NativeStore.shared.delete(namespace: .resumeData, key: task.taskId)
         }
         if task.options?.hasOnFinishedCallback() == true {
             UrlSessionDelegate.enterPendingBackgroundCallback()
@@ -774,22 +797,15 @@ func processProgressUpdate(task: Task, progress: Double, expectedFileSize: Int64
     }
 }
 
-/// Process a 'canResume' message for the task
-///
-/// Sends the data via the background channel to Dart
+/// Record whether [task] supports pause/resume natively
 func processCanResume(task: Task, taskCanResume: Bool) {
     if logicalParentId(task: task) != nil {
         return
     }
-    if !postOnBackgroundChannel(method: "canResume", task: task, arg: taskCanResume) {
-        os_log("Could not post CanResume", log: log, type: .info)
-    }
+    BDPlugin.setTaskCanResume(taskId: task.taskId, canResume: taskCanResume)
 }
 
-/// Post resume data for this task
-///
-/// Returns true if successful.
-/// Sends the data via the background channel to Dart
+/// Store resume data natively for [task]
 func processResumeData(task: Task, resumeData: Data) -> Bool {
     if logicalParentId(task: task) != nil {
         LogicalTaskManager.shared.onSubTaskResumeData(
@@ -799,30 +815,7 @@ func processResumeData(task: Task, resumeData: Data) -> Bool {
         return true
     }
     let resumeDataAsBase64String = resumeData.base64EncodedString()
-    NativeStore.shared.putLocalResumeData(ResumeData(task: task, data: resumeDataAsBase64String))
-    let encodeResumeData = { () -> Data? in
-        guard let jsonData = try? JSONEncoder().encode(ResumeData(task: task, data: resumeDataAsBase64String)) else {
-            os_log("Could not store resume data locally", log: log, type: .info)
-            return nil
-        }
-        return jsonData
-    }
-    if !postOnBackgroundChannel(
-        method: "resumeData",
-        task: task,
-        arg: resumeDataAsBase64String,
-        onMainThreadFailure: {
-            if let jsonData = encodeResumeData() {
-                storeLocally(namespace: .resumeData, taskId: task.taskId, item: jsonData)
-            }
-        }
-    ) {
-        // store resume data locally
-        guard let jsonData = encodeResumeData() else {
-            return false
-        }
-        storeLocally(namespace: .resumeData, taskId: task.taskId, item: jsonData)
-    }
+    NativeStore.shared.putResumeData(ResumeData(task: task, data: resumeDataAsBase64String))
     return true
 }
 

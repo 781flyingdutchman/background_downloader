@@ -3024,17 +3024,15 @@ void main() {
           await Future.delayed(const Duration(milliseconds: 500));
           expect(lastStatus, equals(TaskStatus.paused));
           // mess with the ResumeData
-          final resumeData = await FileDownloader().database.storage
-              .retrieveResumeData(task.taskId);
+          final downloader = FileDownloader().downloaderForTesting;
+          final resumeData = await downloader.getResumeData(task.taskId);
           final newResumeData = ResumeData(
             task,
             resumeData!.data,
             resumeData.requiredStartByte,
             'differentTag',
           );
-          await FileDownloader().database.storage.storeResumeData(
-            newResumeData,
-          );
+          await downloader.setResumeData(newResumeData);
           // resume
           expect(await FileDownloader().resume(task), isTrue);
           await statusCallbackCompleter.future;
@@ -3078,9 +3076,9 @@ void main() {
           expect(await FileDownloader().pause(task), isTrue);
           await Future.delayed(const Duration(milliseconds: 500));
           expect(lastStatus, equals(TaskStatus.paused));
-          final resumeData = await FileDownloader().database.storage
-              .retrieveResumeData(task.taskId);
-          await FileDownloader().database.storage.storeResumeData(
+          final downloader = FileDownloader().downloaderForTesting;
+          final resumeData = await downloader.getResumeData(task.taskId);
+          await downloader.setResumeData(
             ResumeData(
               task,
               resumeData!.data,
@@ -3094,8 +3092,7 @@ void main() {
           await Future.delayed(const Duration(milliseconds: 500));
           // apart from the stale resume data stored above, no resume data may
           // be posted after the failure that refers to the deleted temp file
-          final newResumeData = await FileDownloader().database.storage
-              .retrieveResumeData(task.taskId);
+          final newResumeData = await downloader.getResumeData(task.taskId);
           if (newResumeData != null && newResumeData.eTag != 'differentTag') {
             expect(File(newResumeData.data).existsSync(), isTrue);
           }
@@ -3316,11 +3313,55 @@ void main() {
         await file.delete();
       },
     );
+
+    testWidgets(
+      'pause, destroy and re-init, taskCanResume and resume',
+      timeout: const Timeout(Duration(minutes: 2)),
+      (widgetTester) async {
+        if (Platform.isAndroid || Platform.isIOS) {
+          FileDownloader().registerCallbacks(
+            taskStatusCallback: statusCallback,
+            taskProgressCallback: progressCallback,
+          );
+          task = DownloadTask(
+            url: urlWithContentLength,
+            filename: defaultFilename,
+            updates: Updates.statusAndProgress,
+            allowPause: true,
+          );
+          expect(await FileDownloader().enqueue(task), isTrue);
+          await someProgressCompleter.future;
+          expect(await FileDownloader().pause(task), isTrue);
+          await Future.delayed(const Duration(milliseconds: 500));
+          expect(lastStatus, equals(TaskStatus.paused));
+          // Destroy Dart state to simulate losing in-memory state, then re-initialize
+          FileDownloader().destroy();
+          FileDownloader();
+          await FileDownloader().ready;
+          statusCallbackCompleter = Completer<void>();
+          FileDownloader().registerCallbacks(
+            taskStatusCallback: statusCallback,
+            taskProgressCallback: progressCallback,
+          );
+          expect(await FileDownloader().taskCanResume(task), isTrue);
+          final pausedTasks = await FileDownloader().allTasks();
+          expect(pausedTasks.any((t) => t.taskId == task.taskId), isTrue);
+          expect(await FileDownloader().resume(task), isTrue);
+          await statusCallbackCompleter.future;
+          expect(lastStatus, equals(TaskStatus.complete));
+          expect(await FileDownloader().taskCanResume(task), isFalse);
+          final file = File(await task.filePath());
+          expect(file.existsSync(), isTrue);
+          expect(file.lengthSync(), equals(urlWithContentLengthFileSize));
+          await file.delete();
+        }
+      },
+    );
   });
 
   group('Fail background channel', () {
     testWidgets(
-      'Local storage for resumeData, statusUpdates and progressUpdates',
+      'Local storage for statusUpdates and progressUpdates with native resumeData',
       timeout: const Timeout(Duration(minutes: 2)),
       (widgetTester) async {
         if (Platform.isAndroid || Platform.isIOS) {
@@ -3344,13 +3385,13 @@ void main() {
           expect(canResume, isTrue);
           expect(await FileDownloader().pause(task), isTrue);
           await Future.delayed(const Duration(milliseconds: 500));
-          // clear the stored data
-          await downloader.removeResumeData(task.taskId);
-          await downloader.removePausedTask(task.taskId);
-          await Future.delayed(const Duration(milliseconds: 200));
-          expect((await downloader.getResumeData(task.taskId)), isNull);
-          expect((await downloader.getPausedTask(task.taskId)), isNull);
-          // reset last status and progress, then retrieve 'missing' data
+          // resumeData and paused task remain natively stored even when background channel fails
+          expect(
+            (await downloader.getResumeData(task.taskId))?.taskId,
+            equals(task.taskId),
+          );
+          expect((await downloader.getPausedTask(task.taskId)), equals(task));
+          // reset last status and progress, then retrieve 'missing' status/progress updates
           lastStatus = TaskStatus.enqueued; // must change to paused
           final oldLastProgress = lastProgress;
           lastProgress = -1; // must change to a real value
@@ -3364,7 +3405,7 @@ void main() {
             equals(task.taskId),
           );
           expect((await downloader.getPausedTask(task.taskId)), equals(task));
-          // confirm all popped data is gone
+          // confirm all popped data is gone (popResumeData is a no-op returning {})
           final resumeDataMap = await downloader.popUndeliveredData(
             Undelivered.resumeData,
           );

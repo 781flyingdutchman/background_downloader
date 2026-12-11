@@ -76,50 +76,24 @@ class NotificationResumeTest {
         """{"running":{"title":"Downloading"},"paused":{"title":"Paused"},"progressBar":true,"tapOpensFile":false,"groupNotificationId":""}"""
 
     @Test
-    fun resolveResumeDataPrefersLocalStoreThenUndeliveredFallback() {
+    fun resolveResumeDataReadsUnifiedResumeDataNamespace() {
         val task = makeTask("t-resolve")
-        val localStoreResume = ResumeData(task, "/tmp/local.tmp", 200L, "\"etag-local\"")
-        val undeliveredResume = ResumeData(task, "/tmp/undelivered.tmp", 300L, "\"etag-undelivered\"")
+        val resumeData = ResumeData(task, "/tmp/local.tmp", 200L, "\"etag-local\"")
 
         val store = InMemoryKeyValueStore()
-        store.putLocalResumeData(localStoreResume)
-        store.put(
-            NativeStoreNamespaces.RESUME_DATA,
-            task.taskId,
-            bdJson.encodeToString(undeliveredResume)
-        )
+        store.putResumeData(resumeData)
 
-        // 1. LOCAL_RESUME_DATA present -> prefers LOCAL_RESUME_DATA without consuming RESUME_DATA
-        val fromLocalStore = NotificationReceiver.resolveResumeData(
-            task.taskId,
-            store
-        )
-        assertEquals(localStoreResume, fromLocalStore)
+        // Reads RESUME_DATA non-destructively
+        val resolved = NotificationReceiver.resolveResumeData(task.taskId, store)
+        assertEquals(resumeData, resolved)
         assertTrue(store.contains(NativeStoreNamespaces.RESUME_DATA, task.taskId))
 
-        // 2. LOCAL_RESUME_DATA empty -> falls back to RESUME_DATA (e.g. upgraded from v9.7.1)
-        store.deleteLocalResumeData(task.taskId)
-        val fromUndelivered = NotificationReceiver.resolveResumeData(
-            task.taskId,
-            store
-        )
-        assertEquals(undeliveredResume, fromUndelivered)
+        // Corrupt JSON in RESUME_DATA -> skips safely and returns null
+        store.put(NativeStoreNamespaces.RESUME_DATA, task.taskId, "{corrupt json")
+        assertNull(NotificationReceiver.resolveResumeData(task.taskId, store))
 
-        // 3. Corrupt JSON in LOCAL_RESUME_DATA -> skips safely and falls back to RESUME_DATA, then null
-        store.put(NativeStoreNamespaces.LOCAL_RESUME_DATA, task.taskId, "{corrupt json")
-        val recoveredFromCorruptLocal = NotificationReceiver.resolveResumeData(
-            task.taskId,
-            store
-        )
-        assertEquals(undeliveredResume, recoveredFromCorruptLocal)
-
-        store.delete(NativeStoreNamespaces.RESUME_DATA, task.taskId)
-        assertNull(
-            NotificationReceiver.resolveResumeData(
-                task.taskId,
-                store
-            )
-        )
+        store.deleteResumeData(task.taskId)
+        assertNull(NotificationReceiver.resolveResumeData(task.taskId, store))
     }
 
     @Test
@@ -127,7 +101,7 @@ class NotificationResumeTest {
         val task = makeTask("t-kill")
         val persisted = ResumeData(task, "/tmp/killed.tmp", 4096L, "\"etag-k\"")
         val store = InMemoryKeyValueStore()
-        store.putLocalResumeData(persisted)
+        store.putResumeData(persisted)
 
         val plan = NotificationReceiver.planResumeAction(
             taskId = task.taskId,
@@ -146,7 +120,7 @@ class NotificationResumeTest {
     fun planResumeActionIgnoresDuplicateTapWhenTaskAlreadyActive() {
         val task = makeTask("t-dup")
         val store = InMemoryKeyValueStore()
-        // Simulate first tap already cleared LOCAL_RESUME_DATA and scheduled the task
+        // Simulate first tap already cleared RESUME_DATA and scheduled the task
         val plan = NotificationReceiver.planResumeAction(
             taskId = task.taskId,
             parsedTask = task,
@@ -183,7 +157,7 @@ class NotificationResumeTest {
         val task = makeTask("t-cancel")
         val persisted = ResumeData(task, "/tmp/cancel.tmp", 1024L, null)
         val store = InMemoryKeyValueStore()
-        store.putLocalResumeData(persisted)
+        store.putResumeData(persisted)
 
         // Missing notificationConfig even when resumeData exists
         val missingConfigPlan = NotificationReceiver.planResumeAction(
@@ -197,7 +171,7 @@ class NotificationResumeTest {
         assertEquals(task.taskId, missingConfigPlan.task?.taskId)
 
         // Missing both resumeData and parsedTask
-        store.deleteLocalResumeData(task.taskId)
+        store.deleteResumeData(task.taskId)
         val missingBothPlan = NotificationReceiver.planResumeAction(
             taskId = task.taskId,
             parsedTask = null,
@@ -306,5 +280,47 @@ class NotificationResumeTest {
                 canRunUserInitiatedJobs = false
             )
         )
+    }
+
+    @Test
+    fun taskCanResumeStateAndWaitersResolveAndClearCleanly() {
+        val taskId = "t-can-resume-waiters"
+        BDPlugin.clearTaskCanResume(taskId, completeWaitersWith = false)
+        assertNull(BDPlugin.getTaskCanResume(taskId))
+
+        val w1 = kotlinx.coroutines.CompletableDeferred<Boolean>()
+        val w2 = kotlinx.coroutines.CompletableDeferred<Boolean>()
+        BDPlugin.registerCanResumeWaiterForTesting(taskId, w1)
+        BDPlugin.registerCanResumeWaiterForTesting(taskId, w2)
+
+        BDPlugin.setTaskCanResume(taskId, true)
+        assertEquals(true, BDPlugin.getTaskCanResume(taskId))
+        assertTrue(w1.isCompleted)
+        assertTrue(w2.isCompleted)
+        assertEquals(true, w1.getCompleted())
+        assertEquals(true, w2.getCompleted())
+
+        val w3 = kotlinx.coroutines.CompletableDeferred<Boolean>()
+        BDPlugin.registerCanResumeWaiterForTesting(taskId, w3)
+        BDPlugin.clearTaskCanResume(taskId, completeWaitersWith = false)
+        assertNull(BDPlugin.getTaskCanResume(taskId))
+        assertTrue(w3.isCompleted)
+        assertEquals(false, w3.getCompleted())
+    }
+
+    @Test
+    fun deleteTempFilesForResumeDataDeletesSingleDownloadTempFile() {
+        val tempFile = java.io.File.createTempFile("bd_resume_cleanup_", ".tmp")
+        tempFile.writeText("partial-bytes")
+        assertTrue(tempFile.exists())
+        val task = makeTask("t-cleanup-single")
+        val resumeData = ResumeData(task, tempFile.absolutePath, 13L, null)
+
+        BDPlugin.deleteTempFilesForResumeData(
+            android.content.ContextWrapper(null),
+            task,
+            resumeData
+        )
+        assertFalse(tempFile.exists())
     }
 }

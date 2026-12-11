@@ -150,6 +150,180 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
         @Volatile
         var customSslSocketFactory: javax.net.ssl.SSLSocketFactory? = null
         val isCreatingHeadlessCallbackEngine = java.util.concurrent.atomic.AtomicBoolean(false)
+        private val canResumeLock = Any()
+        private val taskCanResumeById = HashMap<String, Boolean>()
+        private val canResumeWaiters = HashMap<String, MutableList<CompletableDeferred<Boolean>>>()
+
+        internal fun setTaskCanResume(taskId: String, canResume: Boolean) {
+            val waiters = synchronized(canResumeLock) {
+                taskCanResumeById[taskId] = canResume
+                canResumeWaiters.remove(taskId)
+            }
+            waiters?.forEach { it.complete(canResume) }
+        }
+
+        internal fun getTaskCanResume(taskId: String): Boolean? =
+            synchronized(canResumeLock) { taskCanResumeById[taskId] }
+
+        internal fun clearTaskCanResume(taskId: String, completeWaitersWith: Boolean) {
+            val waiters = synchronized(canResumeLock) {
+                taskCanResumeById.remove(taskId)
+                canResumeWaiters.remove(taskId)
+            }
+            waiters?.forEach { it.complete(completeWaitersWith) }
+        }
+
+        internal fun registerCanResumeWaiterForTesting(
+            taskId: String,
+            deferred: CompletableDeferred<Boolean>
+        ) {
+            synchronized(canResumeLock) {
+                val list = canResumeWaiters[taskId]
+                if (list != null) {
+                    list.add(deferred)
+                } else {
+                    canResumeWaiters[taskId] = mutableListOf(deferred)
+                }
+            }
+        }
+
+        internal suspend fun awaitTaskCanResume(context: Context, task: Task): Boolean {
+            val appContext = context.applicationContext
+            val taskId = task.taskId
+            getTaskCanResume(taskId)?.let { return it }
+            val store = NativeStore.getInstance(appContext)
+            if (store.hasResumeData(taskId)) {
+                return true
+            }
+            if (!task.allowPause) {
+                return false
+            }
+            val deferred = CompletableDeferred<Boolean>()
+            val existing = synchronized(canResumeLock) {
+                taskCanResumeById[taskId]?.let { return@synchronized it }
+                val list = canResumeWaiters[taskId]
+                if (list != null) {
+                    list.add(deferred)
+                } else {
+                    canResumeWaiters[taskId] = mutableListOf(deferred)
+                }
+                null
+            }
+            if (existing != null) {
+                return existing
+            }
+            if (store.hasResumeData(taskId)) {
+                synchronized(canResumeLock) {
+                    canResumeWaiters[taskId]?.remove(deferred)
+                    if (canResumeWaiters[taskId]?.isEmpty() == true) {
+                        canResumeWaiters.remove(taskId)
+                    }
+                }
+                return true
+            }
+            val isHeld = withHoldingQueueLock(appContext) { hq -> hq?.taskForId(taskId) != null }
+            val isActive = isHeld ||
+                store.hasTask(taskId) ||
+                NativeScheduled.hasTask(appContext, taskId) ||
+                NativeDependent.hasTask(appContext, taskId) ||
+                LogicalTaskManager.hasTask(appContext, taskId) ||
+                NotificationReceiver.isTaskActiveOnPlatform(appContext, taskId)
+            val shortCircuit: Boolean? = synchronized(canResumeLock) {
+                taskCanResumeById[taskId]?.also {
+                    canResumeWaiters[taskId]?.remove(deferred)
+                    if (canResumeWaiters[taskId]?.isEmpty() == true) {
+                        canResumeWaiters.remove(taskId)
+                    }
+                } ?: if (!deferred.isCompleted && !isActive) {
+                    canResumeWaiters[taskId]?.remove(deferred)
+                    if (canResumeWaiters[taskId]?.isEmpty() == true) {
+                        canResumeWaiters.remove(taskId)
+                    }
+                    false
+                } else {
+                    null
+                }
+            }
+            if (shortCircuit != null) {
+                return if (shortCircuit) true else store.hasResumeData(taskId)
+            }
+            return deferred.await()
+        }
+
+        internal suspend fun pauseSingleTask(context: Context, taskId: String): Boolean {
+            val appContext = context.applicationContext
+            return if (NativeDependent.hasTask(appContext, taskId)) {
+                NativeDependent.pauseDependent(appContext, taskId)
+            } else if (LogicalTaskManager.hasTask(appContext, taskId)) {
+                LogicalTaskManager.pause(appContext, taskId)
+            } else if (NativeScheduled.hasTask(appContext, taskId)) {
+                NativeScheduled.pauseScheduled(appContext, taskId)
+            } else if (NativeRetry.hasTask(appContext, taskId)) {
+                false
+            } else {
+                ensureHoldingQueue(appContext)?.pauseTaskWithId(taskId)
+                    ?: pauseTaskWithId(taskId)
+            }
+        }
+
+        internal suspend fun enqueueChunkTask(
+            context: Context,
+            chunkTask: Task,
+            resumeData: ResumeData?
+        ): Boolean {
+            val appContext = context.applicationContext
+            pausedTaskIds.remove(chunkTask.taskId)
+            val hq = ensureHoldingQueue(appContext)
+            return if (hq == null) {
+                doEnqueue(appContext, chunkTask, null, resumeData)
+            } else {
+                val nativeStore = NativeStore.getInstance(appContext)
+                clearTaskCanResume(chunkTask.taskId, completeWaitersWith = false)
+                nativeStore.deletePausedTask(chunkTask.taskId)
+                nativeStore.deleteResumeData(chunkTask.taskId)
+                hq.add(
+                    EnqueueItem(
+                        context = appContext,
+                        task = chunkTask,
+                        notificationConfigJsonString = null,
+                        resumeData = resumeData
+                    ),
+                    beforeAdvance = {
+                        processStatusUpdate(
+                            chunkTask,
+                            TaskStatus.enqueued,
+                            PreferenceManager.getDefaultSharedPreferences(appContext),
+                            context = appContext
+                        )
+                    }
+                )
+                true
+            }
+        }
+
+        internal fun deleteTempFilesForResumeData(
+            context: Context,
+            task: Task,
+            resumeData: ResumeData?
+        ) {
+            if (resumeData == null) return
+            if (task.isParallelDownloadTask() && resumeData.data.isNotEmpty()) {
+                val chunks = runCatching {
+                    bdJson.decodeFromString<List<Chunk>>(resumeData.data)
+                }.getOrNull() ?: return
+                val store = NativeStore.getInstance(context)
+                for (chunk in chunks) {
+                    val chunkResume = store.getResumeData(chunk.task.taskId)
+                    if (chunkResume != null && chunkResume.data.isNotEmpty()) {
+                        runCatching { File(chunkResume.data).delete() }
+                    }
+                    store.deleteResumeData(chunk.task.taskId)
+                    runCatching { File(chunk.task.filePath(context)).delete() }
+                }
+            } else if (task.isDownloadTask() && resumeData.data.isNotEmpty()) {
+                runCatching { File(resumeData.data).delete() }
+            }
+        }
 
         fun ensureHoldingQueue(context: Context): HoldingQueue? {
             holdingQueue?.let { return it }
@@ -300,9 +474,10 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             // Persist Task before scheduling so workers/UIDT/reset can always find it,
             // and clear stale pause resume data before starting the new/resumed run
             val nativeStore = NativeStore.getInstance(context)
+            clearTaskCanResume(task.taskId, completeWaitersWith = false)
+            val wasPaused = nativeStore.deletePausedTask(task.taskId)
             nativeStore.putTask(task)
-            nativeStore.deleteLocalResumeData(task.taskId)
-            nativeStore.delete(NativeStoreNamespaces.RESUME_DATA, task.taskId)
+            nativeStore.deleteResumeData(task.taskId)
 
             var success = false
             if (useJobScheduler) {
@@ -451,7 +626,10 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             }
             nativeStore.deleteTask(task.taskId)
             if (resumeData != null) {
-                nativeStore.putLocalResumeData(resumeData)
+                nativeStore.putResumeData(resumeData)
+            }
+            if (wasPaused) {
+                nativeStore.putPausedTask(task)
             }
             return false
         }
@@ -546,7 +724,26 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                 val taskIdsRemaining = regularIdsToCancel.filter { !taskIdsRemovedFromHoldingQueue.contains(it) }
                 var innerSuccess = true
                 for (taskId in taskIdsRemaining) {
-                    innerSuccess = innerSuccess && cancelActiveTaskWithId(context, taskId, workManager)
+                    val pausedTask = NativeStore.getInstance(context).getPausedTask(taskId)
+                    if (pausedTask != null) {
+                        cancelInactiveTask(context, pausedTask)
+                        val notificationGroup =
+                            NotificationService.groupNotificationWithTaskId(pausedTask.taskId)
+                        with(NotificationManagerCompat.from(context)) {
+                            if (notificationGroup == null) {
+                                cancel(pausedTask.taskId.hashCode())
+                            } else {
+                                NotificationService.createUpdateNotificationWorker(
+                                    context,
+                                    bdJson.encodeToString(pausedTask),
+                                    bdJson.encodeToString(notificationGroup.notificationConfig),
+                                    TaskStatus.canceled.ordinal
+                                )
+                            }
+                        }
+                    } else {
+                        innerSuccess = innerSuccess && cancelActiveTaskWithId(context, taskId, workManager)
+                    }
                 }
                 innerSuccess
             }
@@ -705,11 +902,8 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             Log.d(TAG, "Canceling inactive task")
             val prefs = PreferenceManager.getDefaultSharedPreferences(context)
             val nativeStore = NativeStore.getInstance(context)
-            val storedResume = nativeStore.getLocalResumeData(task.taskId)
-                ?: nativeStore.getUndeliveredResumeData(task.taskId)
-            if (storedResume != null && task.isDownloadTask() && !task.isParallelDownloadTask() && storedResume.data.isNotEmpty()) {
-                runCatching { File(storedResume.data).delete() }
-            }
+            val storedResume = nativeStore.getResumeData(task.taskId)
+            deleteTempFilesForResumeData(context, task, storedResume)
             val effectiveNotificationConfig =
                 notificationConfigJsonString ?: notificationConfigJsonStrings[task.taskId]
             if (effectiveNotificationConfig != null) {
@@ -853,6 +1047,12 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                 val res: Any? = when (call.method) {
                     "enqueue" -> methodEnqueue(call)
                     "enqueueAll" -> methodEnqueueAll(call)
+                    "resume" -> methodResume(call)
+                    "taskCanResume" -> methodTaskCanResume(call)
+                    "pausedTasks" -> methodPausedTasks(call)
+                    "getResumeData" -> methodGetResumeData(call)
+                    "setResumeData" -> methodSetResumeData(call)
+                    "removeResumeData" -> methodRemoveResumeData(call)
                     "reset" -> methodReset(call)
                     "allTasks" -> methodAllTasks(call)
                     "cancelTasksWithIds" -> methodCancelTasksWithIds(call)
@@ -927,39 +1127,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             val args = call.arguments as List<*>
             val taskJsonMapString = args[0] as String
             val task = bdJson.decodeFromString<Task>(taskJsonMapString)
-            pausedTaskIds.remove(task.taskId) // reset flag from an earlier pause
             val notificationConfigJsonString = args[1] as String?
-            if (task.isLogicalTask()) {
-                NativeScheduled.cancelScheduled(applicationContext, task.taskId, emitCanceled = false)
-                NativeDependent.cancelDependent(applicationContext, task.taskId, emitCanceled = false)
-                when (val decision = NativeDependent.evaluateDependencies(applicationContext, task)) {
-                    EnqueueDependencyDecision.Discard -> return@withContext false
-                    is EnqueueDependencyDecision.Wait -> return@withContext NativeDependent.enqueueDependent(
-                        applicationContext,
-                        task,
-                        notificationConfigJsonString,
-                        decision.remainingIds,
-                        initialMatchedAny = decision.matchedAny,
-                        plugin = this@BDPlugin
-                    )
-                    EnqueueDependencyDecision.StartImmediately -> {}
-                }
-                if (NativeScheduled.computeDelayMillis(task) != null) {
-                    return@withContext NativeScheduled.schedule(
-                        applicationContext,
-                        task,
-                        notificationConfigJsonString,
-                        PreferenceManager.getDefaultSharedPreferences(applicationContext),
-                        plugin = this@BDPlugin
-                    )
-                }
-                return@withContext LogicalTaskManager.enqueue(
-                    applicationContext,
-                    task,
-                    notificationConfigJsonString,
-                    plugin = this@BDPlugin
-                )
-            }
             val isResume = args.size == 5
             val resumeData: ResumeData? = if (isResume) {
                 val tempFilePath = args[2] as String
@@ -973,42 +1141,70 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             } else {
                 null
             }
-            // validate the task.url and any ParallelDownloadTask urls
-            try {
-                if (!isValidHttpUrl(task.url) || !task.urls.all { isValidHttpUrl(it) }) {
-                    Log.i(TAG, "Invalid or unsupported URL scheme for taskId ${task.taskId}")
-                    return@withContext false
-                }
-                URLDecoder.decode(task.url, "UTF-8")
-                for (chunkUrl in task.urls) {
-                    URLDecoder.decode(chunkUrl, "UTF-8")
-                }
-            } catch (_: MalformedURLException) {
-                Log.i(TAG, "MalformedURLException for taskId ${task.taskId}")
-                return@withContext false
-            } catch (_: IllegalArgumentException) {
-                Log.i(TAG, "Could not url-decode url for taskId ${task.taskId}")
-                return@withContext false
+            enqueueValidatedTask(
+                task = task,
+                notificationConfigJsonString = notificationConfigJsonString,
+                resumeData = resumeData,
+                isResume = isResume
+            )
+        }
+
+    /**
+     * Resumes a paused or failed resumable [Task] using natively persisted [ResumeData]
+     * (or [LogicalTaskManager] state).
+     */
+    private suspend fun methodResume(call: MethodCall): Boolean =
+        withContext(defaultScope.coroutineContext) {
+            val args = call.arguments as List<*>
+            val taskJsonMapString = args[0] as String
+            val notificationConfigJsonString = args.getOrNull(1) as String?
+            val task = bdJson.decodeFromString<Task>(taskJsonMapString)
+            pausedTaskIds.remove(task.taskId)
+            val nativeStore = NativeStore.getInstance(applicationContext)
+            if (task.isLogicalTask() || LogicalTaskManager.hasTask(applicationContext, task.taskId)) {
+                nativeStore.deletePausedTask(task.taskId)
+                nativeStore.deleteResumeData(task.taskId)
+                return@withContext LogicalTaskManager.resume(
+                    applicationContext,
+                    task,
+                    notificationConfigJsonString,
+                    plugin = this@BDPlugin
+                )
             }
-            NativeRetry.cancelRetry(applicationContext, task.taskId, emitCanceled = false)
+            val storedResumeData = nativeStore.getResumeData(task.taskId) ?: return@withContext false
+            val updatedResumeData = storedResumeData.copy(task = task)
+            enqueueValidatedTask(
+                task = task,
+                notificationConfigJsonString = notificationConfigJsonString,
+                resumeData = updatedResumeData,
+                isResume = true
+            )
+        }
+
+    private suspend fun enqueueValidatedTask(
+        task: Task,
+        notificationConfigJsonString: String?,
+        resumeData: ResumeData?,
+        isResume: Boolean
+    ): Boolean {
+        pausedTaskIds.remove(task.taskId) // reset flag from an earlier pause
+        if (!isResume && task.isLogicalTask()) {
             NativeScheduled.cancelScheduled(applicationContext, task.taskId, emitCanceled = false)
             NativeDependent.cancelDependent(applicationContext, task.taskId, emitCanceled = false)
-            if (!isResume) {
-                when (val decision = NativeDependent.evaluateDependencies(applicationContext, task)) {
-                    EnqueueDependencyDecision.Discard -> return@withContext false
-                    is EnqueueDependencyDecision.Wait -> return@withContext NativeDependent.enqueueDependent(
-                        applicationContext,
-                        task,
-                        notificationConfigJsonString,
-                        decision.remainingIds,
-                        initialMatchedAny = decision.matchedAny,
-                        plugin = this@BDPlugin
-                    )
-                    EnqueueDependencyDecision.StartImmediately -> {}
-                }
+            when (val decision = NativeDependent.evaluateDependencies(applicationContext, task)) {
+                EnqueueDependencyDecision.Discard -> return false
+                is EnqueueDependencyDecision.Wait -> return NativeDependent.enqueueDependent(
+                    applicationContext,
+                    task,
+                    notificationConfigJsonString,
+                    decision.remainingIds,
+                    initialMatchedAny = decision.matchedAny,
+                    plugin = this@BDPlugin
+                )
+                EnqueueDependencyDecision.StartImmediately -> {}
             }
-            if (!isResume && NativeScheduled.computeDelayMillis(task) != null) {
-                return@withContext NativeScheduled.schedule(
+            if (NativeScheduled.computeDelayMillis(task) != null) {
+                return NativeScheduled.schedule(
                     applicationContext,
                     task,
                     notificationConfigJsonString,
@@ -1016,37 +1212,134 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                     plugin = this@BDPlugin
                 )
             }
-            // enqueue or add to HoldingQueue
-            val hq = ensureHoldingQueue(applicationContext)
-            if (hq == null) {
-                doEnqueue(
+            return LogicalTaskManager.enqueue(
+                applicationContext,
+                task,
+                notificationConfigJsonString,
+                plugin = this@BDPlugin
+            )
+        }
+        // validate the task.url and any ParallelDownloadTask urls
+        try {
+            if (!isValidHttpUrl(task.url) || !task.urls.all { isValidHttpUrl(it) }) {
+                Log.i(TAG, "Invalid or unsupported URL scheme for taskId ${task.taskId}")
+                return false
+            }
+            URLDecoder.decode(task.url, "UTF-8")
+            for (chunkUrl in task.urls) {
+                URLDecoder.decode(chunkUrl, "UTF-8")
+            }
+        } catch (_: MalformedURLException) {
+            Log.i(TAG, "MalformedURLException for taskId ${task.taskId}")
+            return false
+        } catch (_: IllegalArgumentException) {
+            Log.i(TAG, "Could not url-decode url for taskId ${task.taskId}")
+            return false
+        }
+        NativeRetry.cancelRetry(applicationContext, task.taskId, emitCanceled = false)
+        NativeScheduled.cancelScheduled(applicationContext, task.taskId, emitCanceled = false)
+        NativeDependent.cancelDependent(applicationContext, task.taskId, emitCanceled = false)
+        if (!isResume) {
+            when (val decision = NativeDependent.evaluateDependencies(applicationContext, task)) {
+                EnqueueDependencyDecision.Discard -> return false
+                is EnqueueDependencyDecision.Wait -> return NativeDependent.enqueueDependent(
                     applicationContext,
                     task,
                     notificationConfigJsonString,
-                    resumeData,
+                    decision.remainingIds,
+                    initialMatchedAny = decision.matchedAny,
                     plugin = this@BDPlugin
                 )
-            } else {
-                Log.i(TAG, "Enqueueing task with id ${task.taskId} to the HoldingQueue")
-                hq.add(
-                    EnqueueItem(
-                        context = applicationContext,
-                        task = task,
-                        notificationConfigJsonString = notificationConfigJsonString,
-                        resumeData = resumeData,
-                        plugin = this@BDPlugin
-                    ),
-                    beforeAdvance = {
-                        processStatusUpdate(
-                            task,
-                            TaskStatus.enqueued,
-                            PreferenceManager.getDefaultSharedPreferences(applicationContext),
-                            context = applicationContext
-                        )
-                    }
-                )
-                true
+                EnqueueDependencyDecision.StartImmediately -> {}
             }
+        }
+        if (!isResume && NativeScheduled.computeDelayMillis(task) != null) {
+            return NativeScheduled.schedule(
+                applicationContext,
+                task,
+                notificationConfigJsonString,
+                PreferenceManager.getDefaultSharedPreferences(applicationContext),
+                plugin = this@BDPlugin
+            )
+        }
+        // enqueue or add to HoldingQueue
+        val hq = ensureHoldingQueue(applicationContext)
+        return if (hq == null) {
+            doEnqueue(
+                applicationContext,
+                task,
+                notificationConfigJsonString,
+                resumeData,
+                plugin = this@BDPlugin
+            )
+        } else {
+            Log.i(TAG, "Enqueueing task with id ${task.taskId} to the HoldingQueue")
+            val nativeStore = NativeStore.getInstance(applicationContext)
+            clearTaskCanResume(task.taskId, completeWaitersWith = false)
+            nativeStore.deletePausedTask(task.taskId)
+            nativeStore.deleteResumeData(task.taskId)
+            hq.add(
+                EnqueueItem(
+                    context = applicationContext,
+                    task = task,
+                    notificationConfigJsonString = notificationConfigJsonString,
+                    resumeData = resumeData,
+                    plugin = this@BDPlugin
+                ),
+                beforeAdvance = {
+                    processStatusUpdate(
+                        task,
+                        TaskStatus.enqueued,
+                        PreferenceManager.getDefaultSharedPreferences(applicationContext),
+                        context = applicationContext
+                    )
+                }
+            )
+            true
+        }
+    }
+
+    private suspend fun methodTaskCanResume(call: MethodCall): Boolean =
+        withContext(defaultScope.coroutineContext) {
+            val taskJsonString = call.arguments as String
+            val task = bdJson.decodeFromString<Task>(taskJsonString)
+            awaitTaskCanResume(applicationContext, task)
+        }
+
+    private suspend fun methodPausedTasks(call: MethodCall): List<String> =
+        withContext(defaultScope.coroutineContext) {
+            val group = call.arguments as String?
+            NativeStore.getInstance(applicationContext)
+                .getAllPausedTasks(group)
+                .map { bdJson.encodeToString(it) }
+        }
+
+    private suspend fun methodGetResumeData(call: MethodCall): String? =
+        withContext(defaultScope.coroutineContext) {
+            val taskId = call.arguments as String
+            NativeStore.getInstance(applicationContext)
+                .getResumeData(taskId)
+                ?.let { bdJson.encodeToString(it) }
+        }
+
+    private suspend fun methodSetResumeData(call: MethodCall): Boolean =
+        withContext(defaultScope.coroutineContext) {
+            val raw = call.arguments as String
+            val resumeData = bdJson.decodeFromString<ResumeData>(raw)
+            NativeStore.getInstance(applicationContext).putResumeData(resumeData)
+            true
+        }
+
+    private suspend fun methodRemoveResumeData(call: MethodCall): Any? =
+        withContext(defaultScope.coroutineContext) {
+            val taskId = call.arguments as String?
+            val store = NativeStore.getInstance(applicationContext)
+            if (taskId == null) {
+                store.clearResumeData()
+            } else {
+                store.deleteResumeData(taskId)
+            }
+            null
         }
 
     /**
@@ -1056,7 +1349,6 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
      */
     private suspend fun methodEnqueueAll(call: MethodCall): List<Boolean> =
         withContext(defaultScope.coroutineContext) {
-            val plugin = this@BDPlugin
             val args = call.arguments as List<*>
             val taskListJsonString = args[0] as String
             val notificationConfigListJsonString = args[1] as String
@@ -1068,159 +1360,28 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                     )
                 val results = mutableListOf<Boolean>()
                 for ((index, task) in tasks.withIndex()) {
-                    pausedTaskIds.remove(task.taskId) // reset flag from an earlier pause
                     val notificationConfig = notificationConfigs.getOrNull(index)
                     val notificationConfigJsonString =
                         notificationConfig?.let { bdJson.encodeToString(it) }
-                    if (task.isLogicalTask()) {
-                        NativeScheduled.cancelScheduled(applicationContext, task.taskId, emitCanceled = false)
-                        NativeDependent.cancelDependent(applicationContext, task.taskId, emitCanceled = false)
-                        when (val decision = NativeDependent.evaluateDependencies(applicationContext, task)) {
-                            EnqueueDependencyDecision.Discard -> {
-                                results.add(false)
-                                continue
-                            }
-                            is EnqueueDependencyDecision.Wait -> {
-                                results.add(
-                                    NativeDependent.enqueueDependent(
-                                        applicationContext,
-                                        task,
-                                        notificationConfigJsonString,
-                                        decision.remainingIds,
-                                        initialMatchedAny = decision.matchedAny,
-                                        plugin = plugin
-                                    )
-                                )
-                                continue
-                            }
-                            EnqueueDependencyDecision.StartImmediately -> {}
-                        }
-                        if (NativeScheduled.computeDelayMillis(task) != null) {
-                            results.add(
-                                NativeScheduled.schedule(
-                                    applicationContext,
-                                    task,
-                                    notificationConfigJsonString,
-                                    PreferenceManager.getDefaultSharedPreferences(applicationContext),
-                                    plugin = plugin
-                                )
-                            )
-                            continue
-                        }
-                        results.add(
-                            LogicalTaskManager.enqueue(
-                                applicationContext,
-                                task,
-                                notificationConfigJsonString,
-                                plugin = plugin
-                            )
-                        )
-                        continue
-                    }
                     var success = false
                     try {
-                        try {
-                            if (!isValidHttpUrl(task.url) || !task.urls.all { isValidHttpUrl(it) }) {
-                                Log.i(
-                                    TAG,
-                                    "Invalid or unsupported URL scheme for taskId ${task.taskId}"
-                                )
-                                results.add(false)
-                                continue
-                            }
-                            URLDecoder.decode(task.url, "UTF-8")
-                            for (chunkUrl in task.urls) {
-                                URLDecoder.decode(chunkUrl, "UTF-8")
-                            }
-                        } catch (_: MalformedURLException) {
-                            Log.i(TAG, "MalformedURLException for taskId ${task.taskId}")
-                            results.add(false)
-                            continue
-                        } catch (_: IllegalArgumentException) {
-                            Log.i(TAG, "Could not url-decode url for taskId ${task.taskId}")
-                            results.add(false)
-                            continue
-                        }
-                        pausedTaskIds.remove(task.taskId) // reset flag from an earlier pause
-                        NativeRetry.cancelRetry(applicationContext, task.taskId, emitCanceled = false)
-                        NativeScheduled.cancelScheduled(applicationContext, task.taskId, emitCanceled = false)
-                        NativeDependent.cancelDependent(applicationContext, task.taskId, emitCanceled = false)
-                        when (val decision = NativeDependent.evaluateDependencies(applicationContext, task)) {
-                            EnqueueDependencyDecision.Discard -> {
-                                results.add(false)
-                                continue
-                            }
-                            is EnqueueDependencyDecision.Wait -> {
-                                results.add(
-                                    NativeDependent.enqueueDependent(
-                                        applicationContext,
-                                        task,
-                                        notificationConfigJsonString,
-                                        decision.remainingIds,
-                                        initialMatchedAny = decision.matchedAny,
-                                        plugin = plugin
-                                    )
-                                )
-                                continue
-                            }
-                            EnqueueDependencyDecision.StartImmediately -> {}
-                        }
-                        if (NativeScheduled.computeDelayMillis(task) != null) {
-                            results.add(
-                                NativeScheduled.schedule(
-                                    applicationContext,
-                                    task,
-                                    notificationConfigJsonString,
-                                    PreferenceManager.getDefaultSharedPreferences(applicationContext),
-                                    plugin = plugin
-                                )
-                            )
-                            continue
-                        }
-                        // Enqueue or add to HoldingQueue
-                        val hq = ensureHoldingQueue(applicationContext)
-                        success = if (hq == null) {
-                            doEnqueue(
-                                applicationContext,
-                                task,
-                                notificationConfigJsonString,
-                                resumeData = null,
-                                plugin = plugin
-                            )
-                        } else {
-                            Log.i(TAG, "Enqueueing task with id ${task.taskId} to the HoldingQueue")
-                            hq.add(
-                                EnqueueItem(
-                                    context = applicationContext,
-                                    task = task,
-                                    notificationConfigJsonString = notificationConfigJsonString,
-                                    resumeData = null,
-                                    plugin = plugin
-                                ),
-                                beforeAdvance = {
-                                    processStatusUpdate(
-                                        task,
-                                        TaskStatus.enqueued,
-                                        PreferenceManager.getDefaultSharedPreferences(
-                                            applicationContext
-                                        ),
-                                        context = applicationContext
-                                    )
-                                }
-                            )
-                            true
-                        }
+                        success = enqueueValidatedTask(
+                            task = task,
+                            notificationConfigJsonString = notificationConfigJsonString,
+                            resumeData = null,
+                            isResume = false
+                        )
                     } catch (e: Exception) {
-                    Log.e(TAG, "Error processing task ${task.taskId}: ${e.message}")
+                        Log.e(TAG, "Error processing task ${task.taskId}: ${e.message}")
+                    }
+                    results.add(success)
                 }
-                results.add(success)
+                results
+            } catch (e: Exception) {
+                Log.e(TAG, "Error decoding JSON: ${e.message}")
+                emptyList() // Return an empty list on error
             }
-            results
-        } catch (e: Exception) {
-            Log.e(TAG, "Error decoding JSON: ${e.message}")
-            emptyList() // Return an empty list on error
         }
-    }
 
     /**
      * Resets the download worker by cancelling all ongoing download tasks for the group
@@ -1237,7 +1398,30 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             var counter = dependentCount + logicalCount + retryCount + scheduledCount + (hq?.cancelAllTasks(applicationContext, group) ?: 0)
             val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
             val nativeStore = NativeStore.getInstance(applicationContext)
-            nativeStore.deleteLocalResumeDataForGroup(group)
+            val pausedTasksInGroup = nativeStore.getAllPausedTasks(group)
+            for (pausedTask in pausedTasksInGroup) {
+                cancelInactiveTask(applicationContext, pausedTask)
+                val notificationGroup =
+                    NotificationService.groupNotificationWithTaskId(pausedTask.taskId)
+                with(NotificationManagerCompat.from(applicationContext)) {
+                    if (notificationGroup == null) {
+                        cancel(pausedTask.taskId.hashCode())
+                    } else {
+                        NotificationService.createUpdateNotificationWorker(
+                            applicationContext,
+                            bdJson.encodeToString(pausedTask),
+                            bdJson.encodeToString(notificationGroup.notificationConfig),
+                            TaskStatus.canceled.ordinal
+                        )
+                    }
+                }
+                counter++
+            }
+            val deletedResumeData = nativeStore.deleteResumeDataForGroup(group)
+            for (rd in deletedResumeData) {
+                deleteTempFilesForResumeData(applicationContext, rd.task, rd)
+            }
+            nativeStore.deletePausedTasksForGroup(group)
             val tasksMap = nativeStore.getAllTasks()
             val workManager = WorkManager.getInstance(applicationContext)
             val workInfos = workManager.getWorkInfosByTag(TAG).get()
@@ -1502,8 +1686,10 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                 return@withContext bdJson.encodeToString(retryTask)
             }
             withHoldingQueueLock(applicationContext) { hq ->
+                val nativeStore = NativeStore.getInstance(applicationContext)
                 val foundTask = (hq?.taskForId(taskId)
-                    ?: NativeStore.getInstance(applicationContext).getTask(taskId))
+                    ?: nativeStore.getTask(taskId)
+                    ?: nativeStore.getPausedTask(taskId))
                     ?.takeIf { it.logicalParentId() == null }
                 foundTask?.let { bdJson.encodeToString(it) }
             }
@@ -1517,18 +1703,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
     private suspend fun methodPause(call: MethodCall): Boolean =
         withContext(defaultScope.coroutineContext) {
             val taskId = call.arguments as String
-            if (NativeDependent.hasTask(applicationContext, taskId)) {
-                NativeDependent.pauseDependent(applicationContext, taskId)
-            } else if (LogicalTaskManager.hasTask(applicationContext, taskId)) {
-                LogicalTaskManager.pause(applicationContext, taskId)
-            } else if (NativeScheduled.hasTask(applicationContext, taskId)) {
-                NativeScheduled.pauseScheduled(applicationContext, taskId)
-            } else if (NativeRetry.hasTask(applicationContext, taskId)) {
-                false
-            } else {
-                ensureHoldingQueue(applicationContext)?.pauseTaskWithId(taskId)
-                    ?: pauseTaskWithId(taskId)
-            }
+            pauseSingleTask(applicationContext, taskId)
         }
 
     /**
@@ -1541,20 +1716,9 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                 "Expected a list of task IDs",
                 null
             )
-            val hq = ensureHoldingQueue(applicationContext)
             taskIds.map { taskId ->
                 if (taskId is String) {
-                    if (NativeDependent.hasTask(applicationContext, taskId)) {
-                        NativeDependent.pauseDependent(applicationContext, taskId)
-                    } else if (LogicalTaskManager.hasTask(applicationContext, taskId)) {
-                        LogicalTaskManager.pause(applicationContext, taskId)
-                    } else if (NativeScheduled.hasTask(applicationContext, taskId)) {
-                        NativeScheduled.pauseScheduled(applicationContext, taskId)
-                    } else if (NativeRetry.hasTask(applicationContext, taskId)) {
-                        false
-                    } else {
-                        hq?.pauseTaskWithId(taskId) ?: pauseTaskWithId(taskId)
-                    }
+                    pauseSingleTask(applicationContext, taskId)
                 } else {
                     false
                 }
@@ -1580,7 +1744,9 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             ) {
                 runCatching { bdJson.decodeFromString<Task>(taskJsonMapString) }.getOrNull()
                     ?.let { task ->
-                        NativeStore.getInstance(applicationContext).deleteLocalResumeData(task.taskId)
+                        val nativeStore = NativeStore.getInstance(applicationContext)
+                        nativeStore.deletePausedTask(task.taskId)
+                        nativeStore.deleteResumeData(task.taskId)
                     }
             }
             NotificationService.createUpdateNotificationWorker(
@@ -1594,15 +1760,9 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
 
 
     /**
-     * Returns a JSON String of a map of [ResumeData], keyed by taskId, that has been stored
-     * in local shared preferences because they could not be delivered to the Dart side.
-     * Local storage of this map is then cleared
+     * Resume data is managed natively on Android; returns an empty JSON object.
      */
-    private suspend fun methodPopResumeData(): String {
-        return withContext(defaultScope.coroutineContext) {
-            popLocalStorage(NativeStoreNamespaces.RESUME_DATA)
-        }
-    }
+    private fun methodPopResumeData(): String = "{}"
 
     /**
      * Returns a JSON String of a map of [Task] and [TaskStatus], keyed by taskId, stored

@@ -101,8 +101,8 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
             val acceptRangesHeader = connection.headerFields["Accept-Ranges"]
             serverAcceptsRanges =
                 acceptRangesHeader?.first() == "bytes" || connection.responseCode == 206
-            if (task.allowPause && !usesUri) {
-                taskCanResume = serverAcceptsRanges
+            if (task.allowPause) {
+                taskCanResume = !usesUri && serverAcceptsRanges
                 processCanResume(
                     task,
                     taskCanResume
@@ -403,7 +403,7 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
             // pause was triggered by re-enqueue request due to WiFi requirement change
             // so we only store local resumeData without posting it
             Log.i(TAG, "Task ${task.taskId} paused in order to re-enqueue")
-            NativeStore.getInstance(context.appContext).putLocalResumeData(
+            NativeStore.getInstance(context.appContext).putResumeData(
                 ResumeData(task, tempFilePath, resumeStart, eTagHeader)
             )
             return TaskStatus.paused

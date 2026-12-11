@@ -58,6 +58,9 @@ abstract base class BaseDownloader {
   /// Whether retries are managed natively instead of in Dart
   bool get handlesRetriesNatively => handlesRetriesNativelyForTesting ?? false;
 
+  /// Whether resume data and paused task state are managed natively instead of in Dart
+  bool get handlesResumeNatively => false;
+
   /// Set of tasks that are in `waitingToRetry` status (Desktop / non-native retries)
   final tasksWaitingToRetry = <Task>{};
 
@@ -285,11 +288,13 @@ abstract base class BaseDownloader {
   /// delivered to the downloader
   Future<void> retrieveLocallyStoredData() async {
     if (!retrievedLocallyStoredData) {
-      final resumeDataMap = await popUndeliveredData(Undelivered.resumeData);
-      for (final jsonString in resumeDataMap.values) {
-        final resumeData = ResumeData.fromJsonString(jsonString);
-        await setResumeData(resumeData);
-        await setPausedTask(resumeData.task);
+      if (!handlesResumeNatively) {
+        final resumeDataMap = await popUndeliveredData(Undelivered.resumeData);
+        for (final jsonString in resumeDataMap.values) {
+          final resumeData = ResumeData.fromJsonString(jsonString);
+          await setResumeData(resumeData);
+          await setPausedTask(resumeData.task);
+        }
       }
       final statusUpdateMap = await popUndeliveredData(
         Undelivered.statusUpdates,
@@ -381,7 +386,7 @@ abstract base class BaseDownloader {
   Future<bool> enqueue(Task task) async {
     tasksWaitingToRetry.remove(task);
     registerTaskNotificationConfig(task);
-    if (task.allowPause) {
+    if (!handlesResumeNatively && task.allowPause) {
       canResumeTask[task] = Completer();
     }
     return true; // dummy return, actual enqueue happens in subclass
@@ -521,12 +526,14 @@ abstract base class BaseDownloader {
         .where((task) => task.group == group)
         .length;
     tasksWaitingToRetry.removeWhere((task) => task.group == group);
-    final pausedTasks = await getPausedTasks();
     var pausedCount = 0;
-    for (final task in pausedTasks) {
-      if (task.group == group) {
-        await removePausedTask(task.taskId);
-        pausedCount++;
+    if (!handlesResumeNatively) {
+      final pausedTasks = await getPausedTasks();
+      for (final task in pausedTasks) {
+        if (task.group == group) {
+          await removePausedTask(task.taskId);
+          pausedCount++;
+        }
       }
     }
     final awaitTasksToRemove = awaitTasks.keys
@@ -607,16 +614,23 @@ abstract base class BaseDownloader {
     final remainingTaskIds = taskIds.where(
       (taskId) => !matchingTaskIdsWaitingToRetry.contains(taskId),
     );
-    // cancel paused tasks
-    final pausedTasks = await getPausedTasks();
-    final pausedTaskIdsToCancel = pausedTasks
-        .where((task) => remainingTaskIds.contains(task.taskId))
-        .map((e) => e.taskId);
-    await cancelPausedPlatformTasksWithIds(pausedTasks, pausedTaskIdsToCancel);
-    // cancel remaining taskIds on the platform
-    final platformTaskIds = remainingTaskIds
-        .where((taskId) => !pausedTaskIdsToCancel.contains(taskId))
-        .toList(growable: false);
+    final List<String> platformTaskIds;
+    if (!handlesResumeNatively) {
+      // cancel paused tasks
+      final pausedTasks = await getPausedTasks();
+      final pausedTaskIdsToCancel = pausedTasks
+          .where((task) => remainingTaskIds.contains(task.taskId))
+          .map((e) => e.taskId);
+      await cancelPausedPlatformTasksWithIds(
+        pausedTasks,
+        pausedTaskIdsToCancel,
+      );
+      platformTaskIds = remainingTaskIds
+          .where((taskId) => !pausedTaskIdsToCancel.contains(taskId))
+          .toList(growable: false);
+    } else {
+      platformTaskIds = remainingTaskIds.toList(growable: false);
+    }
     if (platformTaskIds.isEmpty) {
       return true;
     }
@@ -834,6 +848,9 @@ abstract base class BaseDownloader {
   @mustCallSuper
   Future<bool> resume(Task task) async {
     tasksWaitingToRetry.remove(task);
+    if (handlesResumeNatively) {
+      return true;
+    }
     await removePausedTask(task.taskId);
     if (task is LogicalTask || await getResumeData(task.taskId) != null) {
       if (task.allowPause) {
@@ -1050,11 +1067,13 @@ abstract base class BaseDownloader {
       });
     } else {
       // normal status update
-      if (update.status == TaskStatus.paused) {
-        setPausedTask(task);
-      }
-      if (update.status.isFinalState) {
-        _clearPauseResumeInfo(task);
+      if (!handlesResumeNatively) {
+        if (update.status == TaskStatus.paused) {
+          setPausedTask(task);
+        }
+        if (update.status.isFinalState) {
+          _clearPauseResumeInfo(task);
+        }
       }
       if (update.status.isFinalState || update.status == TaskStatus.paused) {
         notifyTaskQueues(task);
@@ -1344,16 +1363,18 @@ abstract base class BaseDownloader {
     trackedGroups.clear();
     trackedGroupPrefixes.clear();
     canResumeTask.clear();
-    unawaited(
-      removeResumeData().catchError((e) {
-        log.fine('Error removing resume data in destroy: $e');
-      }),
-    );
-    unawaited(
-      removePausedTask().catchError((e) {
-        log.fine('Error removing paused task in destroy: $e');
-      }),
-    );
+    if (!handlesResumeNatively) {
+      unawaited(
+        removeResumeData().catchError((e) {
+          log.fine('Error removing resume data in destroy: $e');
+        }),
+      );
+      unawaited(
+        removePausedTask().catchError((e) {
+          log.fine('Error removing paused task in destroy: $e');
+        }),
+      );
+    }
     if (_storage case final LocalStorePersistentStorage localStorage
         when localStorage.isInitialized) {
       unawaited(

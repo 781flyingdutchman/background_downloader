@@ -85,7 +85,7 @@ func scheduleParallelDownload(task: Task, taskDescription: String, baseRequest: 
     } else {
         // resume
         let parallelDownload = ParallelDownloader(task: task)
-        return parallelDownload.resume(resumeData: resumeData)
+        return await parallelDownload.resume(resumeData: resumeData)
     }
 }
 
@@ -192,16 +192,16 @@ public class ParallelDownloader: NSObject {
         ParallelDownloader.setDownload(self, for: parentTask.taskId)
         chunks = createChunks(task: parentTask, contentLength: parallelDownloadContentLength)
         let success = !chunks.isEmpty && enqueueChunkTasks()
-        if !success {
+        if success {
+            processCanResume(task: parentTask, taskCanResume: parentTask.allowPause)
+        } else {
             ParallelDownloader.removeDownload(for: parentTask.taskId)
         }
         return success
     }
     
-    /// resume: reconstruct [chunks] and wait for all chunk tasks to complete.
-    /// The Dart side will resume each chunk task, so we just wait for the
-    /// completer to complete
-    func resume(resumeData: String) -> Bool {
+    /// resume: reconstruct [chunks] and enqueue non-complete chunk tasks natively
+    func resume(resumeData: String) async -> Bool {
         let decoder = JSONDecoder()
         guard
             let chunkList = try? decoder.decode([Chunk].self, from: resumeData.data(using: .utf8)!)
@@ -220,6 +220,24 @@ public class ParallelDownloader: NSObject {
             lastTaskStatus = .paused
         }
         ParallelDownloader.setDownload(self, for: parentTask.taskId)
+        processCanResume(task: parentTask, taskCanResume: parentTask.allowPause)
+        var enqueuedChunkIds = [String]()
+        for chunk in chunkList where chunk.status != .complete {
+            let chunkResumeData = NativeStore.shared.getResumeData(taskId: chunk.task.taskId)?.data ?? ""
+            let ok = await BDPlugin.instance.enqueueChunkTask(
+                chunkTask: chunk.task,
+                resumeDataAsBase64String: chunkResumeData
+            )
+            if ok {
+                enqueuedChunkIds.append(chunk.task.taskId)
+            } else {
+                if !enqueuedChunkIds.isEmpty {
+                    await BDPlugin.instance.cancelTasksNatively(taskIds: enqueuedChunkIds)
+                }
+                ParallelDownloader.removeDownload(for: parentTask.taskId)
+                return false
+            }
+        }
         return true
     }
     
@@ -533,55 +551,44 @@ public class ParallelDownloader: NSObject {
     
     /// Pause this task
     ///
-    /// Pauses all chunk tasks
+    /// Pauses all non-complete chunk tasks natively
     func pauseTask() async -> Bool {
-        let (chunkTasksData, chunksData): (Data?, Data?) = stateLock.withLock {
+        let chunksToPause: [Chunk] = stateLock.withLock {
             for workItem in retryWorkItems.values {
                 workItem.cancel()
             }
             retryWorkItems.removeAll()
-            let encoder = JSONEncoder()
-            return (
-                try? encoder.encode(chunks.map({ $0.task })),
-                try? encoder.encode(chunks)
-            )
+            return chunks.filter { $0.status != .complete }
+        }
+        for chunk in chunksToPause {
+            _ = await BDPlugin.instance.pauseSingleTask(taskId: chunk.task.taskId)
+        }
+        let chunksData: Data? = stateLock.withLock {
+            try? JSONEncoder().encode(chunks)
         }
         guard
-            let chunkTasksData = chunkTasksData,
-            let chunksData = chunksData
+            let chunksData = chunksData,
+            let chunksJsonString = String(data: chunksData, encoding: .utf8)
         else {
             return false
         }
-        if !postOnBackgroundChannel(method: "pauseTasks", task: parentTask, arg: String(data: chunkTasksData, encoding: .utf8)!)
-        {
-            os_log("Could not pause chunk tasks for taskId %@", log: log, type: .info, parentTask.taskId)
-            return false
-        }
-        let chunksJsonString = String(data: chunksData, encoding: .utf8)!
-        NativeStore.shared.putLocalResumeData(ResumeData(task: parentTask, data: chunksJsonString))
-        if !postOnBackgroundChannel(method: "resumeData", task: parentTask, arg: chunksJsonString) {
-            os_log("Could not post resume data for taskId %@", log: log, type: .info, parentTask.taskId)
-            // because we already paused the chunk tasks, cancel and fail cleanly
-            cancelAllChunkTasks()
-            finishTask(status: .failed)
-            return false
-        }
+        NativeStore.shared.putResumeData(ResumeData(task: parentTask, data: chunksJsonString))
         finishTask(status: .paused)
         return true
     }
     
-    /// Cancel the tasks associated with each chunk
-    ///
-    /// Accomplished by sending list of taskIds to cancel to the NativeDownloader
+    /// Cancel the tasks associated with each chunk natively
     private func cancelAllChunkTasks() {
-        let chunkIds = stateLock.withLock { chunks.map({ $0.task.taskId }) }
-        let encoder = JSONEncoder()
-        guard let data = try? encoder.encode(chunkIds) else {
-            os_log("Could not encode chunk ids", log: log, type: .error)
-            return
-        }
-        if !postOnBackgroundChannel(method: "cancelTasksWithId", task: parentTask, arg: String(data: data, encoding: .utf8)!) {
-            os_log("Could not cancel chunk tasks related to taskId %@", log: log, type: .info, parentTask.taskId)
+        let chunkTasks = stateLock.withLock { chunks.map { $0.task } }
+        let chunkIds = chunkTasks.map { $0.taskId }
+        _Concurrency.Task {
+            await BDPlugin.instance.cancelTasksNatively(taskIds: chunkIds)
+            for chunkTask in chunkTasks {
+                NativeStore.shared.deleteResumeData(taskId: chunkTask.taskId)
+                if let chunkPath = getFilePath(for: chunkTask) {
+                    try? FileManager.default.removeItem(atPath: chunkPath)
+                }
+            }
         }
     }
     

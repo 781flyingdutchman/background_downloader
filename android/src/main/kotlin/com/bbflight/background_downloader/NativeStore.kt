@@ -51,7 +51,7 @@ internal object NativeStoreNamespaces {
     const val STATUS_UPDATES = "status_updates"
     const val PROGRESS_UPDATES = "progress_updates"
     const val RESUME_DATA = "resume_data"
-    const val LOCAL_RESUME_DATA = "local_resume_data"
+    const val PAUSED_TASKS = "paused_tasks"
     const val NOTIFICATION_TAPS = "notification_taps"
     const val LOGICAL_TASKS = "logical_tasks"
     const val RETRY_TASKS = "retry_tasks"
@@ -120,45 +120,93 @@ internal fun KeyValueStore.clearTasks() {
     clear(NativeStoreNamespaces.TASKS)
 }
 
-internal fun KeyValueStore.putLocalResumeData(resumeData: ResumeData) {
+internal fun KeyValueStore.putResumeData(resumeData: ResumeData) {
     put(
-        NativeStoreNamespaces.LOCAL_RESUME_DATA,
+        NativeStoreNamespaces.RESUME_DATA,
         resumeData.task.taskId,
         bdJson.encodeToString(resumeData)
     )
 }
 
-internal fun KeyValueStore.getLocalResumeData(taskId: String): ResumeData? {
-    val raw = get(NativeStoreNamespaces.LOCAL_RESUME_DATA, taskId) ?: return null
-    return runCatching { bdJson.decodeFromString<ResumeData>(raw) }
-        .onFailure { Log.w(BDPlugin.TAG, "Skipping undecodable local resume data for $taskId: $it") }
-        .getOrNull()
-}
-
-internal fun KeyValueStore.getUndeliveredResumeData(taskId: String): ResumeData? {
+internal fun KeyValueStore.getResumeData(taskId: String): ResumeData? {
     val raw = get(NativeStoreNamespaces.RESUME_DATA, taskId) ?: return null
     return runCatching { bdJson.decodeFromString<ResumeData>(raw) }
-        .onFailure {
-            Log.w(BDPlugin.TAG, "Skipping undecodable undelivered resume data for $taskId: $it")
-        }
+        .onFailure { Log.w(BDPlugin.TAG, "Skipping undecodable resume data for $taskId: $it") }
         .getOrNull()
 }
 
-internal fun KeyValueStore.deleteLocalResumeData(taskId: String) {
-    delete(NativeStoreNamespaces.LOCAL_RESUME_DATA, taskId)
+internal fun KeyValueStore.hasResumeData(taskId: String): Boolean =
+    getResumeData(taskId) != null
+
+internal fun KeyValueStore.popResumeData(taskId: String): ResumeData? {
+    val raw = pop(NativeStoreNamespaces.RESUME_DATA, taskId) ?: return null
+    return runCatching { bdJson.decodeFromString<ResumeData>(raw) }
+        .onFailure { Log.w(BDPlugin.TAG, "Skipping undecodable resume data for $taskId: $it") }
+        .getOrNull()
 }
 
-internal fun KeyValueStore.deleteLocalResumeDataForGroup(group: String) {
-    for ((taskId, raw) in getAll(NativeStoreNamespaces.LOCAL_RESUME_DATA)) {
+internal fun KeyValueStore.deleteResumeData(taskId: String): Boolean =
+    delete(NativeStoreNamespaces.RESUME_DATA, taskId)
+
+internal fun KeyValueStore.deleteResumeDataForGroup(group: String): List<ResumeData> {
+    val deleted = mutableListOf<ResumeData>()
+    for ((taskId, raw) in getAll(NativeStoreNamespaces.RESUME_DATA)) {
         val resumeData = runCatching { bdJson.decodeFromString<ResumeData>(raw) }
             .onFailure {
-                Log.w(BDPlugin.TAG, "Skipping undecodable local resume data for $taskId: $it")
+                Log.w(BDPlugin.TAG, "Skipping undecodable resume data for $taskId: $it")
             }
             .getOrNull()
         if (resumeData?.task?.group == group) {
-            delete(NativeStoreNamespaces.LOCAL_RESUME_DATA, taskId)
+            delete(NativeStoreNamespaces.RESUME_DATA, taskId)
+            deleted.add(resumeData)
         }
     }
+    return deleted
+}
+
+internal fun KeyValueStore.clearResumeData() {
+    clear(NativeStoreNamespaces.RESUME_DATA)
+}
+
+internal fun KeyValueStore.putPausedTask(task: Task) {
+    put(NativeStoreNamespaces.PAUSED_TASKS, task.taskId, bdJson.encodeToString(task))
+}
+
+internal fun KeyValueStore.getPausedTask(taskId: String): Task? {
+    val raw = get(NativeStoreNamespaces.PAUSED_TASKS, taskId) ?: return null
+    return runCatching { bdJson.decodeFromString<Task>(raw) }
+        .onFailure { Log.w(BDPlugin.TAG, "Skipping undecodable paused task $taskId: $it") }
+        .getOrNull()
+}
+
+internal fun KeyValueStore.getAllPausedTasks(group: String? = null): List<Task> {
+    val result = mutableListOf<Task>()
+    for ((taskId, raw) in getAll(NativeStoreNamespaces.PAUSED_TASKS)) {
+        val task = runCatching { bdJson.decodeFromString<Task>(raw) }
+            .onFailure { Log.w(BDPlugin.TAG, "Skipping undecodable paused task $taskId: $it") }
+            .getOrNull()
+        if (task != null && (group == null || task.group == group)) {
+            result.add(task)
+        }
+    }
+    return result
+}
+
+internal fun KeyValueStore.deletePausedTask(taskId: String): Boolean =
+    delete(NativeStoreNamespaces.PAUSED_TASKS, taskId)
+
+internal fun KeyValueStore.deletePausedTasksForGroup(group: String): List<Task> {
+    val deleted = mutableListOf<Task>()
+    for ((taskId, raw) in getAll(NativeStoreNamespaces.PAUSED_TASKS)) {
+        val task = runCatching { bdJson.decodeFromString<Task>(raw) }
+            .onFailure { Log.w(BDPlugin.TAG, "Skipping undecodable paused task $taskId: $it") }
+            .getOrNull()
+        if (task?.group == group) {
+            delete(NativeStoreNamespaces.PAUSED_TASKS, taskId)
+            deleted.add(task)
+        }
+    }
+    return deleted
 }
 
 internal object NativeStore {

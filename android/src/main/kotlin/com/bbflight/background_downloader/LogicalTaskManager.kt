@@ -334,6 +334,9 @@ object LogicalTaskManager {
         return mutexFor(task.taskId).withLock {
             val record = getOrLoadRecord(appContext, task.taskId) ?: return@withLock false
             if (record.status.isFinalState()) return@withLock false
+            val nativeStore = NativeStore.getInstance(appContext)
+            nativeStore.deletePausedTask(task.taskId)
+            nativeStore.deleteResumeData(task.taskId)
             record.task = task
             if (notificationConfigJsonString != null) {
                 record.notificationConfigJsonString = notificationConfigJsonString

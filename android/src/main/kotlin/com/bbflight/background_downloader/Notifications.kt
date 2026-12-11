@@ -260,8 +260,7 @@ class NotificationReceiver : BroadcastReceiver() {
             taskId: String,
             store: KeyValueStore
         ): ResumeData? =
-            store.getLocalResumeData(taskId)
-                ?: store.getUndeliveredResumeData(taskId)
+            store.getResumeData(taskId)
 
         internal fun planResumeAction(
             taskId: String,
@@ -290,6 +289,30 @@ class NotificationReceiver : BroadcastReceiver() {
                     task = parsedTask
                 )
             }
+        }
+
+        internal suspend fun isTaskActiveOnPlatform(context: Context, taskId: String): Boolean {
+            if (BDPlugin.activeUidtJobTaskIds.contains(taskId)) {
+                return true
+            }
+            if (Build.VERSION.SDK_INT >= 34) {
+                val jobScheduler =
+                    context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
+                jobScheduler?.getPendingJob(taskId.hashCode())?.let { jobInfo ->
+                    val jobTaskJson = jobInfo.extras.getString(TaskWorker.keyTask)
+                    if (jobTaskJson != null) {
+                        val jobTask =
+                            runCatching { bdJson.decodeFromString<Task>(jobTaskJson) }.getOrNull()
+                        if (jobTask?.taskId == taskId) {
+                            return true
+                        }
+                    }
+                }
+            }
+            val workInfos = withContext(Dispatchers.IO) {
+                WorkManager.getInstance(context).getWorkInfosByTag("taskId=$taskId").get()
+            }
+            return workInfos.any { !it.state.isFinished }
         }
     }
 
@@ -441,30 +464,6 @@ class NotificationReceiver : BroadcastReceiver() {
 
             else -> {}
         }
-    }
-
-    private suspend fun isTaskActiveOnPlatform(context: Context, taskId: String): Boolean {
-        if (BDPlugin.activeUidtJobTaskIds.contains(taskId)) {
-            return true
-        }
-        if (Build.VERSION.SDK_INT >= 34) {
-            val jobScheduler =
-                context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
-            jobScheduler?.getPendingJob(taskId.hashCode())?.let { jobInfo ->
-                val jobTaskJson = jobInfo.extras.getString(TaskWorker.keyTask)
-                if (jobTaskJson != null) {
-                    val jobTask =
-                        runCatching { bdJson.decodeFromString<Task>(jobTaskJson) }.getOrNull()
-                    if (jobTask?.taskId == taskId) {
-                        return true
-                    }
-                }
-            }
-        }
-        val workInfos = withContext(Dispatchers.IO) {
-            WorkManager.getInstance(context).getWorkInfosByTag("taskId=$taskId").get()
-        }
-        return workInfos.any { !it.state.isFinished }
     }
 
     private suspend fun attemptResumeWithForegroundRetry(

@@ -352,6 +352,8 @@ final class LogicalTaskManager: @unchecked Sendable {
             guard let current = self.getOrLoadRecord(taskId: task.taskId),
                   !isFinalState(status: current.status)
             else { return false }
+            NativeStore.shared.deletePausedTask(taskId: task.taskId)
+            NativeStore.shared.deleteResumeData(taskId: task.taskId)
             current.logicalTaskJsonString = taskJsonString
             if let notifJson = notificationConfigJsonString {
                 current.notificationConfigJsonString = notifJson
@@ -511,7 +513,7 @@ final class LogicalTaskManager: @unchecked Sendable {
                     self.subTaskProgress[parentId]?[subId] = 0.0
                 }
                 let savedResume = record.savedSubTaskResumeData.removeValue(forKey: subId)
-                    ?? NativeStore.shared.popLocalResumeData(taskId: subId)?.data
+                    ?? NativeStore.shared.popResumeData(taskId: subId)?.data
                     ?? ""
                 _ = self.persistRecord(record)
                 os_log(
@@ -621,7 +623,7 @@ final class LogicalTaskManager: @unchecked Sendable {
     func onSubTaskResumeData(subTask: Task, resumeDataBase64: String) {
         guard let parentId = logicalParentId(task: subTask) else { return }
         let subId = subTask.taskId
-        NativeStore.shared.putLocalResumeData(ResumeData(task: subTask, data: resumeDataBase64))
+        NativeStore.shared.putResumeData(ResumeData(task: subTask, data: resumeDataBase64))
         let wasSuppressed = stateLock.withLock { suppressedPauseSubTaskIds.contains(subId) }
         UrlSessionDelegate.enterPendingBackgroundCallback()
         submit(taskId: parentId) { [weak self] in
@@ -773,7 +775,7 @@ final class LogicalTaskManager: @unchecked Sendable {
             }
             let paused = await BDPlugin.instance.pauseSingleTask(taskId: subId)
             if paused {
-                if let resumeBase64 = NativeStore.shared.popLocalResumeData(taskId: subId)?.data {
+                if let resumeBase64 = NativeStore.shared.popResumeData(taskId: subId)?.data {
                     record.savedSubTaskResumeData[subId] = resumeBase64
                 }
                 record.activeSubTaskIds.remove(subId)

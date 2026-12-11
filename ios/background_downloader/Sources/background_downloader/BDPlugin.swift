@@ -43,6 +43,8 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     static var haveregisteredNotificationCategories = false
     static var requireWiFi = RequireWiFi.asSetByTask // global setting
     static var taskIdsThatCanResume = Set<String>() // taskIds that can resume
+    static var taskCanResumeById = [String: Bool]()
+    static var canResumeWaiters = [String: [CheckedContinuation<Bool, Never>]]()
     static var taskIdsProgrammaticallyCanceledBeforeStart = Set<String>() // skips completion processing for these tasks
     static var taskIdsProgrammaticallyCanceledAfterStart = Set<String>() // skips error handling for these tasks
     static var suppressedUrlSessionTaskIdentifiers = Set<Int>() // skips completion & cleanup for superseded delayed URLSessionTasks
@@ -56,6 +58,160 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     static var mimeTypes = [String : String]() // [taskId : mimeType]
     static var charSets = [String : String]() // [taskId : charSet]
     static var holdingQueue: HoldingQueue? = nil
+
+    static func setTaskCanResume(taskId: String, canResume: Bool) {
+        let waiters: [CheckedContinuation<Bool, Never>] = propertyLock.withLock {
+            taskCanResumeById[taskId] = canResume
+            return canResumeWaiters.removeValue(forKey: taskId) ?? []
+        }
+        for waiter in waiters {
+            waiter.resume(returning: canResume)
+        }
+    }
+
+    static func getTaskCanResume(taskId: String) -> Bool? {
+        propertyLock.withLock {
+            taskCanResumeById[taskId]
+        }
+    }
+
+    static func clearTaskCanResume(taskId: String, completeWaitersWith value: Bool) {
+        let waiters: [CheckedContinuation<Bool, Never>] = propertyLock.withLock {
+            taskCanResumeById.removeValue(forKey: taskId)
+            return canResumeWaiters.removeValue(forKey: taskId) ?? []
+        }
+        for waiter in waiters {
+            waiter.resume(returning: value)
+        }
+    }
+
+    private func isTaskKnownOrActive(taskId: String) async -> Bool {
+        if let hq = BDPlugin.currentHoldingQueue() {
+            if await hq.isEnqueued(taskId) {
+                return true
+            }
+        }
+        if NativeScheduled.has(taskId: taskId) {
+            return true
+        }
+        if NativeDependent.has(taskId: taskId) {
+            return true
+        }
+        if LogicalTaskManager.shared.hasTask(taskId: taskId) {
+            return true
+        }
+        if ParallelDownloader.getDownload(for: taskId) != nil {
+            return true
+        }
+        UrlSessionDelegate.createUrlSession()
+        if let urlSessionTask = await UrlSessionDelegate.getUrlSessionTaskWithId(taskId: taskId) {
+            if urlSessionTask.state == .running || urlSessionTask.state == .suspended {
+                return true
+            }
+        }
+        return false
+    }
+
+    func awaitTaskCanResume(task: Task) async -> Bool {
+        let taskId = task.taskId
+        if let cached = BDPlugin.getTaskCanResume(taskId: taskId) {
+            return cached
+        }
+        if NativeStore.shared.hasResumeData(taskId: taskId) {
+            return true
+        }
+        if !task.allowPause {
+            return false
+        }
+        UrlSessionDelegate.createUrlSession()
+        if let downloadTask = await UrlSessionDelegate.getUrlSessionTaskWithId(taskId: taskId) as? URLSessionDownloadTask,
+           let httpResponse = downloadTask.response as? HTTPURLResponse {
+            let acceptRangesHeader = httpResponse.value(forHTTPHeaderField: "Accept-Ranges")
+            let canResume = acceptRangesHeader?.lowercased() == "bytes" || httpResponse.statusCode == 206
+            BDPlugin.setTaskCanResume(taskId: taskId, canResume: canResume)
+            return canResume
+        }
+        let activeBeforeWait = await isTaskKnownOrActive(taskId: taskId)
+        if !activeBeforeWait {
+            if let cached = BDPlugin.getTaskCanResume(taskId: taskId) {
+                return cached
+            }
+            return NativeStore.shared.hasResumeData(taskId: taskId)
+        }
+        return await withCheckedContinuation { continuation in
+            let immediateValue: Bool? = BDPlugin.propertyLock.withLock {
+                if let resolved = BDPlugin.taskCanResumeById[taskId] {
+                    return resolved
+                }
+                BDPlugin.canResumeWaiters[taskId, default: []].append(continuation)
+                return nil
+            }
+            if let immediateValue {
+                continuation.resume(returning: immediateValue)
+                return
+            }
+            if NativeStore.shared.hasResumeData(taskId: taskId) {
+                BDPlugin.clearTaskCanResume(taskId: taskId, completeWaitersWith: true)
+                return
+            }
+            _Concurrency.Task {
+                if NativeStore.shared.hasResumeData(taskId: taskId) {
+                    BDPlugin.clearTaskCanResume(taskId: taskId, completeWaitersWith: true)
+                    return
+                }
+                if let resolved = BDPlugin.getTaskCanResume(taskId: taskId) {
+                    BDPlugin.setTaskCanResume(taskId: taskId, canResume: resolved)
+                    return
+                }
+                let stillActive = await self.isTaskKnownOrActive(taskId: taskId)
+                if !stillActive && BDPlugin.getTaskCanResume(taskId: taskId) == nil {
+                    let finalCanResume = NativeStore.shared.hasResumeData(taskId: taskId)
+                    BDPlugin.clearTaskCanResume(taskId: taskId, completeWaitersWith: finalCanResume)
+                }
+            }
+        }
+    }
+
+    func enqueueChunkTask(chunkTask: Task, resumeDataAsBase64String: String) async -> Bool {
+        guard let chunkTaskJson = jsonStringFor(task: chunkTask) else {
+            return false
+        }
+        if let hq = BDPlugin.currentHoldingQueue() {
+            BDPlugin.clearTaskCanResume(taskId: chunkTask.taskId, completeWaitersWith: false)
+            NativeStore.shared.deleteResumeData(taskId: chunkTask.taskId)
+            await hq.add(
+                item: EnqueueItem(
+                    task: chunkTask,
+                    notificationConfigJsonString: nil,
+                    resumeDataAsBase64String: resumeDataAsBase64String
+                ),
+                beforeAdvance: {
+                    processStatusUpdate(task: chunkTask, status: .enqueued)
+                }
+            )
+            return true
+        }
+        return await doEnqueue(
+            taskJsonString: chunkTaskJson,
+            notificationConfigJsonString: nil,
+            resumeDataAsBase64String: resumeDataAsBase64String
+        )
+    }
+
+    func deleteChunkFilesIfParallel(task: Task, resumeData: ResumeData?) {
+        guard isParallelDownloadTask(task: task),
+              let data = resumeData?.data.data(using: .utf8),
+              let chunks = try? JSONDecoder().decode([Chunk].self, from: data) else {
+            return
+        }
+        let fileManager = FileManager.default
+        for chunk in chunks {
+            NativeStore.shared.deleteResumeData(taskId: chunk.task.taskId)
+            if let chunkPath = getFilePath(for: chunk.task), fileManager.fileExists(atPath: chunkPath) {
+                try? fileManager.removeItem(atPath: chunkPath)
+            }
+        }
+    }
 
     static func currentHoldingQueue() -> HoldingQueue? {
         var needsConfigure = false
@@ -208,6 +364,18 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 await methodEnqueue(call: call, result: result)
             case "enqueueAll":
                 await methodEnqueueAll(call: call, result: result)
+            case "resume":
+                await methodResume(call: call, result: result)
+            case "taskCanResume":
+                await methodTaskCanResume(call: call, result: result)
+            case "pausedTasks":
+                methodPausedTasks(call: call, result: result)
+            case "getResumeData":
+                methodGetResumeData(call: call, result: result)
+            case "setResumeData":
+                methodSetResumeData(call: call, result: result)
+            case "removeResumeData":
+                methodRemoveResumeData(call: call, result: result)
             case "allTasks":
                 await methodAllTasks(call: call, result: result)
             case "cancelTasksWithIds":
@@ -298,222 +466,242 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         let resumeDataAsBase64String = isResume
         ? args[2] as? String ?? ""
         : ""
-        if let decodedTask = taskFrom(jsonString: taskJsonString) {
-            _ = await NativeRetry.cancelRetry(taskId: decodedTask.taskId, emitCanceled: false)
-            _ = await NativeScheduled.cancelScheduled(taskId: decodedTask.taskId, emitCanceled: false)
-            _ = NativeDependent.cancelDependent(taskId: decodedTask.taskId, emitCanceled: false)
-            if !isResume {
-                switch await NativeDependent.evaluateDependencies(task: decodedTask) {
-                case .discard:
-                    postResult(result: result, value: false)
-                    return
-                case .wait(let remainingIds, let matchedAny):
-                    let ok = await NativeDependent.enqueueDependent(
-                        task: decodedTask,
-                        rawTaskJsonString: taskJsonString,
-                        notificationConfigJsonString: notificationConfigJsonString,
-                        remainingIds: remainingIds,
-                        initialMatchedAny: matchedAny
-                    )
-                    postResult(result: result, value: ok)
-                    return
-                case .startImmediately:
-                    break
-                }
+        guard let decodedTask = taskFrom(jsonString: taskJsonString) else {
+            os_log("Could not decode %@ to Task", log: log, taskJsonString)
+            postResult(result: result, value: false)
+            return
+        }
+        let ok = await enqueueValidatedTask(
+            taskJsonString: taskJsonString,
+            decodedTask: decodedTask,
+            notificationConfigJsonString: notificationConfigJsonString,
+            resumeDataAsBase64String: resumeDataAsBase64String,
+            isResume: isResume
+        )
+        postResult(result: result, value: ok)
+    }
+
+    /// Resumes a paused or failed resumable task from native NativeStore
+    private func methodResume(call: FlutterMethodCall, result: @escaping FlutterResult) async {
+        guard let args = call.arguments as? [Any],
+              let taskJsonString = args.first as? String,
+              let task = taskFrom(jsonString: taskJsonString) else {
+            postResult(result: result, value: false)
+            return
+        }
+        let notificationConfigJsonString = args.count > 1 ? args[1] as? String : nil
+        if isLogicalTask(task: task) || LogicalTaskManager.shared.hasTask(taskId: task.taskId) {
+            NativeStore.shared.deletePausedTask(taskId: task.taskId)
+            NativeStore.shared.deleteResumeData(taskId: task.taskId)
+            let ok = await LogicalTaskManager.shared.resume(
+                taskJsonString: taskJsonString,
+                notificationConfigJsonString: notificationConfigJsonString
+            )
+            postResult(result: result, value: ok)
+            return
+        }
+        guard let storedResume = NativeStore.shared.getResumeData(taskId: task.taskId) else {
+            postResult(result: result, value: false)
+            return
+        }
+        guard isDownloadTask(task: storedResume.task) || isDownloadTask(task: task) else {
+            postResult(result: result, value: false)
+            return
+        }
+        let ok = await enqueueValidatedTask(
+            taskJsonString: taskJsonString,
+            decodedTask: task,
+            notificationConfigJsonString: notificationConfigJsonString,
+            resumeDataAsBase64String: storedResume.data,
+            isResume: true
+        )
+        postResult(result: result, value: ok)
+    }
+
+    private func enqueueValidatedTask(
+        taskJsonString: String,
+        decodedTask: Task,
+        notificationConfigJsonString: String?,
+        resumeDataAsBase64String: String,
+        isResume: Bool
+    ) async -> Bool {
+        _ = await NativeRetry.cancelRetry(taskId: decodedTask.taskId, emitCanceled: false)
+        _ = await NativeScheduled.cancelScheduled(taskId: decodedTask.taskId, emitCanceled: false)
+        _ = NativeDependent.cancelDependent(taskId: decodedTask.taskId, emitCanceled: false)
+        if !isResume {
+            switch await NativeDependent.evaluateDependencies(task: decodedTask) {
+            case .discard:
+                return false
+            case .wait(let remainingIds, let matchedAny):
+                return await NativeDependent.enqueueDependent(
+                    task: decodedTask,
+                    rawTaskJsonString: taskJsonString,
+                    notificationConfigJsonString: notificationConfigJsonString,
+                    remainingIds: remainingIds,
+                    initialMatchedAny: matchedAny
+                )
+            case .startImmediately:
+                break
             }
-            if isLogicalTask(task: decodedTask) {
-                let success: Bool
-                if !isResume, let earliestDate = NativeScheduled.shouldSchedule(task: decodedTask) {
-                    success = await NativeScheduled.schedule(
-                        task: decodedTask,
-                        rawTaskJsonString: taskJsonString,
-                        notificationConfigJsonString: notificationConfigJsonString,
-                        earliestStartDate: earliestDate
-                    )
-                } else {
-                    success = isResume
-                        ? await LogicalTaskManager.shared.resume(taskJsonString: taskJsonString, notificationConfigJsonString: notificationConfigJsonString)
-                        : await LogicalTaskManager.shared.enqueue(taskJsonString: taskJsonString, notificationConfigJsonString: notificationConfigJsonString)
-                }
-                postResult(result: result, value: success)
-                return
-            }
+        }
+        if isLogicalTask(task: decodedTask) {
             if !isResume, let earliestDate = NativeScheduled.shouldSchedule(task: decodedTask) {
-                let success = await NativeScheduled.schedule(
+                return await NativeScheduled.schedule(
                     task: decodedTask,
                     rawTaskJsonString: taskJsonString,
                     notificationConfigJsonString: notificationConfigJsonString,
                     earliestStartDate: earliestDate
                 )
-                postResult(result: result, value: success)
-                return
+            } else if isResume {
+                NativeStore.shared.deletePausedTask(taskId: decodedTask.taskId)
+                NativeStore.shared.deleteResumeData(taskId: decodedTask.taskId)
+                return await LogicalTaskManager.shared.resume(
+                    taskJsonString: taskJsonString,
+                    notificationConfigJsonString: notificationConfigJsonString
+                )
+            } else {
+                return await LogicalTaskManager.shared.enqueue(
+                    taskJsonString: taskJsonString,
+                    notificationConfigJsonString: notificationConfigJsonString
+                )
             }
+        }
+        if !isResume, let earliestDate = NativeScheduled.shouldSchedule(task: decodedTask) {
+            return await NativeScheduled.schedule(
+                task: decodedTask,
+                rawTaskJsonString: taskJsonString,
+                notificationConfigJsonString: notificationConfigJsonString,
+                earliestStartDate: earliestDate
+            )
         }
         let hq = BDPlugin.currentHoldingQueue()
         if hq == nil {
-            postResult(result: result, value: await doEnqueue(taskJsonString: taskJsonString, notificationConfigJsonString: notificationConfigJsonString, resumeDataAsBase64String: resumeDataAsBase64String))
+            return await doEnqueue(
+                taskJsonString: taskJsonString,
+                notificationConfigJsonString: notificationConfigJsonString,
+                resumeDataAsBase64String: resumeDataAsBase64String
+            )
         } else {
-            // add entry for HoldingQueue, after checks
-            guard let task = taskFrom(jsonString: taskJsonString)
-            else {
-                os_log("Could not decode %@ to Task", log: log, taskJsonString)
-                postResult(result: result, value: false)
-                return
+            guard validateUrl(decodedTask) != nil else {
+                os_log("Invalid url: %@", log: log, type: .info, decodedTask.url)
+                return false
             }
-            guard validateUrl(task) != nil else
-            {
-                os_log("Invalid url: %@", log: log, type: .info, task.url)
-                postResult(result: result, value: false)
-                return
-            }
-            os_log("Enqueueing task with id %@ to the HoldingQueue", log: log, type: .info, task.taskId)
+            os_log("Enqueueing task with id %@ to the HoldingQueue", log: log, type: .info, decodedTask.taskId)
+            BDPlugin.clearTaskCanResume(taskId: decodedTask.taskId, completeWaitersWith: false)
+            NativeStore.shared.deletePausedTask(taskId: decodedTask.taskId)
+            NativeStore.shared.deleteResumeData(taskId: decodedTask.taskId)
             await hq?.add(
                 item: EnqueueItem(
-                    task: task,
+                    task: decodedTask,
                     notificationConfigJsonString: notificationConfigJsonString,
                     resumeDataAsBase64String: resumeDataAsBase64String
                 ),
                 beforeAdvance: {
-                    processStatusUpdate(task: task, status: .enqueued)
+                    processStatusUpdate(task: decodedTask, status: .enqueued)
                 }
             )
-            postResult(result: result, value: true)
+            return true
         }
+    }
+
+    private func methodTaskCanResume(call: FlutterMethodCall, result: @escaping FlutterResult) async {
+        guard let taskJsonString = call.arguments as? String,
+              let task = taskFrom(jsonString: taskJsonString) else {
+            postResult(result: result, value: false)
+            return
+        }
+        let canResume = await awaitTaskCanResume(task: task)
+        postResult(result: result, value: canResume)
+    }
+
+    private func methodPausedTasks(call: FlutterMethodCall, result: @escaping FlutterResult) {
+        let group = call.arguments as? String
+        let jsonStrings = NativeStore.shared.getAllPausedTasks(group: group).compactMap {
+            jsonStringFor(task: $0)
+        }
+        result(jsonStrings)
+    }
+
+    private func methodGetResumeData(call: FlutterMethodCall, result: @escaping FlutterResult) {
+        guard let taskId = call.arguments as? String,
+              let resumeData = NativeStore.shared.getResumeData(taskId: taskId),
+              let encoded = try? JSONEncoder().encode(resumeData),
+              let jsonString = String(data: encoded, encoding: .utf8) else {
+            result(nil)
+            return
+        }
+        result(jsonString)
+    }
+
+    private func methodSetResumeData(call: FlutterMethodCall, result: @escaping FlutterResult) {
+        guard let raw = call.arguments as? String,
+              let data = raw.data(using: .utf8),
+              let resumeData = try? JSONDecoder().decode(ResumeData.self, from: data) else {
+            result(false)
+            return
+        }
+        NativeStore.shared.putResumeData(resumeData)
+        result(true)
+    }
+
+    private func methodRemoveResumeData(call: FlutterMethodCall, result: @escaping FlutterResult) {
+        if let taskId = call.arguments as? String {
+            NativeStore.shared.deleteResumeData(taskId: taskId)
+        } else {
+            NativeStore.shared.clearResumeData()
+        }
+        result(nil)
     }
     
     /// Enqueues a list of tasks
-        ///
-        /// Returns a list of equal length of booleans indicating whether each individual enqueue succeeded
-        private func methodEnqueueAll(call: FlutterMethodCall, result: @escaping FlutterResult) {
-            guard let args = call.arguments as? [Any],
-                  let taskListJsonString = args[0] as? String,
-                  let notificationConfigListJsonString = args[1] as? String,
-                  let tasks = try? JSONDecoder().decode([Task].self, from: taskListJsonString.data(using: .utf8)!),
-                  let notificationConfigs = try? JSONDecoder().decode([NotificationConfig?].self, from: notificationConfigListJsonString.data(using: .utf8)!) else {
-                os_log("Invalid arguments to enqueueAll: %@", log: log, String(describing: call.arguments))
-                postResult(result: result, value: [])
-                return
+    ///
+    /// Returns a list of equal length of booleans indicating whether each individual enqueue succeeded
+    private func methodEnqueueAll(call: FlutterMethodCall, result: @escaping FlutterResult) {
+        guard let args = call.arguments as? [Any],
+              let taskListJsonString = args[0] as? String,
+              let notificationConfigListJsonString = args[1] as? String,
+              let tasks = try? JSONDecoder().decode([Task].self, from: taskListJsonString.data(using: .utf8)!),
+              let notificationConfigs = try? JSONDecoder().decode([NotificationConfig?].self, from: notificationConfigListJsonString.data(using: .utf8)!) else {
+            os_log("Invalid arguments to enqueueAll: %@", log: log, String(describing: call.arguments))
+            postResult(result: result, value: [])
+            return
+        }
+        let rawTaskDicts = (try? JSONSerialization.jsonObject(with: taskListJsonString.data(using: .utf8)!)) as? [[String: Any]]
+        _Concurrency.Task.detached { // Run the loop off the main thread
+            var results: [Bool] = []
+            for (index, task) in tasks.enumerated() {
+                let notificationConfig = notificationConfigs.indices.contains(index) ? notificationConfigs[index] : nil
+                let notificationConfigJsonString = notificationConfig != nil ? try? String(data: JSONEncoder().encode(notificationConfig), encoding: .utf8) : nil
+                let rawJson: String?
+                if isLogicalTask(task: task),
+                   let rawTaskDicts,
+                   rawTaskDicts.indices.contains(index),
+                   let data = try? JSONSerialization.data(withJSONObject: rawTaskDicts[index]),
+                   let str = String(data: data, encoding: .utf8) {
+                    rawJson = str
+                } else {
+                    rawJson = jsonStringFor(task: task)
+                }
+                guard let taskJsonString = rawJson else {
+                    os_log("Failed to serialize taskId %@", log: log, task.taskId)
+                    results.append(false)
+                    continue
+                }
+                let ok = await self.enqueueValidatedTask(
+                    taskJsonString: taskJsonString,
+                    decodedTask: task,
+                    notificationConfigJsonString: notificationConfigJsonString,
+                    resumeDataAsBase64String: "",
+                    isResume: false
+                )
+                results.append(ok)
             }
-            let rawTaskDicts = (try? JSONSerialization.jsonObject(with: taskListJsonString.data(using: .utf8)!)) as? [[String: Any]]
-            _Concurrency.Task.detached { // Run the loop off the main thread
-                var results: [Bool] = []
-                for (index, task) in tasks.enumerated() {
-                    let notificationConfig = notificationConfigs.indices.contains(index) ? notificationConfigs[index] : nil
-                    let notificationConfigJsonString = notificationConfig != nil ? try? String(data: JSONEncoder().encode(notificationConfig), encoding: .utf8) : nil
-                    if isLogicalTask(task: task) {
-                        _ = await NativeScheduled.cancelScheduled(taskId: task.taskId, emitCanceled: false)
-                        _ = NativeDependent.cancelDependent(taskId: task.taskId, emitCanceled: false)
-                        let rawJson: String?
-                        if let rawTaskDicts,
-                           rawTaskDicts.indices.contains(index),
-                           let data = try? JSONSerialization.data(withJSONObject: rawTaskDicts[index]),
-                           let str = String(data: data, encoding: .utf8) {
-                            rawJson = str
-                        } else {
-                            rawJson = jsonStringFor(task: task)
-                        }
-                        if let rawJson {
-                            switch await NativeDependent.evaluateDependencies(task: task) {
-                            case .discard:
-                                results.append(false)
-                                continue
-                            case .wait(let remainingIds, let matchedAny):
-                                let ok = await NativeDependent.enqueueDependent(
-                                    task: task,
-                                    rawTaskJsonString: rawJson,
-                                    notificationConfigJsonString: notificationConfigJsonString,
-                                    remainingIds: remainingIds,
-                                    initialMatchedAny: matchedAny
-                                )
-                                results.append(ok)
-                                continue
-                            case .startImmediately:
-                                break
-                            }
-                            let success: Bool
-                            if let earliestDate = NativeScheduled.shouldSchedule(task: task) {
-                                success = await NativeScheduled.schedule(
-                                    task: task,
-                                    rawTaskJsonString: rawJson,
-                                    notificationConfigJsonString: notificationConfigJsonString,
-                                    earliestStartDate: earliestDate
-                                )
-                            } else {
-                                success = await LogicalTaskManager.shared.enqueue(taskJsonString: rawJson, notificationConfigJsonString: notificationConfigJsonString)
-                            }
-                            results.append(success)
-                        } else {
-                            results.append(false)
-                        }
-                        continue
-                    }
-                    guard let taskJsonString = jsonStringFor(task: task) else {
-                        os_log("Failed to serialize taskId %@", log: log, task.taskId)
-                        results.append(false)
-                        continue
-                    }
-                    _ = await NativeRetry.cancelRetry(taskId: task.taskId, emitCanceled: false)
-                    _ = await NativeScheduled.cancelScheduled(taskId: task.taskId, emitCanceled: false)
-                    _ = NativeDependent.cancelDependent(taskId: task.taskId, emitCanceled: false)
-                    switch await NativeDependent.evaluateDependencies(task: task) {
-                    case .discard:
-                        results.append(false)
-                        continue
-                    case .wait(let remainingIds, let matchedAny):
-                        let ok = await NativeDependent.enqueueDependent(
-                            task: task,
-                            rawTaskJsonString: taskJsonString,
-                            notificationConfigJsonString: notificationConfigJsonString,
-                            remainingIds: remainingIds,
-                            initialMatchedAny: matchedAny
-                        )
-                        results.append(ok)
-                        continue
-                    case .startImmediately:
-                        break
-                    }
-                    if let earliestDate = NativeScheduled.shouldSchedule(task: task) {
-                        let success = await NativeScheduled.schedule(
-                            task: task,
-                            rawTaskJsonString: taskJsonString,
-                            notificationConfigJsonString: notificationConfigJsonString,
-                            earliestStartDate: earliestDate
-                        )
-                        results.append(success)
-                        continue
-                    }
-                    let hq = BDPlugin.currentHoldingQueue()
-                    if hq == nil {
-                        // Enqueue directly using doEnqueue
-                        let success = await self.doEnqueue(taskJsonString: taskJsonString, notificationConfigJsonString: notificationConfigJsonString, resumeDataAsBase64String: "")
-                        results.append(success)
-                    } else {
-                        // Add to holding queue
-                        guard validateUrl(task) != nil else {
-                            os_log("Invalid url: %@", log: log, type: .info, task.url)
-                            results.append(false)
-                            continue
-                        }
-                        os_log("Enqueueing task with id %@ to the HoldingQueue", log: log, type: .info, task.taskId)
-                        await hq?.add(
-                            item: EnqueueItem(
-                                task: task,
-                                notificationConfigJsonString: notificationConfigJsonString,
-                                resumeDataAsBase64String: ""
-                            ),
-                            beforeAdvance: {
-                                processStatusUpdate(task: task, status: .enqueued)
-                            }
-                        )
-                        results.append(true)
-                    }
-                }
-                let finalResults = results
-                await MainActor.run {
-                    postResult(result: result, value: finalResults)
-                }
+            let finalResults = results
+            await MainActor.run {
+                postResult(result: result, value: finalResults)
             }
         }
+    }
     
     
     /// Do the actual enqueue as a URLSessionTask
@@ -567,8 +755,9 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             os_log("Invalid url: %@", log: log, type: .info, task.url)
             return false
         }
-        NativeStore.shared.deleteLocalResumeData(taskId: task.taskId)
-        _ = NativeStore.shared.delete(namespace: .resumeData, key: task.taskId)
+        BDPlugin.clearTaskCanResume(taskId: task.taskId, completeWaitersWith: false)
+        let wasPaused = NativeStore.shared.deletePausedTask(taskId: task.taskId)
+        NativeStore.shared.deleteResumeData(taskId: task.taskId)
         var baseRequest = URLRequest(url: url)
         baseRequest.httpMethod = task.httpRequestMethod
         for (key, value) in task.headers {
@@ -596,8 +785,13 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         {
             success = await scheduleUpload(task: task, taskDescription: taskDescription, baseRequest: baseRequest, notificationConfigJsonString: notificationConfigJsonString, earliestBeginDate: earliestBeginDate, skipEnqueuedStatusUpdate: skipEnqueuedStatusUpdate)
         }
-        if !success && isResume && !resumeDataAsBase64String.isEmpty {
-            NativeStore.shared.putLocalResumeData(ResumeData(task: task, data: resumeDataAsBase64String))
+        if !success {
+            if (isResume && !resumeDataAsBase64String.isEmpty) || wasPaused {
+                NativeStore.shared.putResumeData(ResumeData(task: task, data: resumeDataAsBase64String))
+            }
+            if wasPaused {
+                NativeStore.shared.putPausedTask(task)
+            }
         }
         return success
     }
@@ -813,13 +1007,25 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     /// Returns the number of tasks canceled
     private func methodReset(call: FlutterMethodCall, result: @escaping FlutterResult) async {
         let group = call.arguments as! String
-        NativeStore.shared.deleteLocalResumeDataForGroup(group)
         var counter = NativeDependent.resetGroup(group)
         counter += await LogicalTaskManager.shared.reset(group: group)
         counter += await NativeRetry.resetGroup(group)
         counter += await NativeScheduled.resetGroup(group)
         let hq = BDPlugin.currentHoldingQueue()
         counter += await hq?.cancelAllTasks(group: group) ?? 0
+        let pausedTasksInGroup = NativeStore.shared.getAllPausedTasks(group: group)
+        for pausedTask in pausedTasksInGroup {
+            let storedResume = NativeStore.shared.getResumeData(taskId: pausedTask.taskId)
+            deleteChunkFilesIfParallel(task: pausedTask, resumeData: storedResume)
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [pausedTask.taskId])
+            processStatusUpdate(task: pausedTask, status: .canceled)
+            counter += 1
+        }
+        let deletedResumeData = NativeStore.shared.deleteResumeDataForGroup(group)
+        for rd in deletedResumeData {
+            deleteChunkFilesIfParallel(task: rd.task, resumeData: rd)
+        }
+        NativeStore.shared.deletePausedTasksForGroup(group)
         let tasksToCancel = await UrlSessionDelegate.getAllUrlSessionTasks(group: group)
         for urlSessionTask in tasksToCancel {
             if NativeScheduled.logicalSentinelTaskId(from: urlSessionTask.taskDescription) != nil {
@@ -925,11 +1131,16 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         
     }
     
-    /// Cancels ongoing tasks whose taskId is in the list provided with this call
+    /// Cancels ongoing or paused tasks whose taskId is in the list provided with this call
     ///
     /// Returns true if all cancellations were successful
     private func methodCancelTasksWithIds(call: FlutterMethodCall, result: @escaping FlutterResult) async {
         let taskIds = call.arguments as! [String]
+        let ok = await cancelTasksNatively(taskIds: taskIds)
+        result(ok)
+    }
+
+    func cancelTasksNatively(taskIds: [String]) async -> Bool {
         os_log("Canceling taskIds %@", log: log, type: .info, taskIds)
         var nonLogicalIds = [String]()
         for id in taskIds {
@@ -959,12 +1170,31 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                     guard let task = getTaskFrom(urlSessionTask: $0) else { return false }
                     return taskIdsRemaining.contains(task.taskId)
                 })
-                tasksToCancel.forEach({$0.cancel()})
+                var activeCanceledIds = Set<String>()
+                for urlSessionTask in tasksToCancel {
+                    if let task = getTaskFrom(urlSessionTask: urlSessionTask) {
+                        activeCanceledIds.insert(task.taskId)
+                    }
+                    urlSessionTask.cancel()
+                }
                 // cancel all ParallelDownloadTasks (they would not have shown up in tasksToCancel)
-                taskIdsRemaining.forEach { ParallelDownloader.getDownload(for: $0)?.cancelTask() }
+                for id in taskIdsRemaining {
+                    if let pd = ParallelDownloader.getDownload(for: id) {
+                        activeCanceledIds.insert(id)
+                        pd.cancelTask()
+                    }
+                }
+                for id in taskIdsRemaining where !activeCanceledIds.contains(id) {
+                    if let pausedTask = NativeStore.shared.getPausedTask(taskId: id) {
+                        let storedResume = NativeStore.shared.getResumeData(taskId: id)
+                        deleteChunkFilesIfParallel(task: pausedTask, resumeData: storedResume)
+                        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [pausedTask.taskId])
+                        processStatusUpdate(task: pausedTask, status: .canceled)
+                    }
+                }
             }
         }
-        result(true)
+        return true
     }
     
     
@@ -1001,6 +1231,9 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         }
         if foundTask == nil {
             foundTask = ParallelDownloader.getDownload(for: taskId)?.parentTask
+        }
+        if foundTask == nil {
+            foundTask = NativeStore.shared.getPausedTask(taskId: taskId)
         }
         if let task = foundTask, logicalParentId(task: task) != nil {
             result(nil)
@@ -1144,12 +1377,14 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             return
         }
         if (taskStatusOrdinal == nil) {
-            NativeStore.shared.deleteLocalResumeData(taskId: task.taskId)
+            NativeStore.shared.deletePausedTask(taskId: task.taskId)
+            NativeStore.shared.deleteResumeData(taskId: task.taskId)
             UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [task.taskId])
         } else {
             let status = TaskStatus(rawValue: taskStatusOrdinal!)!
             if isFinalState(status: status) {
-                NativeStore.shared.deleteLocalResumeData(taskId: task.taskId)
+                NativeStore.shared.deletePausedTask(taskId: task.taskId)
+                NativeStore.shared.deleteResumeData(taskId: task.taskId)
             }
             let notificationType = notificationTypeForTaskStatus(status: status)
             updateNotification(task: task, notificationType: notificationType, notificationConfig: notificationConfig)
@@ -1158,11 +1393,9 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     }
     
     
-    /// Returns a JSON String of a map of [ResumeData], keyed by taskId, that has been stored
-    /// in local shared preferences because they could not be delivered to the Dart side.
-    /// Local storage of this map is then cleared
+    /// Resume data is managed natively on iOS; returns an empty JSON object.
     private func methodPopResumeData(result: @escaping FlutterResult) {
-        popLocalStorage(namespace: .resumeData, result: result)
+        result("{}")
     }
     
     /// Returns a JSON String of a map of status updates, keyed by taskId, that has been stored
@@ -1602,9 +1835,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                     os_log("TaskId %@ is already active; ignoring duplicate resume", log: log, type: .info, task.taskId)
                     break
                 }
-                let resumeDataAsBase64String = NativeStore.shared.getLocalResumeData(taskId: task.taskId)?.data
-                    ?? NativeStore.shared.getUndeliveredResumeData(taskId: task.taskId)?.data
-                    ?? ""
+                let resumeDataAsBase64String = NativeStore.shared.getResumeData(taskId: task.taskId)?.data ?? ""
                 if resumeDataAsBase64String.isEmpty {
                     os_log("Resume data for taskId %@ no longer available: restarting", log: log, type: .info, task.taskId)
                 }
@@ -1612,6 +1843,9 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                     _Concurrency.Task {
                         let notificationConfigString = userInfo["notificationConfig"] as? String
                         if let hq = BDPlugin.currentHoldingQueue() {
+                            BDPlugin.clearTaskCanResume(taskId: task.taskId, completeWaitersWith: false)
+                            NativeStore.shared.deletePausedTask(taskId: task.taskId)
+                            NativeStore.shared.deleteResumeData(taskId: task.taskId)
                             await hq.add(
                                 item: EnqueueItem(
                                     task: task,
