@@ -424,7 +424,12 @@ open class TaskRunner(
                         )
                     }
                 }
-                NativeStore.getInstance(context).deleteTask(task.taskId)
+                val nativeStore = NativeStore.getInstance(context)
+                nativeStore.deleteTask(task.taskId)
+                nativeStore.deleteLocalResumeData(task.taskId)
+                if (modifiedStatus != TaskStatus.failed) {
+                    nativeStore.delete(NativeStoreNamespaces.RESUME_DATA, task.taskId)
+                }
                 QueueService.cleanupTaskId(task.taskId)
                 if (task.options?.hasOnFinishCallback() == true) {
                     Callbacks.invokeOnTaskFinishedCallback(context, taskStatusUpdate)
@@ -509,7 +514,9 @@ open class TaskRunner(
          * Attempts to post this to the Dart side via background channel. If that is not
          * successful, stores the resume data locally for later retrieval by the Dart side.
          *
-         * Also stores a copy in memory locally, to allow notifications to resume a task
+         * Also stores a copy in memory and persists it in [NativeStore]
+         * ([NativeStoreNamespaces.LOCAL_RESUME_DATA]), so notifications can resume a task
+         * even after process death.
          */
         suspend fun processResumeData(
             resumeData: ResumeData,
@@ -523,6 +530,9 @@ open class TaskRunner(
                 return
             }
             BDPlugin.localResumeData[resumeData.task.taskId] = resumeData
+            if (context != null) {
+                NativeStore.getInstance(context).putLocalResumeData(resumeData)
+            }
             postOnBackgroundChannel(
                 "resumeData", resumeData.task, mutableListOf(
                     resumeData.data,

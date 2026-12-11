@@ -48,6 +48,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.File
 import java.lang.Long.min
 import java.net.MalformedURLException
 import java.net.URL
@@ -188,6 +189,19 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             }
         }
 
+        internal fun shouldUseUidtJobScheduler(
+            taskPriority: Int,
+            hasRunningNotification: Boolean,
+            sdkInt: Int,
+            hasRunUserInitiatedJobsPermission: Boolean,
+            canRunUserInitiatedJobs: Boolean
+        ): Boolean =
+            taskPriority == 0 &&
+                hasRunningNotification &&
+                sdkInt >= 34 &&
+                hasRunUserInitiatedJobsPermission &&
+                canRunUserInitiatedJobs
+
         /**
          * Enqueue a WorkManager task based on the provided parameters
          */
@@ -226,12 +240,18 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             
             val prefs = PreferenceManager.getDefaultSharedPreferences(context)
             val runInForegroundFileSize = prefs.getInt(keyConfigForegroundFileSize, -1)
+            if (prefs.contains(keyRequireWiFi)) {
+                val ordinal = prefs.getInt(keyRequireWiFi, 0)
+                if (ordinal in RequireWiFi.entries.indices) {
+                    requireWifi = RequireWiFi.entries[ordinal]
+                }
+            }
             if (notificationConfigJsonString != null) {
                 notificationConfigJsonStrings[task.taskId] = notificationConfigJsonString
             }
             // UIDT (JobScheduler) is used only if task priority is 0 (max priority),
             // notificationConfig has a running notification (required for foreground),
-            // and API level is >= 34 (Upside Down Cake)
+            // API level is >= 34 (Upside Down Cake), and UIDT permission/AppOp allow it
             val hasRunningNotification = if (notificationConfigJsonString != null) {
                 try {
                     bdJson.decodeFromString<NotificationConfig>(notificationConfigJsonString).running != null
@@ -241,26 +261,57 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             } else {
                 false
             }
-            var useJobScheduler = task.priority == 0 &&
-                                  hasRunningNotification &&
-                                  Build.VERSION.SDK_INT >= 34
-            if (useJobScheduler) {
-                // UIDT requires the RUN_USER_INITIATED_JOBS permission. If not granted, fallback to WorkManager.
-                val permissionStatus = ContextCompat.checkSelfPermission(context, Manifest.permission.RUN_USER_INITIATED_JOBS)
-                if (permissionStatus != PackageManager.PERMISSION_GRANTED) {
+            val hasUidtPermission = if (Build.VERSION.SDK_INT >= 34) {
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.RUN_USER_INITIATED_JOBS
+                ) == PackageManager.PERMISSION_GRANTED
+            } else {
+                false
+            }
+            val jobScheduler = if (Build.VERSION.SDK_INT >= 34) {
+                context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
+            } else {
+                null
+            }
+            val canRunUidt = if (Build.VERSION.SDK_INT >= 34 && jobScheduler != null) {
+                try {
+                    jobScheduler.canRunUserInitiatedJobs()
+                } catch (_: Exception) {
+                    true
+                }
+            } else {
+                false
+            }
+            var useJobScheduler = shouldUseUidtJobScheduler(
+                taskPriority = task.priority,
+                hasRunningNotification = hasRunningNotification,
+                sdkInt = Build.VERSION.SDK_INT,
+                hasRunUserInitiatedJobsPermission = hasUidtPermission,
+                canRunUserInitiatedJobs = canRunUidt
+            )
+            if (task.priority == 0 && hasRunningNotification && Build.VERSION.SDK_INT >= 34 && !useJobScheduler) {
+                if (!hasUidtPermission) {
                     Log.w(TAG, "RUN_USER_INITIATED_JOBS permission not granted, falling back to WorkManager for task ${task.taskId}")
-                    useJobScheduler = false
+                } else if (!canRunUidt) {
+                    Log.w(TAG, "App cannot run user-initiated jobs, falling back to WorkManager for task ${task.taskId}")
                 }
             }
 
             val taskRequiresWifi = taskRequiresWifi(task)
-            // Persist Task before scheduling so workers/UIDT/reset can always find it
-            NativeStore.getInstance(context).putTask(task)
+            // Persist Task before scheduling so workers/UIDT/reset can always find it,
+            // and clear stale pause resume data before starting the new/resumed run
+            val nativeStore = NativeStore.getInstance(context)
+            nativeStore.putTask(task)
+            localResumeData.remove(task.taskId)
+            nativeStore.deleteLocalResumeData(task.taskId)
+            nativeStore.delete(NativeStoreNamespaces.RESUME_DATA, task.taskId)
 
             var success = false
             if (useJobScheduler) {
                 try {
-                    val jobScheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+                    val scheduler = jobScheduler
+                        ?: (context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler)
                     val componentName = ComponentName(context, UIDTJobService::class.java)
                     val extras = PersistableBundle().apply {
                         putString(TaskWorker.keyTask, taskToJsonString(task))
@@ -298,7 +349,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                         jobInfoBuilder.setMinimumLatency(actualDelayMillis)
                     }
                     
-                    val result = jobScheduler.schedule(jobInfoBuilder.build())
+                    val result = scheduler.schedule(jobInfoBuilder.build())
                     success = (result == JobScheduler.RESULT_SUCCESS)
                     if (!success) {
                         Log.w(TAG, "Unable to schedule JobScheduler job for taskId ${task.taskId}, falling back to WorkManager")
@@ -337,43 +388,45 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                         setRequiredNetworkType(NetworkType.CONNECTED)
                     }
                 }.build()
-                val requestBuilder: OneTimeWorkRequest.Builder =
-                    createRequestBuilder(task, data, constraints) ?: return false
-                if (actualDelayMillis != 0L) {
-                    requestBuilder.setInitialDelay(actualDelayMillis, TimeUnit.MILLISECONDS)
-                }
-
-                if (expedited) {
-                    requestBuilder.setExpedited(policy = OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-                }
-                val workManager = WorkManager.getInstance(context)
-                success = try {
-                    val operation = try {
-                        workManager.enqueue(requestBuilder.build())
-                    } catch (e: Exception) {
-                         if (expedited) {
-                             Log.i(TAG, "Could not enqueue expedited task, falling back to non-expedited")
-                             val nonExpeditedRequestBuilder =
-                                 createRequestBuilder(task, data, constraints) ?: throw e
-                             if (actualDelayMillis != 0L) {
-                                 nonExpeditedRequestBuilder.setInitialDelay(
-                                     actualDelayMillis,
-                                     TimeUnit.MILLISECONDS
-                                 )
-                             }
-                             workManager.enqueue(nonExpeditedRequestBuilder.build())
-                         } else {
-                             throw e
-                         }
+                val requestBuilder: OneTimeWorkRequest.Builder? =
+                    createRequestBuilder(task, data, constraints)
+                if (requestBuilder != null) {
+                    if (actualDelayMillis != 0L) {
+                        requestBuilder.setInitialDelay(actualDelayMillis, TimeUnit.MILLISECONDS)
                     }
-                    operation.result.get()
-                    true
-                } catch (_: Throwable) {
-                    Log.w(
-                        TAG,
-                        "Unable to start background request for taskId ${task.taskId}"
-                    )
-                    false
+
+                    if (expedited) {
+                        requestBuilder.setExpedited(policy = OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                    }
+                    val workManager = WorkManager.getInstance(context)
+                    success = try {
+                        val operation = try {
+                            workManager.enqueue(requestBuilder.build())
+                        } catch (e: Exception) {
+                            if (expedited) {
+                                Log.i(TAG, "Could not enqueue expedited task, falling back to non-expedited")
+                                val nonExpeditedRequestBuilder =
+                                    createRequestBuilder(task, data, constraints) ?: throw e
+                                if (actualDelayMillis != 0L) {
+                                    nonExpeditedRequestBuilder.setInitialDelay(
+                                        actualDelayMillis,
+                                        TimeUnit.MILLISECONDS
+                                    )
+                                }
+                                workManager.enqueue(nonExpeditedRequestBuilder.build())
+                            } else {
+                                throw e
+                            }
+                        }
+                        operation.result.get()
+                        true
+                    } catch (_: Throwable) {
+                        Log.w(
+                            TAG,
+                            "Unable to start background request for taskId ${task.taskId}"
+                        )
+                        false
+                    }
                 }
             }
 
@@ -399,7 +452,11 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                 }
                 return true
             }
-            NativeStore.getInstance(context).deleteTask(task.taskId)
+            nativeStore.deleteTask(task.taskId)
+            if (resumeData != null) {
+                localResumeData[task.taskId] = resumeData
+                nativeStore.putLocalResumeData(resumeData)
+            }
             return false
         }
 
@@ -644,16 +701,28 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
          * inactive), and therefore the caller must remove the notification that triggered the
          * cancellation. See [NotificationReceiver]
          */
-        suspend fun cancelInactiveTask(context: Context, task: Task) {
+        suspend fun cancelInactiveTask(
+            context: Context,
+            task: Task,
+            notificationConfigJsonString: String? = null
+        ) {
             Log.d(TAG, "Canceling inactive task")
             val prefs = PreferenceManager.getDefaultSharedPreferences(context)
-            val notificationConfigJsonString = notificationConfigJsonStrings[task.taskId]
-            if (notificationConfigJsonString != null) {
+            val nativeStore = NativeStore.getInstance(context)
+            val storedResume = localResumeData.remove(task.taskId)
+                ?: nativeStore.getLocalResumeData(task.taskId)
+                ?: nativeStore.getUndeliveredResumeData(task.taskId)
+            if (storedResume != null && task.isDownloadTask() && !task.isParallelDownloadTask() && storedResume.data.isNotEmpty()) {
+                runCatching { File(storedResume.data).delete() }
+            }
+            val effectiveNotificationConfig =
+                notificationConfigJsonString ?: notificationConfigJsonStrings[task.taskId]
+            if (effectiveNotificationConfig != null) {
                 // update the notification via an UpdateNotificationWorker
                 NotificationService.createUpdateNotificationWorker(
                     context,
                     bdJson.encodeToString(task),
-                    notificationConfigJsonString,
+                    effectiveNotificationConfig,
                     TaskStatus.canceled.ordinal
                 )
             }
@@ -1172,7 +1241,12 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
         withHoldingQueueLock(applicationContext) { hq ->
             var counter = dependentCount + logicalCount + retryCount + scheduledCount + (hq?.cancelAllTasks(applicationContext, group) ?: 0)
             val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
-            val tasksMap = NativeStore.getInstance(applicationContext).getAllTasks()
+            val nativeStore = NativeStore.getInstance(applicationContext)
+            nativeStore.deleteLocalResumeDataForGroup(group)
+            synchronized(localResumeData) {
+                localResumeData.entries.removeAll { it.value.task.group == group }
+            }
+            val tasksMap = nativeStore.getAllTasks()
             val workManager = WorkManager.getInstance(applicationContext)
             val workInfos = workManager.getWorkInfosByTag(TAG).get()
                 .filter { !it.state.isFinished && it.tags.contains("group=$group") }
@@ -1509,6 +1583,15 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             val taskJsonMapString = args[0] as String
             val notificationConfigJsonString = args[1] as String
             val taskStatusOrdinal = args[2] as Int?
+            if (taskStatusOrdinal == null ||
+                TaskStatus.entries.getOrNull(taskStatusOrdinal)?.isFinalState() == true
+            ) {
+                runCatching { bdJson.decodeFromString<Task>(taskJsonMapString) }.getOrNull()
+                    ?.let { task ->
+                        localResumeData.remove(task.taskId)
+                        NativeStore.getInstance(applicationContext).deleteLocalResumeData(task.taskId)
+                    }
+            }
             NotificationService.createUpdateNotificationWorker(
                 applicationContext,
                 taskJsonMapString,
@@ -2200,15 +2283,13 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
         binding.addRequestPermissionsResultListener(this)
         binding.addActivityResultListener(this)
         binding.addOnNewIntentListener(newIntentListener)
-        if (notificationButtonText.isEmpty()) {
-            // store localized strings so they can be used in notifications even when the
-            // activity is not alive
-            notificationButtonText["Cancel"] =
-                activity!!.getString(R.string.bg_downloader_cancel)
-            notificationButtonText["Pause"] = activity!!.getString(R.string.bg_downloader_pause)
-            notificationButtonText["Resume"] =
-                activity!!.getString(R.string.bg_downloader_resume)
-        }
+        // store localized strings so they can be used in notifications even when the
+        // activity is not alive
+        notificationButtonText["Cancel"] =
+            activity!!.getString(R.string.bg_downloader_cancel)
+        notificationButtonText["Pause"] = activity!!.getString(R.string.bg_downloader_pause)
+        notificationButtonText["Resume"] =
+            activity!!.getString(R.string.bg_downloader_resume)
     }
 
     /**

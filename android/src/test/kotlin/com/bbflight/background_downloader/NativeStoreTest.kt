@@ -359,4 +359,48 @@ class NativeStoreTest {
         )
         assertEquals("status-payload-1", store.get(NativeStoreNamespaces.STATUS_UPDATES, "s1"))
     }
+
+    @Test
+    fun localResumeDataHelpersRoundTripDeleteByGroupAndIsolatePoisonPills() {
+        val store = FakeKeyValueStore()
+        val taskA = makeTask("a1").copyWith(group = "groupA")
+        val taskA2 = makeTask("a2").copyWith(group = "groupA")
+        val taskB = makeTask("b1").copyWith(group = "groupB")
+        val resumeA = ResumeData(taskA, "/tmp/a1.tmp", 1024L, "\"etag-a1\"")
+        val resumeA2 = ResumeData(taskA2, "/tmp/a2.tmp", 2048L, null)
+        val resumeB = ResumeData(taskB, "/tmp/b1.tmp", 4096L, "\"etag-b1\"")
+
+        store.putLocalResumeData(resumeA)
+        store.putLocalResumeData(resumeA2)
+        store.putLocalResumeData(resumeB)
+        store.put(NativeStoreNamespaces.LOCAL_RESUME_DATA, "corrupt", "{not valid json")
+
+        // Round-trip & poison-pill resilience
+        assertEquals(resumeA, store.getLocalResumeData("a1"))
+        assertEquals(resumeB, store.getLocalResumeData("b1"))
+        assertNull(store.getLocalResumeData("corrupt"))
+        assertNull(store.getLocalResumeData("missing"))
+
+        // Completely isolated from Dart RESUME_DATA outbox
+        assertTrue(store.popAll(NativeStoreNamespaces.RESUME_DATA).isEmpty())
+        assertEquals(resumeA, store.getLocalResumeData("a1"))
+
+        val undelivered = ResumeData(taskB, "/tmp/b1_undelivered.tmp", 512L, null)
+        store.put(NativeStoreNamespaces.RESUME_DATA, "b1", bdJson.encodeToString(undelivered))
+        assertEquals(undelivered, store.getUndeliveredResumeData("b1"))
+        assertEquals(resumeB, store.getLocalResumeData("b1"))
+        assertEquals(1, store.popAll(NativeStoreNamespaces.RESUME_DATA).size)
+        assertEquals(resumeB, store.getLocalResumeData("b1"))
+
+        // Single delete & group delete
+        store.deleteLocalResumeData("a1")
+        assertNull(store.getLocalResumeData("a1"))
+        assertNotNull(store.getLocalResumeData("a2"))
+
+        store.deleteLocalResumeDataForGroup("groupA")
+        assertNull(store.getLocalResumeData("a2"))
+        assertEquals(resumeB, store.getLocalResumeData("b1"))
+        // Poison-pill row in another/unknown group does not crash group cleanup
+        assertTrue(store.contains(NativeStoreNamespaces.LOCAL_RESUME_DATA, "corrupt"))
+    }
 }

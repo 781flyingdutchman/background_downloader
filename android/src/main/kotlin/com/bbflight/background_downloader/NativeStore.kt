@@ -51,6 +51,7 @@ internal object NativeStoreNamespaces {
     const val STATUS_UPDATES = "status_updates"
     const val PROGRESS_UPDATES = "progress_updates"
     const val RESUME_DATA = "resume_data"
+    const val LOCAL_RESUME_DATA = "local_resume_data"
     const val NOTIFICATION_TAPS = "notification_taps"
     const val LOGICAL_TASKS = "logical_tasks"
     const val RETRY_TASKS = "retry_tasks"
@@ -117,6 +118,47 @@ internal fun KeyValueStore.deleteTask(taskId: String) {
 
 internal fun KeyValueStore.clearTasks() {
     clear(NativeStoreNamespaces.TASKS)
+}
+
+internal fun KeyValueStore.putLocalResumeData(resumeData: ResumeData) {
+    put(
+        NativeStoreNamespaces.LOCAL_RESUME_DATA,
+        resumeData.task.taskId,
+        bdJson.encodeToString(resumeData)
+    )
+}
+
+internal fun KeyValueStore.getLocalResumeData(taskId: String): ResumeData? {
+    val raw = get(NativeStoreNamespaces.LOCAL_RESUME_DATA, taskId) ?: return null
+    return runCatching { bdJson.decodeFromString<ResumeData>(raw) }
+        .onFailure { Log.w(BDPlugin.TAG, "Skipping undecodable local resume data for $taskId: $it") }
+        .getOrNull()
+}
+
+internal fun KeyValueStore.getUndeliveredResumeData(taskId: String): ResumeData? {
+    val raw = get(NativeStoreNamespaces.RESUME_DATA, taskId) ?: return null
+    return runCatching { bdJson.decodeFromString<ResumeData>(raw) }
+        .onFailure {
+            Log.w(BDPlugin.TAG, "Skipping undecodable undelivered resume data for $taskId: $it")
+        }
+        .getOrNull()
+}
+
+internal fun KeyValueStore.deleteLocalResumeData(taskId: String) {
+    delete(NativeStoreNamespaces.LOCAL_RESUME_DATA, taskId)
+}
+
+internal fun KeyValueStore.deleteLocalResumeDataForGroup(group: String) {
+    for ((taskId, raw) in getAll(NativeStoreNamespaces.LOCAL_RESUME_DATA)) {
+        val resumeData = runCatching { bdJson.decodeFromString<ResumeData>(raw) }
+            .onFailure {
+                Log.w(BDPlugin.TAG, "Skipping undecodable local resume data for $taskId: $it")
+            }
+            .getOrNull()
+        if (resumeData?.task?.group == group) {
+            delete(NativeStoreNamespaces.LOCAL_RESUME_DATA, taskId)
+        }
+    }
 }
 
 internal object NativeStore {
