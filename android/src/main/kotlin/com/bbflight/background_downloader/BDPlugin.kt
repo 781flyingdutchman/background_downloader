@@ -173,6 +173,14 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             waiters?.forEach { it.complete(completeWaitersWith) }
         }
 
+        internal fun removeCachedTaskCanResumeIfFalse(taskId: String) {
+            synchronized(canResumeLock) {
+                if (taskCanResumeById[taskId] == false && canResumeWaiters[taskId].isNullOrEmpty()) {
+                    taskCanResumeById.remove(taskId)
+                }
+            }
+        }
+
         internal fun registerCanResumeWaiterForTesting(
             taskId: String,
             deferred: CompletableDeferred<Boolean>
@@ -190,11 +198,11 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
         internal suspend fun awaitTaskCanResume(context: Context, task: Task): Boolean {
             val appContext = context.applicationContext
             val taskId = task.taskId
-            getTaskCanResume(taskId)?.let { return it }
             val store = NativeStore.getInstance(appContext)
             if (store.hasResumeData(taskId)) {
                 return true
             }
+            getTaskCanResume(taskId)?.let { return it }
             if (!task.allowPause) {
                 return false
             }

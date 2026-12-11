@@ -3418,7 +3418,9 @@ void main() {
             Undelivered.progressUpdates,
           );
           expect(progressUpdateMap.length, equals(0));
+          await downloader.setForceFailPostOnBackgroundChannel(false);
           expect(await FileDownloader().cancelTaskWithId(task.taskId), isTrue);
+          await Future.delayed(const Duration(milliseconds: 200));
         }
       },
     );
@@ -3455,7 +3457,11 @@ void main() {
           // now get the locally stored taskStatus and check again
           taskStatusUpdate = TaskStatusUpdate(task, TaskStatus.failed); // reset
           FileDownloader().registerCallbacks(
-            taskStatusCallback: (update) => taskStatusUpdate = update,
+            taskStatusCallback: (update) {
+              if (update.task.taskId == task.taskId) {
+                taskStatusUpdate = update;
+              }
+            },
           );
           await Future.delayed(const Duration(milliseconds: 500));
           await downloader
@@ -3502,7 +3508,11 @@ void main() {
             TaskStatus.canceled,
           ); // reset
           FileDownloader().registerCallbacks(
-            taskStatusCallback: (update) => taskStatusUpdate = update,
+            taskStatusCallback: (update) {
+              if (update.task.taskId == task.taskId) {
+                taskStatusUpdate = update;
+              }
+            },
           );
           await Future.delayed(const Duration(milliseconds: 500));
           await downloader

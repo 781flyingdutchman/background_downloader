@@ -384,10 +384,11 @@ open class TaskRunner(
                 if (task.isLogicalTask() && resolvedCanResume) {
                     nativeStore.putResumeData(ResumeData(task, "", 0L, null))
                 }
-                BDPlugin.clearTaskCanResume(
-                    task.taskId,
-                    completeWaitersWith = resolvedCanResume
-                )
+                if (resolvedCanResume) {
+                    BDPlugin.clearTaskCanResume(task.taskId, completeWaitersWith = true)
+                } else {
+                    BDPlugin.setTaskCanResume(task.taskId, false)
+                }
             }
             if (modifiedStatus.isFinalState() && task.logicalParentId() == null) {
                 val nativeStore = NativeStore.getInstance(context)
@@ -400,7 +401,11 @@ open class TaskRunner(
                 } else {
                     false
                 }
-                BDPlugin.clearTaskCanResume(task.taskId, completeWaitersWith = finalCanResume)
+                if (finalCanResume) {
+                    BDPlugin.clearTaskCanResume(task.taskId, completeWaitersWith = true)
+                } else {
+                    BDPlugin.setTaskCanResume(task.taskId, false)
+                }
             }
 
             // Post update if task expects one

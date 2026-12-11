@@ -54,6 +54,7 @@ object QueueService {
                 if (currentGen == item.generation) {
                     BDPlugin.bgChannelByTaskId.remove(item.taskId)
                     BDPlugin.notificationConfigJsonStrings.remove(item.taskId)
+                    BDPlugin.removeCachedTaskCanResumeIfFalse(item.taskId)
                 }
             }
         }

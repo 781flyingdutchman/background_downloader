@@ -685,7 +685,11 @@ func processStatusUpdate(
         } else {
             resolvedCanResume = NativeStore.shared.hasResumeData(taskId: task.taskId)
         }
-        BDPlugin.clearTaskCanResume(taskId: task.taskId, completeWaitersWith: resolvedCanResume)
+        if resolvedCanResume {
+            BDPlugin.clearTaskCanResume(taskId: task.taskId, completeWaitersWith: true)
+        } else {
+            BDPlugin.setTaskCanResume(taskId: task.taskId, canResume: false)
+        }
     }
     if isFinalState(status: status) && logicalParentId(task: task) == nil {
         NativeStore.shared.deletePausedTask(taskId: task.taskId)
@@ -695,7 +699,11 @@ func processStatusUpdate(
         let finalCanResume = status == .failed
             ? NativeStore.shared.hasResumeData(taskId: task.taskId)
             : false
-        BDPlugin.clearTaskCanResume(taskId: task.taskId, completeWaitersWith: finalCanResume)
+        if finalCanResume {
+            BDPlugin.clearTaskCanResume(taskId: task.taskId, completeWaitersWith: true)
+        } else {
+            BDPlugin.setTaskCanResume(taskId: task.taskId, canResume: false)
+        }
     }
     // determine the TaskStatusUpdate
     let finalResponseStatusCode = status == .complete || status == .notFound

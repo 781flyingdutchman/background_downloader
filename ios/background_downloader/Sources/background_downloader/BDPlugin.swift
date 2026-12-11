@@ -104,27 +104,33 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             return true
         }
         UrlSessionDelegate.createUrlSession()
-        if let urlSessionTask = await UrlSessionDelegate.getUrlSessionTaskWithId(taskId: taskId) {
-            if urlSessionTask.state == .running || urlSessionTask.state == .suspended {
-                return true
-            }
+        let suppressedIds = BDPlugin.propertyLock.withLock { BDPlugin.suppressedUrlSessionTaskIdentifiers }
+        let urlSessionTasks = await UrlSessionDelegate.getAllUrlSessionTasks()
+        return urlSessionTasks.contains {
+            ($0.state == .running || $0.state == .suspended) &&
+                !suppressedIds.contains($0.taskIdentifier) &&
+                getTaskFrom(urlSessionTask: $0)?.taskId == taskId
         }
-        return false
     }
 
     func awaitTaskCanResume(task: Task) async -> Bool {
         let taskId = task.taskId
-        if let cached = BDPlugin.getTaskCanResume(taskId: taskId) {
-            return cached
-        }
         if NativeStore.shared.hasResumeData(taskId: taskId) {
             return true
+        }
+        if let cached = BDPlugin.getTaskCanResume(taskId: taskId) {
+            return cached
         }
         if !task.allowPause {
             return false
         }
         UrlSessionDelegate.createUrlSession()
-        if let downloadTask = await UrlSessionDelegate.getUrlSessionTaskWithId(taskId: taskId) as? URLSessionDownloadTask,
+        let suppressedIds = BDPlugin.propertyLock.withLock { BDPlugin.suppressedUrlSessionTaskIdentifiers }
+        if let downloadTask = await UrlSessionDelegate.getAllUrlSessionTasks().first(where: {
+            ($0.state == .running || $0.state == .suspended) &&
+                !suppressedIds.contains($0.taskIdentifier) &&
+                getTaskFrom(urlSessionTask: $0)?.taskId == taskId
+        }) as? URLSessionDownloadTask,
            let httpResponse = downloadTask.response as? HTTPURLResponse {
             let acceptRangesHeader = httpResponse.value(forHTTPHeaderField: "Accept-Ranges")
             let canResume = acceptRangesHeader?.lowercased() == "bytes" || httpResponse.statusCode == 206
