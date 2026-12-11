@@ -620,12 +620,24 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
      */
     private suspend fun prepResumeAfterFailure() {
         // a Uri download has no temp file, and the temp file may have been deleted already
-        val hasTempFile = tempFilePath.isNotEmpty() && File(tempFilePath).exists()
-        if (hasTempFile && serverAcceptsRanges && bytesTotal + startByte > 1 shl 20) {
+        val tempFile = if (tempFilePath.isNotEmpty()) File(tempFilePath) else null
+        val hasTempFile = tempFile != null && tempFile.exists()
+        val verifiedBytes = if (hasTempFile) {
+            kotlin.math.min(bytesTotal + startByte, tempFile!!.length())
+        } else {
+            0L
+        }
+        val retryConfig = task.options?.retryConfig
+        val minResumeBytes = if (retryConfig?.resetRetriesOnProgress == true) {
+            kotlin.math.min(1L shl 20, retryConfig.minProgressBytes)
+        } else {
+            1L shl 20
+        }
+        if (hasTempFile && serverAcceptsRanges && (verifiedBytes > minResumeBytes || (isResume && verifiedBytes > 0L))) {
             val resumeData = ResumeData(
-                task, tempFilePath, bytesTotal + startByte, eTagHeader
+                task, tempFilePath, verifiedBytes, eTagHeader
             )
-            if (task.retriesRemaining > 0 && task.logicalParentId() == null) {
+            if (NativeRetry.willRetryAfterFailure(context.appContext, task, verifiedBytes)) {
                 // Keep resume data internally for the upcoming native retry rather than posting to Dart
                 pendingRetryResumeData = resumeData
             } else {

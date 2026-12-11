@@ -3,6 +3,7 @@ import 'dart:ui';
 import '../models.dart';
 import '../task.dart';
 import 'auth.dart';
+import 'retry_config.dart';
 
 typedef BeforeTaskStartCallback = Future<TaskStatusUpdate?> Function(Task task);
 
@@ -121,6 +122,10 @@ class TaskOptions {
   /// - `null`: all tasks in [startAfterTaskIds] must reach any final state.
   final TaskStatus? startAfterRequires;
 
+  /// Optional per-task retry configuration for progress-aware retry refills
+  /// and configurable backoff delays.
+  final RetryConfig? retryConfig;
+
   /// Constructor for [TaskOptions], containing "native" callbacks:
   ///
   /// * `beforeTaskStart`: a callback called before a task starts executing.
@@ -153,6 +158,7 @@ class TaskOptions {
     DateTime? earliestStartTime,
     List<String>? startAfterTaskIds,
     this.startAfterRequires,
+    this.retryConfig,
   }) : earliestStartTime = earliestStartTime?.toUtc(),
        startAfterTaskIds = _normalizeStartAfterTaskIds(startAfterTaskIds),
        _beforeTaskStartRawHandle = beforeTaskStart != null
@@ -207,6 +213,7 @@ class TaskOptions {
     required this.earliestStartTime,
     required this.startAfterTaskIds,
     required this.startAfterRequires,
+    required this.retryConfig,
   });
 
   static String _notTopLevel(String callbackName) =>
@@ -235,6 +242,11 @@ class TaskOptions {
       ),
       startAfterRequires = json['startAfterRequires'] != null
           ? TaskStatus.values[(json['startAfterRequires'] as num).toInt()]
+          : null,
+      retryConfig = json['retryConfig'] != null
+          ? RetryConfig.fromJson(
+              Map<String, dynamic>.from(json['retryConfig'] as Map),
+            )
           : null;
 
   /// Returns a copy of this [TaskOptions] with optional overrides
@@ -248,6 +260,8 @@ class TaskOptions {
     bool clearStartAfterTaskIds = false,
     TaskStatus? startAfterRequires,
     bool clearStartAfterRequires = false,
+    RetryConfig? retryConfig,
+    bool clearRetryConfig = false,
   }) {
     final resolvedRequires = clearStartAfterRequires
         ? null
@@ -275,6 +289,7 @@ class TaskOptions {
           : (_normalizeStartAfterTaskIds(startAfterTaskIds) ??
                 this.startAfterTaskIds),
       startAfterRequires: resolvedRequires,
+      retryConfig: clearRetryConfig ? null : (retryConfig ?? this.retryConfig),
     );
   }
 
@@ -320,5 +335,6 @@ class TaskOptions {
     'startAfterTaskIds': ?startAfterTaskIds,
     if (startAfterRequires != null)
       'startAfterRequires': startAfterRequires!.index,
+    if (retryConfig != null) 'retryConfig': retryConfig!.toJson(),
   };
 }

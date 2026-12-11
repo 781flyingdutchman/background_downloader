@@ -37,6 +37,20 @@ extension RetryItem: Decodable {
     }
 }
 
+/// Persisted progress-aware retry state for a task on iOS.
+struct RetryProgressState: Codable {
+    var highWaterMarkBytes: Int64 = 0
+    var totalRetriesUsed: Int = 0
+}
+
+struct RetryDecision {
+    let willRetry: Bool
+    let nextRetriesRemaining: Int
+    let delaySeconds: TimeInterval
+    let highWaterMarkBytes: Int64
+    let totalRetriesUsed: Int
+}
+
 /// Manages native retry persistence, scheduling via `URLSessionTask.earliestBeginDate`,
 /// cancellation, and inspection for iOS.
 enum NativeRetry {
@@ -47,6 +61,107 @@ enum NativeRetry {
     static func calculateBackoffSeconds(retries: Int, nextRetriesRemaining: Int) -> TimeInterval {
         let retryIndex = max(0, retries - nextRetriesRemaining - 1)
         return TimeInterval(2 << min(retryIndex, 8))
+    }
+
+    static func extractResumeBytes(from resumeData: Data?) -> Int64? {
+        guard let data = resumeData, !data.isEmpty else { return nil }
+        if let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+           let bytes = plist["NSURLSessionResumeBytesReceived"] as? NSNumber {
+            return bytes.int64Value
+        }
+        if let unarchiver = try? NSKeyedUnarchiver(forReadingFrom: data) {
+            unarchiver.requiresSecureCoding = false
+            if let dict = unarchiver.decodeObject(forKey: NSKeyedArchiveRootObjectKey) as? [String: Any],
+               let bytes = dict["NSURLSessionResumeBytesReceived"] as? NSNumber {
+                return bytes.int64Value
+            }
+        }
+        return nil
+    }
+
+    static func getRetryState(taskId: String) -> RetryProgressState {
+        guard let raw = NativeStore.shared.get(namespace: .retryState, key: taskId),
+              let data = raw.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(RetryProgressState.self, from: data)
+        else {
+            return RetryProgressState()
+        }
+        return decoded
+    }
+
+    static func putRetryState(taskId: String, state: RetryProgressState) {
+        if let data = try? JSONEncoder().encode(state),
+           let json = String(data: data, encoding: .utf8) {
+            NativeStore.shared.put(namespace: .retryState, key: taskId, payload: json)
+        }
+    }
+
+    static func clearRetryState(taskId: String) {
+        _ = NativeStore.shared.pop(namespace: .retryState, key: taskId)
+    }
+
+    static func evaluateRetry(
+        task: Task,
+        durableBytes: Int64,
+        state: RetryProgressState,
+        jitterFactorOverride: Double? = nil
+    ) -> RetryDecision {
+        guard let config = task.options?.retryConfig else {
+            if task.retriesRemaining <= 0 {
+                return RetryDecision(willRetry: false, nextRetriesRemaining: 0, delaySeconds: 0, highWaterMarkBytes: state.highWaterMarkBytes, totalRetriesUsed: state.totalRetriesUsed)
+            }
+            let nextRemaining = task.retriesRemaining - 1
+            return RetryDecision(
+                willRetry: true,
+                nextRetriesRemaining: nextRemaining,
+                delaySeconds: calculateBackoffSeconds(retries: task.retries, nextRetriesRemaining: nextRemaining),
+                highWaterMarkBytes: state.highWaterMarkBytes,
+                totalRetriesUsed: state.totalRetriesUsed + 1
+            )
+        }
+
+        if task.retries <= 0 || state.totalRetriesUsed >= config.maxTotalRetries {
+            return RetryDecision(willRetry: false, nextRetriesRemaining: 0, delaySeconds: 0, highWaterMarkBytes: state.highWaterMarkBytes, totalRetriesUsed: state.totalRetriesUsed)
+        }
+
+        let madeProgress = config.resetRetriesOnProgress &&
+            durableBytes > 0 &&
+            (durableBytes - state.highWaterMarkBytes) >= config.minProgressBytes
+        let effectiveRemaining = madeProgress ? task.retries : task.retriesRemaining
+        if effectiveRemaining <= 0 {
+            return RetryDecision(willRetry: false, nextRetriesRemaining: 0, delaySeconds: 0, highWaterMarkBytes: state.highWaterMarkBytes, totalRetriesUsed: state.totalRetriesUsed)
+        }
+
+        let nextRemaining = effectiveRemaining - 1
+        let consecutiveIndex = max(0, task.retries - nextRemaining - 1)
+        let rawMs = Double(config.firstRetryDelayMs) * Double(1 << min(consecutiveIndex, 16))
+        let cappedMs = min(rawMs, Double(config.maxRetryDelayMs))
+        let jitteredMs: Double
+        if config.jitter > 0.0 {
+            let factor = jitterFactorOverride ?? (1.0 + (Double.random(in: -1.0...1.0) * config.jitter))
+            jitteredMs = (cappedMs * factor).rounded()
+        } else {
+            jitteredMs = cappedMs
+        }
+        let delaySeconds = TimeInterval(max(1.0, (max(1000.0, jitteredMs) / 1000.0).rounded()))
+        return RetryDecision(
+            willRetry: true,
+            nextRetriesRemaining: nextRemaining,
+            delaySeconds: delaySeconds,
+            highWaterMarkBytes: madeProgress ? durableBytes : state.highWaterMarkBytes,
+            totalRetriesUsed: state.totalRetriesUsed + 1
+        )
+    }
+
+    static func willRetryAfterFailure(task: Task, durableBytes: Int64) -> Bool {
+        if task.retries <= 0 || logicalParentId(task: task) != nil {
+            return false
+        }
+        if task.options?.retryConfig == nil {
+            return task.retriesRemaining > 0
+        }
+        let state = getRetryState(taskId: task.taskId)
+        return evaluateRetry(task: task, durableBytes: durableBytes, state: state).willRetry
     }
 
     static func get(taskId: String) -> RetryItem? {
@@ -106,9 +221,22 @@ enum NativeRetry {
         notificationConfigJsonString: String?,
         resumeDataAsBase64String: String
     ) {
-        let nextRetriesRemaining = max(0, task.retriesRemaining - 1)
+        let resumeData = Data(base64Encoded: resumeDataAsBase64String)
+        let durableBytes = extractResumeBytes(from: resumeData) ?? 0
+        let state = getRetryState(taskId: task.taskId)
+        let decision = evaluateRetry(task: task, durableBytes: durableBytes, state: state)
+        let nextRetriesRemaining = decision.willRetry ? decision.nextRetriesRemaining : max(0, task.retriesRemaining - 1)
+        let delaySeconds = decision.willRetry ? decision.delaySeconds : calculateBackoffSeconds(retries: task.retries, nextRetriesRemaining: nextRetriesRemaining)
+        if task.options?.retryConfig != nil {
+            putRetryState(
+                taskId: task.taskId,
+                state: RetryProgressState(
+                    highWaterMarkBytes: decision.highWaterMarkBytes,
+                    totalRetriesUsed: decision.totalRetriesUsed
+                )
+            )
+        }
         let retryTask = task.copyWith(retriesRemaining: nextRetriesRemaining)
-        let delaySeconds = calculateBackoffSeconds(retries: task.retries, nextRetriesRemaining: nextRetriesRemaining)
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
         let retryAt = Date(timeIntervalSince1970: Double(nowMs) / 1000.0 + delaySeconds)
         let token = retryLock.withLock { () -> Int64 in
@@ -187,6 +315,7 @@ enum NativeRetry {
     static func cancelRetry(taskId: String, emitCanceled: Bool) async -> Bool {
         let (item, pendingSchedule) = retryLock.withLock { () -> (RetryItem?, _Concurrency.Task<Void, Never>?) in
             let raw = NativeStore.shared.pop(namespace: .retryTasks, key: taskId)
+            clearRetryState(taskId: taskId)
             let decoded = raw.flatMap { $0.data(using: .utf8) }.flatMap { try? JSONDecoder().decode(RetryItem.self, from: $0) }
             let inFlight = inFlightScheduleTasks.removeValue(forKey: taskId)?.task
             return (decoded, inFlight)
@@ -211,6 +340,7 @@ enum NativeRetry {
             var inFlight = [_Concurrency.Task<Void, Never>]()
             for item in all where item.task.group == group {
                 NativeStore.shared.delete(namespace: .retryTasks, key: item.task.taskId)
+                clearRetryState(taskId: item.task.taskId)
                 removed.append(item)
                 if let pending = inFlightScheduleTasks.removeValue(forKey: item.task.taskId)?.task {
                     inFlight.append(pending)
@@ -338,6 +468,7 @@ enum NativeRetry {
 
     private static func handleRetryEnqueueFailure(item: RetryItem) async {
         os_log("Could not re-enqueue taskId %@ after retry timeout", log: log, type: .info, item.task.taskId)
+        clearRetryState(taskId: item.task.taskId)
         BDPlugin.removeTempUploadFile(taskId: item.task.taskId)
         let exception = TaskException(
             type: .general,

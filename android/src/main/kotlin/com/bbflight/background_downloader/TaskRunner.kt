@@ -228,7 +228,16 @@ open class TaskRunner(
             val modifiedStatus =
                 if (BDPlugin.canceledTaskIds.contains(task.taskId)) TaskStatus.canceled else status
 
-            val retryNeeded = modifiedStatus == TaskStatus.failed && task.retriesRemaining > 0
+            val retryNeeded = modifiedStatus == TaskStatus.failed &&
+                if (task.options?.retryConfig != null) {
+                    NativeRetry.willRetryAfterFailure(
+                        context,
+                        task,
+                        retryResumeData?.requiredStartByte ?: 0L
+                    )
+                } else {
+                    task.retriesRemaining > 0
+                }
 
             // Intercept updates for child sub-tasks of a LogicalTask before posting to Dart
             if (task.logicalParentId() != null) {
@@ -311,6 +320,10 @@ open class TaskRunner(
                     prefs = prefs
                 )
                 return
+            }
+
+            if (modifiedStatus.isFinalState()) {
+                NativeRetry.clearRetryState(context, task.taskId)
             }
 
             var canSendStatusUpdate = true  // may become false for cancellations

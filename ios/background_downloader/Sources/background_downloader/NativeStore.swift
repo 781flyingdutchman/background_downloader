@@ -18,6 +18,7 @@ enum NativeStoreNamespace: String {
     case tempUploadFiles = "temp_upload_files"
     case logicalTasks = "logical_tasks"
     case retryTasks = "retry_tasks"
+    case retryState = "retry_state"
     case scheduledTasks = "scheduled_tasks"
     case dependentTasks = "dependent_tasks"
     case recentCompletions = "recent_completions"

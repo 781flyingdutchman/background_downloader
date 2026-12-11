@@ -1017,6 +1017,118 @@ abstract base class BaseDownloader {
     updates = StreamController();
   }
 
+  /// Per-task progress-aware retry tracking for non-native (Desktop) retries.
+  final _retryProgressStates = <String, ({int highWaterMarkBytes, int totalRetriesUsed})>{};
+  static final _retryJitterRandom = Random();
+
+  /// Evaluates whether a failed [task] should be retried, taking into account
+  /// [TaskOptions.retryConfig] if present.
+  ///
+  /// When [TaskOptions.retryConfig] is `null`, preserves legacy behavior:
+  /// retries iff `task.retriesRemaining > 0`, with `2 << min(retryIndex, 8)`s.
+  @visibleForTesting
+  static ({
+    bool willRetry,
+    int nextRetriesRemaining,
+    Duration delay,
+    int highWaterMarkBytes,
+    int totalRetriesUsed,
+  }) evaluateRetry({
+    required Task task,
+    required int durableBytes,
+    required int highWaterMarkBytes,
+    required int totalRetriesUsed,
+    double? jitterFactorOverride,
+  }) {
+    final config = task.options?.retryConfig;
+    if (config == null) {
+      if (task.retriesRemaining <= 0) {
+        return (
+          willRetry: false,
+          nextRetriesRemaining: 0,
+          delay: Duration.zero,
+          highWaterMarkBytes: highWaterMarkBytes,
+          totalRetriesUsed: totalRetriesUsed,
+        );
+      }
+      final nextRemaining = task.retriesRemaining - 1;
+      final retryIndex = max(0, task.retries - nextRemaining - 1);
+      return (
+        willRetry: true,
+        nextRetriesRemaining: nextRemaining,
+        delay: Duration(seconds: 2 << min(retryIndex, 8)),
+        highWaterMarkBytes: highWaterMarkBytes,
+        totalRetriesUsed: totalRetriesUsed + 1,
+      );
+    }
+
+    if (task.retries <= 0 || totalRetriesUsed >= config.maxTotalRetries) {
+      return (
+        willRetry: false,
+        nextRetriesRemaining: 0,
+        delay: Duration.zero,
+        highWaterMarkBytes: highWaterMarkBytes,
+        totalRetriesUsed: totalRetriesUsed,
+      );
+    }
+
+    final madeProgress = config.resetRetriesOnProgress &&
+        durableBytes > 0 &&
+        (durableBytes - highWaterMarkBytes) >= config.minProgressBytes;
+    final effectiveRemaining = madeProgress ? task.retries : task.retriesRemaining;
+    if (effectiveRemaining <= 0) {
+      return (
+        willRetry: false,
+        nextRetriesRemaining: 0,
+        delay: Duration.zero,
+        highWaterMarkBytes: highWaterMarkBytes,
+        totalRetriesUsed: totalRetriesUsed,
+      );
+    }
+
+    final nextRemaining = effectiveRemaining - 1;
+    final consecutiveIndex = max(0, task.retries - nextRemaining - 1);
+    final rawMs =
+        config.firstRetryDelay.inMilliseconds * (1 << min(consecutiveIndex, 16));
+    final cappedMs = min(rawMs, config.maxRetryDelay.inMilliseconds);
+    final jitteredMs = config.jitter > 0.0
+        ? (cappedMs *
+                (jitterFactorOverride ??
+                    (1.0 +
+                        ((_retryJitterRandom.nextDouble() * 2.0 - 1.0) *
+                            config.jitter))))
+            .round()
+        : cappedMs;
+    final delay = Duration(milliseconds: max(1000, jitteredMs));
+    return (
+      willRetry: true,
+      nextRetriesRemaining: nextRemaining,
+      delay: delay,
+      highWaterMarkBytes: madeProgress ? durableBytes : highWaterMarkBytes,
+      totalRetriesUsed: totalRetriesUsed + 1,
+    );
+  }
+
+  /// Returns whether [task] will be retried on a `.failed` status update.
+  Future<bool> willRetryTask(Task task) async {
+    if (handlesRetriesNatively || task.retries <= 0) {
+      return false;
+    }
+    if (task.options?.retryConfig == null) {
+      return task.retriesRemaining > 0;
+    }
+    final resumeData = await getResumeData(task.taskId);
+    final durableBytes = resumeData?.requiredStartByte ?? 0;
+    final state = _retryProgressStates[task.taskId] ??
+        (highWaterMarkBytes: 0, totalRetriesUsed: 0);
+    return evaluateRetry(
+      task: task,
+      durableBytes: durableBytes,
+      highWaterMarkBytes: state.highWaterMarkBytes,
+      totalRetriesUsed: state.totalRetriesUsed,
+    ).willRetry;
+  }
+
   /// Process status update coming from Downloader and emit to listener
   ///
   /// Also manages retries ([tasksWaitingToRetry] and delay) and pause/resume
@@ -1029,57 +1141,91 @@ abstract base class BaseDownloader {
     final task = update.task;
     if (!handlesRetriesNatively &&
         update.status == TaskStatus.failed &&
-        task.retriesRemaining > 0) {
-      _emitStatusUpdate(TaskStatusUpdate(task, TaskStatus.waitingToRetry));
-      _emitProgressUpdate(TaskProgressUpdate(task, progressWaitingToRetry));
-      task.decreaseRetriesRemaining();
-      tasksWaitingToRetry.add(task);
-      final waitTime = Duration(
-        seconds: 2 << min(task.retries - task.retriesRemaining - 1, 8),
-      );
-      log.finer(
-        'TaskId ${task.taskId} failed, waiting ${waitTime.inSeconds}'
-        ' seconds before retrying. ${task.retriesRemaining}'
-        ' retries remaining',
-      );
-      Future.delayed(waitTime, () async {
-        // after delay, resume or enqueue task again if it's still waiting
-        if (tasksWaitingToRetry.remove(task)) {
-          if (!((await getResumeData(task.taskId) != null &&
-                  await resume(task)) ||
-              await enqueue(task))) {
-            log.warning(
-              'Could not resume/enqueue taskId ${task.taskId} after retry timeout',
-            );
-            _clearPauseResumeInfo(task);
-            _emitStatusUpdate(
-              TaskStatusUpdate(
-                task,
-                TaskStatus.failed,
-                TaskException(
-                  'Could not resume/enqueue taskId${task.taskId} after retry timeout',
-                ),
-              ),
-            );
-            _emitProgressUpdate(TaskProgressUpdate(task, progressFailed));
-          }
-        }
-      });
+        task.retries > 0) {
+      if (task.options?.retryConfig == null && task.retriesRemaining <= 0) {
+        _handleNormalStatusUpdate(update);
+        return;
+      }
+      unawaited(_processFailedTaskForRetry(update));
     } else {
-      // normal status update
-      if (!handlesResumeNatively) {
-        if (update.status == TaskStatus.paused) {
-          setPausedTask(task);
-        }
-        if (update.status.isFinalState) {
-          _clearPauseResumeInfo(task);
-        }
-      }
-      if (update.status.isFinalState || update.status == TaskStatus.paused) {
-        notifyTaskQueues(task);
-      }
-      _emitStatusUpdate(update);
+      _handleNormalStatusUpdate(update);
     }
+  }
+
+  Future<void> _processFailedTaskForRetry(TaskStatusUpdate update) async {
+    final task = update.task;
+    final resumeData = await getResumeData(task.taskId);
+    final durableBytes = resumeData?.requiredStartByte ?? 0;
+    final state = _retryProgressStates[task.taskId] ??
+        (highWaterMarkBytes: 0, totalRetriesUsed: 0);
+    final decision = evaluateRetry(
+      task: task,
+      durableBytes: durableBytes,
+      highWaterMarkBytes: state.highWaterMarkBytes,
+      totalRetriesUsed: state.totalRetriesUsed,
+    );
+    if (!decision.willRetry) {
+      _retryProgressStates.remove(task.taskId);
+      _handleNormalStatusUpdate(update);
+      return;
+    }
+    _retryProgressStates[task.taskId] = (
+      highWaterMarkBytes: decision.highWaterMarkBytes,
+      totalRetriesUsed: decision.totalRetriesUsed,
+    );
+    _emitStatusUpdate(TaskStatusUpdate(task, TaskStatus.waitingToRetry));
+    _emitProgressUpdate(TaskProgressUpdate(task, progressWaitingToRetry));
+    task.retriesRemaining = decision.nextRetriesRemaining;
+    tasksWaitingToRetry.add(task);
+    final waitTime = decision.delay;
+    log.finer(
+      'TaskId ${task.taskId} failed, waiting ${waitTime.inSeconds}'
+      ' seconds before retrying. ${task.retriesRemaining}'
+      ' retries remaining',
+    );
+    Future.delayed(waitTime, () async {
+      // after delay, resume or enqueue task again if it's still waiting
+      if (tasksWaitingToRetry.remove(task)) {
+        if (!((await getResumeData(task.taskId) != null &&
+                await resume(task)) ||
+            await enqueue(task))) {
+          _retryProgressStates.remove(task.taskId);
+          log.warning(
+            'Could not resume/enqueue taskId ${task.taskId} after retry timeout',
+          );
+          _clearPauseResumeInfo(task);
+          _emitStatusUpdate(
+            TaskStatusUpdate(
+              task,
+              TaskStatus.failed,
+              TaskException(
+                'Could not resume/enqueue taskId${task.taskId} after retry timeout',
+              ),
+            ),
+          );
+          _emitProgressUpdate(TaskProgressUpdate(task, progressFailed));
+        }
+      }
+    });
+  }
+
+  void _handleNormalStatusUpdate(TaskStatusUpdate update) {
+    final task = update.task;
+    if (update.status.isFinalState) {
+      _retryProgressStates.remove(task.taskId);
+    }
+    if (!handlesResumeNatively) {
+      if (update.status == TaskStatus.paused) {
+        setPausedTask(task);
+      }
+      if (update.status.isFinalState) {
+        _clearPauseResumeInfo(task);
+      }
+    }
+    if (update.status.isFinalState || update.status == TaskStatus.paused) {
+      notifyTaskQueues(task);
+    }
+    _emitStatusUpdate(update);
   }
 
   /// Process progress update coming from Downloader to client listener

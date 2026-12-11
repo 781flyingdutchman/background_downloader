@@ -633,7 +633,14 @@ func processStatusUpdate(
 
     // Normal status update
 
-    let retryNeeded = status == TaskStatus.failed && task.retriesRemaining > 0 && !suppressRetry
+    let retryNeeded: Bool = {
+        guard status == TaskStatus.failed && !suppressRetry else { return false }
+        if task.options?.retryConfig != nil {
+            let resumeBytes = NativeRetry.extractResumeBytes(from: Data(base64Encoded: retryResumeDataBase64)) ?? 0
+            return NativeRetry.willRetryAfterFailure(task: task, durableBytes: resumeBytes)
+        }
+        return task.retriesRemaining > 0
+    }()
     if retryNeeded {
         let effectiveNotifConfig = BDPlugin.propertyLock.withLock {
             let notif = BDPlugin.notificationConfigJsonStrings.removeValue(forKey: task.taskId)
@@ -657,6 +664,9 @@ func processStatusUpdate(
         return
     }
     // if task is in final state, process a final progressUpdate
+    if isFinalState(status: status) {
+        NativeRetry.clearRetryState(taskId: task.taskId)
+    }
     switch (status) {
         case .complete:
             processProgressUpdate(task: task, progress: 1.0)

@@ -38,4 +38,11 @@ enum TransferHint {
   /// (sets `post: 'binary'`), suitable for Amazon S3 presigned URLs, Google Cloud Storage,
   /// and direct binary REST APIs, instead of multipart/form-data.
   binaryUpload,
+
+  /// The transfer runs over an unreliable or flaky network (e.g. in-flight Wi-Fi).
+  ///
+  /// If [Task.retries] is `0`, sets it to `5`; if [TaskOptions.retryConfig] is
+  /// unset, attaches [RetryConfig.unreliableNetwork] so progress-aware retry
+  /// refills and jittered backoff are enabled.
+  unreliableNetwork,
 }

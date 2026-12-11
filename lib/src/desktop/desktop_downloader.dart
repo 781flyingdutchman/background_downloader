@@ -788,6 +788,23 @@ final class DesktopDownloader._internal() extends BaseDownloader {
     }
     // Regular update if task's group is not chunkGroup
     if (update.task.group != FileDownloader.chunkGroup) {
+      if (!handlesRetriesNatively &&
+          update.status == TaskStatus.failed &&
+          update.task.options?.retryConfig != null &&
+          update.task.retries > 0) {
+        unawaited(() async {
+          final willRetry = await willRetryTask(update.task);
+          super.processStatusUpdate(update);
+          if (!willRetry) {
+            _onTaskFinalStatus(
+              update.task.taskId,
+              update.status,
+              group: update.task.group,
+            );
+          }
+        }());
+        return;
+      }
       final willRetry =
           !handlesRetriesNatively &&
           update.status == TaskStatus.failed &&

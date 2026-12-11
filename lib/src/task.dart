@@ -11,6 +11,7 @@ import 'package:path_provider/path_provider.dart';
 
 import 'file_downloader.dart';
 import 'models.dart';
+import 'options/retry_config.dart';
 import 'options/task_options.dart';
 import 'transfer_hint.dart';
 import 'uri/uri_helpers.dart';
@@ -434,7 +435,7 @@ sealed class Task extends Request implements Comparable {
          group: group,
          updates: _updatesFromHints(updates, transferHints),
          requiresWiFi: requiresWiFi,
-         retries: retries,
+         retries: _retriesFromHints(retries, transferHints),
          metaData: metaData,
          displayName: displayName,
          allowPause:
@@ -442,7 +443,7 @@ sealed class Task extends Request implements Comparable {
              (post == null && _allowPauseFromHints(transferHints)),
          priority: _priorityFromHints(priority, transferHints),
          creationTime: creationTime,
-         options: options,
+         options: _optionsFromHints(options, transferHints),
          transferHints: transferHints,
          notificationConfig: notificationConfig,
          stallTimeout: stallTimeout,
@@ -508,6 +509,31 @@ sealed class Task extends Request implements Comparable {
             priority == 5)
       ? 10
       : priority;
+
+  static int _retriesFromHints(
+    int retries,
+    Set<TransferHint>? transferHints,
+  ) =>
+      (transferHints?.contains(TransferHint.unreliableNetwork) == true &&
+          retries == 0)
+      ? 5
+      : retries;
+
+  static TaskOptions? _optionsFromHints(
+    TaskOptions? options,
+    Set<TransferHint>? transferHints,
+  ) {
+    if (transferHints?.contains(TransferHint.unreliableNetwork) != true) {
+      return options;
+    }
+    if (options == null) {
+      return TaskOptions(retryConfig: const RetryConfig.unreliableNetwork());
+    }
+    if (options.retryConfig != null) {
+      return options;
+    }
+    return options.copyWith(retryConfig: const RetryConfig.unreliableNetwork());
+  }
 
   /// Create a new [Task] subclass from the provided [json]
   ///

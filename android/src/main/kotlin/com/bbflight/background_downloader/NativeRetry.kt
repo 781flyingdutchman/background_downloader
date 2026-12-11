@@ -68,12 +68,43 @@ internal fun KeyValueStore.getAllRetryItems(): List<RetryItem> {
     return result
 }
 
+@OptIn(InternalSerializationApi::class)
+@Serializable
+internal data class RetryProgressState(
+    val highWaterMarkBytes: Long = 0L,
+    val totalRetriesUsed: Int = 0
+)
+
+internal fun KeyValueStore.getRetryProgressState(taskId: String): RetryProgressState? {
+    val raw = get(NativeStoreNamespaces.RETRY_STATE, taskId) ?: return null
+    return runCatching { bdJson.decodeFromString<RetryProgressState>(raw) }
+        .onFailure { Log.w(BDPlugin.TAG, "Skipping undecodable retry state $taskId: $it") }
+        .getOrNull()
+}
+
+internal fun KeyValueStore.putRetryProgressState(taskId: String, state: RetryProgressState) {
+    put(NativeStoreNamespaces.RETRY_STATE, taskId, bdJson.encodeToString(state))
+}
+
+internal fun KeyValueStore.deleteRetryProgressState(taskId: String) {
+    delete(NativeStoreNamespaces.RETRY_STATE, taskId)
+}
+
+internal data class RetryDecision(
+    val willRetry: Boolean,
+    val nextRetriesRemaining: Int,
+    val delaySeconds: Long,
+    val highWaterMarkBytes: Long,
+    val totalRetriesUsed: Int
+)
+
 /**
  * Manages native retry scheduling, persistence, cancellation, and inspection for Android.
  */
 internal object NativeRetry {
     const val TAG_RETRY = "BackgroundDownloaderRetry"
     private val retryMutex = Mutex()
+    private val jitterRandom = java.util.Random()
 
     fun uniqueWorkName(taskId: String): String = "bd_retry_$taskId"
 
@@ -84,6 +115,72 @@ internal object NativeRetry {
     fun calculateBackoffSeconds(retries: Int, nextRetriesRemaining: Int): Long {
         val retryIndex = max(0, retries - nextRetriesRemaining - 1)
         return 2L shl min(retryIndex, 8)
+    }
+
+    internal fun evaluateRetry(
+        task: Task,
+        durableBytes: Long,
+        state: RetryProgressState,
+        jitterFactorOverride: Double? = null
+    ): RetryDecision {
+        val config = task.options?.retryConfig
+        if (config == null) {
+            if (task.retriesRemaining <= 0) {
+                return RetryDecision(false, 0, 0L, state.highWaterMarkBytes, state.totalRetriesUsed)
+            }
+            val nextRemaining = task.retriesRemaining - 1
+            return RetryDecision(
+                willRetry = true,
+                nextRetriesRemaining = nextRemaining,
+                delaySeconds = calculateBackoffSeconds(task.retries, nextRemaining),
+                highWaterMarkBytes = state.highWaterMarkBytes,
+                totalRetriesUsed = state.totalRetriesUsed + 1
+            )
+        }
+
+        if (task.retries <= 0 || state.totalRetriesUsed >= config.maxTotalRetries) {
+            return RetryDecision(false, 0, 0L, state.highWaterMarkBytes, state.totalRetriesUsed)
+        }
+
+        val madeProgress = config.resetRetriesOnProgress &&
+            durableBytes > 0L &&
+            (durableBytes - state.highWaterMarkBytes) >= config.minProgressBytes
+        val effectiveRemaining = if (madeProgress) task.retries else task.retriesRemaining
+        if (effectiveRemaining <= 0) {
+            return RetryDecision(false, 0, 0L, state.highWaterMarkBytes, state.totalRetriesUsed)
+        }
+
+        val nextRemaining = effectiveRemaining - 1
+        val consecutiveIndex = max(0, task.retries - nextRemaining - 1)
+        val rawMs = config.firstRetryDelayMs * (1L shl min(consecutiveIndex, 16))
+        val cappedMs = min(rawMs, config.maxRetryDelayMs)
+        val jitteredMs = if (config.jitter > 0.0) {
+            val factor = jitterFactorOverride
+                ?: (1.0 + ((jitterRandom.nextDouble() * 2.0 - 1.0) * config.jitter))
+            kotlin.math.round(cappedMs * factor).toLong()
+        } else {
+            cappedMs
+        }
+        val delaySeconds = max(1L, kotlin.math.round(max(1000L, jitteredMs) / 1000.0).toLong())
+        return RetryDecision(
+            willRetry = true,
+            nextRetriesRemaining = nextRemaining,
+            delaySeconds = delaySeconds,
+            highWaterMarkBytes = if (madeProgress) durableBytes else state.highWaterMarkBytes,
+            totalRetriesUsed = state.totalRetriesUsed + 1
+        )
+    }
+
+    fun willRetryAfterFailure(context: Context, task: Task, durableBytes: Long): Boolean {
+        if (task.retries <= 0 || task.logicalParentId() != null) return false
+        if (task.options?.retryConfig == null) return task.retriesRemaining > 0
+        val store = NativeStore.getInstance(context.applicationContext)
+        val state = store.getRetryProgressState(task.taskId) ?: RetryProgressState()
+        return evaluateRetry(task, durableBytes, state).willRetry
+    }
+
+    fun clearRetryState(context: Context, taskId: String) {
+        NativeStore.getInstance(context.applicationContext).deleteRetryProgressState(taskId)
     }
 
     /**
@@ -98,9 +195,21 @@ internal object NativeRetry {
         nowMillis: Long = System.currentTimeMillis(),
         scheduleWork: (RetryItem, Long) -> Unit = { _, _ -> }
     ): RetryItem {
-        val nextRetriesRemaining = max(0, task.retriesRemaining - 1)
+        val state = store.getRetryProgressState(task.taskId) ?: RetryProgressState()
+        val durableBytes = resumeData?.requiredStartByte ?: 0L
+        val decision = evaluateRetry(task, durableBytes, state)
+        val nextRetriesRemaining = if (decision.willRetry) decision.nextRetriesRemaining else max(0, task.retriesRemaining - 1)
+        val delaySeconds = if (decision.willRetry) decision.delaySeconds else calculateBackoffSeconds(task.retries, nextRetriesRemaining)
+        if (task.options?.retryConfig != null) {
+            store.putRetryProgressState(
+                task.taskId,
+                RetryProgressState(
+                    highWaterMarkBytes = decision.highWaterMarkBytes,
+                    totalRetriesUsed = decision.totalRetriesUsed
+                )
+            )
+        }
         val retryTask = task.copyWith(retriesRemaining = nextRetriesRemaining)
-        val delaySeconds = calculateBackoffSeconds(task.retries, nextRetriesRemaining)
         val retryResume = resumeData?.copy(task = retryTask)
         val item = RetryItem(
             task = retryTask,
@@ -181,6 +290,7 @@ internal object NativeRetry {
         val popped = retryMutex.withLock {
             val store = NativeStore.getInstance(appContext)
             val item = store.popRetryItem(taskId)
+            store.deleteRetryProgressState(taskId)
             cancelUniqueRetryWork(appContext, taskId)
             item
         } ?: return false
@@ -203,6 +313,7 @@ internal object NativeRetry {
             val matching = store.getAllRetryItems().filter { it.task.group == group }
             for (item in matching) {
                 store.delete(NativeStoreNamespaces.RETRY_TASKS, item.task.taskId)
+                store.deleteRetryProgressState(item.task.taskId)
                 cancelUniqueRetryWork(appContext, item.task.taskId)
             }
             matching
@@ -274,6 +385,7 @@ internal object NativeRetry {
         prefs: SharedPreferences
     ) {
         Log.w(BDPlugin.TAG, "Could not re-enqueue taskId ${item.task.taskId} after retry timeout")
+        clearRetryState(appContext, item.task.taskId)
         deleteResumeTempFile(item.resumeData)
         val exception = TaskException(
             ExceptionType.general,

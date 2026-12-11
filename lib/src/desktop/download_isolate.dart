@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
@@ -299,19 +300,26 @@ Future<TaskStatus> processOkDownloadResponse(
       try {
         await outStream?.close();
       } catch (_) {}
+      final tempFile = File(actualTempFilePath);
+      final verifiedBytes = tempFile.existsSync()
+          ? min(bytesTotal + startByte, tempFile.lengthSync())
+          : 0;
+      final retryConfig = downloadTask.options?.retryConfig;
+      final minResumeBytes = retryConfig?.resetRetriesOnProgress == true
+          ? min(1 << 20, retryConfig!.minProgressBytes)
+          : 1 << 20;
       if (resultStatus == TaskStatus.failed &&
           serverAcceptsRanges &&
-          (bytesTotal + startByte > 1 << 20 || isResume)) {
+          (verifiedBytes > minResumeBytes || (isResume && verifiedBytes > 0))) {
         // send ResumeData to allow resume after fail
         sendPort.send((
           'resumeData',
           actualTempFilePath,
-          bytesTotal + startByte,
+          verifiedBytes,
           eTagHeader,
         ));
-      } else if (resultStatus != TaskStatus.paused &&
-          File(actualTempFilePath).existsSync()) {
-        File(actualTempFilePath).deleteSync();
+      } else if (resultStatus != TaskStatus.paused && tempFile.existsSync()) {
+        tempFile.deleteSync();
       }
     } catch (e) {
       logError(

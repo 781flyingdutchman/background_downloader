@@ -302,6 +302,41 @@ struct SubTaskOptions : Codable, Hashable {
 
 /// Holds various options related to the task that are not included in the
 /// task's properties, as they are rare
+struct RetryConfig: Codable, Hashable {
+    var resetRetriesOnProgress: Bool = true
+    var minProgressBytes: Int64 = 1 << 20
+    var maxTotalRetries: Int = 25
+    var firstRetryDelayMs: Int64 = 2000
+    var maxRetryDelayMs: Int64 = 512000
+    var jitter: Double = 0.0
+
+    init(
+        resetRetriesOnProgress: Bool = true,
+        minProgressBytes: Int64 = 1 << 20,
+        maxTotalRetries: Int = 25,
+        firstRetryDelayMs: Int64 = 2000,
+        maxRetryDelayMs: Int64 = 512000,
+        jitter: Double = 0.0
+    ) {
+        self.resetRetriesOnProgress = resetRetriesOnProgress
+        self.minProgressBytes = minProgressBytes
+        self.maxTotalRetries = maxTotalRetries
+        self.firstRetryDelayMs = firstRetryDelayMs
+        self.maxRetryDelayMs = maxRetryDelayMs
+        self.jitter = jitter
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        resetRetriesOnProgress = try container.decodeIfPresent(Bool.self, forKey: .resetRetriesOnProgress) ?? true
+        minProgressBytes = try container.decodeIfPresent(Int64.self, forKey: .minProgressBytes) ?? (1 << 20)
+        maxTotalRetries = try container.decodeIfPresent(Int.self, forKey: .maxTotalRetries) ?? 25
+        firstRetryDelayMs = try container.decodeIfPresent(Int64.self, forKey: .firstRetryDelayMs) ?? 2000
+        maxRetryDelayMs = try container.decodeIfPresent(Int64.self, forKey: .maxRetryDelayMs) ?? 512000
+        jitter = try container.decodeIfPresent(Double.self, forKey: .jitter) ?? 0.0
+    }
+}
+
 struct TaskOptions : Codable, Hashable {
     var beforeTaskStartRawHandle: Int64?
     var onTaskStartRawHandle: Int64?
@@ -311,6 +346,7 @@ struct TaskOptions : Codable, Hashable {
     var earliestStartTime: Int64? = nil
     var startAfterTaskIds: [String]? = nil
     var startAfterRequires: Int? = nil
+    var retryConfig: RetryConfig? = nil
     
     /// Return a copy with [subTaskOptions] set
     func withSubTaskOptions(_ subTaskOptions: SubTaskOptions) -> TaskOptions {
@@ -322,7 +358,8 @@ struct TaskOptions : Codable, Hashable {
             subTaskOptions: subTaskOptions,
             earliestStartTime: earliestStartTime,
             startAfterTaskIds: startAfterTaskIds,
-            startAfterRequires: startAfterRequires
+            startAfterRequires: startAfterRequires,
+            retryConfig: retryConfig
         )
     }
     

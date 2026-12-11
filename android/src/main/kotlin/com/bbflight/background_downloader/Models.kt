@@ -81,6 +81,17 @@ data class SubTaskOptions(
  */
 @OptIn(InternalSerializationApi::class)
 @Serializable
+data class RetryConfig(
+    val resetRetriesOnProgress: Boolean = true,
+    val minProgressBytes: Long = 1L shl 20,
+    val maxTotalRetries: Int = 25,
+    val firstRetryDelayMs: Long = 2000L,
+    val maxRetryDelayMs: Long = 512000L,
+    val jitter: Double = 0.0
+)
+
+@OptIn(InternalSerializationApi::class)
+@Serializable
 class TaskOptions(
     private val beforeTaskStartRawHandle: Long? = null,
     private val onTaskStartRawHandle: Long? = null,
@@ -89,7 +100,8 @@ class TaskOptions(
     val subTaskOptions: SubTaskOptions? = null,
     val earliestStartTime: Long? = null,
     val startAfterTaskIds: List<String>? = null,
-    val startAfterRequires: Int? = null
+    val startAfterRequires: Int? = null,
+    val retryConfig: RetryConfig? = null
 ) {
 
     fun hasBeforeStartCallback(): Boolean = beforeTaskStartRawHandle != null
@@ -107,7 +119,8 @@ class TaskOptions(
             subTaskOptions = subTaskOptions,
             earliestStartTime = earliestStartTime,
             startAfterTaskIds = startAfterTaskIds,
-            startAfterRequires = startAfterRequires
+            startAfterRequires = startAfterRequires,
+            retryConfig = retryConfig
         )
 }
 

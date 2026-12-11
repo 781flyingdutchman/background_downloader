@@ -48,6 +48,7 @@ internal interface HoldingQueueStore {
 internal object NativeStoreNamespaces {
     const val META = "_meta"
     const val TASKS = "tasks"
+    const val RETRY_STATE = "retry_state"
     const val STATUS_UPDATES = "status_updates"
     const val PROGRESS_UPDATES = "progress_updates"
     const val RESUME_DATA = "resume_data"

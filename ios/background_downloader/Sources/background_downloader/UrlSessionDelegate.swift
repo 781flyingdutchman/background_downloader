@@ -215,7 +215,11 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                 let userInfo = (error! as NSError).userInfo
                 let resumeData = userInfo[NSURLSessionDownloadTaskResumeData] as? Data
                 let errorCode = (error! as NSError).code
-                let willRetry = errorCode != NSURLErrorCancelled && bgdTask.retriesRemaining > 0 && logicalParentId(task: bgdTask) == nil
+                let durableBytes = NativeRetry.extractResumeBytes(from: resumeData)
+                    ?? BDPlugin.propertyLock.withLock { BDPlugin.progressInfo[bgdTask.taskId]?.lastTotalBytesDone }
+                    ?? 0
+                let willRetry = errorCode != NSURLErrorCancelled &&
+                    NativeRetry.willRetryAfterFailure(task: bgdTask, durableBytes: durableBytes)
                 let canResume = resumeData != nil && !willRetry && processResumeData(task: bgdTask, resumeData: resumeData!)
                 let retryResumeBase64 = willRetry ? (resumeData?.base64EncodedString() ?? "") : ""
                 // check different error codes
@@ -223,7 +227,7 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                     os_log("Task with id %@ timed out", log: log, type: .info, bgdTask.taskId)
                     processStatusUpdate(task: bgdTask, status: .failed, taskException: TaskException(type: .connection, httpResponseCode: -1, description: error!.localizedDescription), retryResumeDataBase64: retryResumeBase64)
                     // replace the 'running' notification, unless the task will be retried
-                    notificationType = bgdTask.retriesRemaining > 0 ? nil : .error
+                    notificationType = willRetry ? nil : .error
                 }
                 else if errorCode == NSURLErrorCancelled {
                     // cancelled with resumedata implies 'pause'
