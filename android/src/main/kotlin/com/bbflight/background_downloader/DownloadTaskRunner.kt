@@ -403,8 +403,8 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
             // pause was triggered by re-enqueue request due to WiFi requirement change
             // so we only store local resumeData without posting it
             Log.i(TAG, "Task ${task.taskId} paused in order to re-enqueue")
-            BDPlugin.localResumeData[task.taskId] = ResumeData(
-                task, tempFilePath, resumeStart, eTagHeader
+            NativeStore.getInstance(context.appContext).putLocalResumeData(
+                ResumeData(task, tempFilePath, resumeStart, eTagHeader)
             )
             return TaskStatus.paused
         }

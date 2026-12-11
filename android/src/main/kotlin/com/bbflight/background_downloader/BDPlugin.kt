@@ -121,8 +121,6 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
         var firstBackgroundChannel: MethodChannel? = null
         val bgChannelByTaskId = ConcurrentHashMap<String, MethodChannel>()
         var requireWifi = RequireWiFi.asSetByTask // global setting
-        val localResumeData =
-            Collections.synchronizedMap(mutableMapOf<String, ResumeData>()) // by taskId, for pause notifications
         // MutableMap, so contains checks keys: ConcurrentHashMap.contains checks values
         val cancelUpdateSentForTaskId: MutableMap<String, Long> =
             ConcurrentHashMap<String, Long>() // <taskId, timeMillis>
@@ -303,7 +301,6 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             // and clear stale pause resume data before starting the new/resumed run
             val nativeStore = NativeStore.getInstance(context)
             nativeStore.putTask(task)
-            localResumeData.remove(task.taskId)
             nativeStore.deleteLocalResumeData(task.taskId)
             nativeStore.delete(NativeStoreNamespaces.RESUME_DATA, task.taskId)
 
@@ -454,7 +451,6 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             }
             nativeStore.deleteTask(task.taskId)
             if (resumeData != null) {
-                localResumeData[task.taskId] = resumeData
                 nativeStore.putLocalResumeData(resumeData)
             }
             return false
@@ -709,8 +705,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             Log.d(TAG, "Canceling inactive task")
             val prefs = PreferenceManager.getDefaultSharedPreferences(context)
             val nativeStore = NativeStore.getInstance(context)
-            val storedResume = localResumeData.remove(task.taskId)
-                ?: nativeStore.getLocalResumeData(task.taskId)
+            val storedResume = nativeStore.getLocalResumeData(task.taskId)
                 ?: nativeStore.getUndeliveredResumeData(task.taskId)
             if (storedResume != null && task.isDownloadTask() && !task.isParallelDownloadTask() && storedResume.data.isNotEmpty()) {
                 runCatching { File(storedResume.data).delete() }
@@ -1243,9 +1238,6 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             val prefs = PreferenceManager.getDefaultSharedPreferences(applicationContext)
             val nativeStore = NativeStore.getInstance(applicationContext)
             nativeStore.deleteLocalResumeDataForGroup(group)
-            synchronized(localResumeData) {
-                localResumeData.entries.removeAll { it.value.task.group == group }
-            }
             val tasksMap = nativeStore.getAllTasks()
             val workManager = WorkManager.getInstance(applicationContext)
             val workInfos = workManager.getWorkInfosByTag(TAG).get()
@@ -1588,7 +1580,6 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             ) {
                 runCatching { bdJson.decodeFromString<Task>(taskJsonMapString) }.getOrNull()
                     ?.let { task ->
-                        localResumeData.remove(task.taskId)
                         NativeStore.getInstance(applicationContext).deleteLocalResumeData(task.taskId)
                     }
             }

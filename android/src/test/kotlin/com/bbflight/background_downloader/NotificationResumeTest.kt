@@ -76,9 +76,8 @@ class NotificationResumeTest {
         """{"running":{"title":"Downloading"},"paused":{"title":"Paused"},"progressBar":true,"tapOpensFile":false,"groupNotificationId":""}"""
 
     @Test
-    fun resolveResumeDataPrefersInMemoryThenLocalStoreThenUndeliveredFallback() {
+    fun resolveResumeDataPrefersLocalStoreThenUndeliveredFallback() {
         val task = makeTask("t-resolve")
-        val inMemoryResume = ResumeData(task, "/tmp/mem.tmp", 100L, "\"etag-mem\"")
         val localStoreResume = ResumeData(task, "/tmp/local.tmp", 200L, "\"etag-local\"")
         val undeliveredResume = ResumeData(task, "/tmp/undelivered.tmp", 300L, "\"etag-undelivered\"")
 
@@ -90,37 +89,26 @@ class NotificationResumeTest {
             bdJson.encodeToString(undeliveredResume)
         )
 
-        // 1. In-memory present -> prefers in-memory
-        val fromMemory = NotificationReceiver.resolveResumeData(
-            task.taskId,
-            mapOf(task.taskId to inMemoryResume),
-            store
-        )
-        assertEquals(inMemoryResume, fromMemory)
-
-        // 2. In-memory empty (process killed) -> prefers LOCAL_RESUME_DATA without consuming RESUME_DATA
+        // 1. LOCAL_RESUME_DATA present -> prefers LOCAL_RESUME_DATA without consuming RESUME_DATA
         val fromLocalStore = NotificationReceiver.resolveResumeData(
             task.taskId,
-            emptyMap(),
             store
         )
         assertEquals(localStoreResume, fromLocalStore)
         assertTrue(store.contains(NativeStoreNamespaces.RESUME_DATA, task.taskId))
 
-        // 3. LOCAL_RESUME_DATA empty -> falls back to RESUME_DATA (e.g. upgraded from v9.7.1)
+        // 2. LOCAL_RESUME_DATA empty -> falls back to RESUME_DATA (e.g. upgraded from v9.7.1)
         store.deleteLocalResumeData(task.taskId)
         val fromUndelivered = NotificationReceiver.resolveResumeData(
             task.taskId,
-            emptyMap(),
             store
         )
         assertEquals(undeliveredResume, fromUndelivered)
 
-        // 4. Corrupt JSON in LOCAL_RESUME_DATA -> skips safely and falls back to RESUME_DATA, then null
+        // 3. Corrupt JSON in LOCAL_RESUME_DATA -> skips safely and falls back to RESUME_DATA, then null
         store.put(NativeStoreNamespaces.LOCAL_RESUME_DATA, task.taskId, "{corrupt json")
         val recoveredFromCorruptLocal = NotificationReceiver.resolveResumeData(
             task.taskId,
-            emptyMap(),
             store
         )
         assertEquals(undeliveredResume, recoveredFromCorruptLocal)
@@ -129,7 +117,6 @@ class NotificationResumeTest {
         assertNull(
             NotificationReceiver.resolveResumeData(
                 task.taskId,
-                emptyMap(),
                 store
             )
         )
@@ -147,7 +134,6 @@ class NotificationResumeTest {
             parsedTask = task,
             notificationConfigJsonString = sampleNotificationConfigJson,
             isTaskAlreadyActive = false,
-            inMemory = emptyMap(),
             store = store
         )
 
@@ -166,7 +152,6 @@ class NotificationResumeTest {
             parsedTask = task,
             notificationConfigJsonString = sampleNotificationConfigJson,
             isTaskAlreadyActive = true,
-            inMemory = emptyMap(),
             store = store
         )
 
@@ -184,7 +169,6 @@ class NotificationResumeTest {
             parsedTask = task,
             notificationConfigJsonString = sampleNotificationConfigJson,
             isTaskAlreadyActive = false,
-            inMemory = emptyMap(),
             store = store
         )
 
@@ -207,7 +191,6 @@ class NotificationResumeTest {
             parsedTask = task,
             notificationConfigJsonString = null,
             isTaskAlreadyActive = false,
-            inMemory = emptyMap(),
             store = store
         )
         assertEquals(NotificationReceiver.Companion.ResumeActionKind.cancelMissingTask, missingConfigPlan.kind)
@@ -220,7 +203,6 @@ class NotificationResumeTest {
             parsedTask = null,
             notificationConfigJsonString = sampleNotificationConfigJson,
             isTaskAlreadyActive = false,
-            inMemory = emptyMap(),
             store = store
         )
         assertEquals(NotificationReceiver.Companion.ResumeActionKind.cancelMissingTask, missingBothPlan.kind)

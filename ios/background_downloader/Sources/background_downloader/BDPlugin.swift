@@ -48,7 +48,6 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     static var suppressedUrlSessionTaskIdentifiers = Set<Int>() // skips completion & cleanup for superseded delayed URLSessionTasks
     static var tasksToReEnqueue = Set<Task>() // for when WiFi requirement changes
     static var notificationConfigJsonStrings = [String:String]() // by taskId
-    static var localResumeData = [String : String]() // locally stored to enable notification resume
     static var remainingBytesToDownload = [String : Int64]()  // keyed by taskId
     static var responseBodyData = [String: [Data]]() // list of Data objects received for this UploadTask id
     static var tasksWithModifications = [String : Task]() // [taskId : Task with suggested filename]
@@ -568,6 +567,8 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             os_log("Invalid url: %@", log: log, type: .info, task.url)
             return false
         }
+        NativeStore.shared.deleteLocalResumeData(taskId: task.taskId)
+        _ = NativeStore.shared.delete(namespace: .resumeData, key: task.taskId)
         var baseRequest = URLRequest(url: url)
         baseRequest.httpMethod = task.httpRequestMethod
         for (key, value) in task.headers {
@@ -583,17 +584,22 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         if requiresWiFi {
             baseRequest.allowsCellularAccess = false
         }
+        let success: Bool
         if isParallelDownloadTask(task: task) {
             // ParallelDownloadTask itself is not part of a urlSession, so handled separately
             baseRequest.httpMethod = "HEAD" // override
-            return await scheduleParallelDownload(task: task, taskDescription: taskDescription, baseRequest: baseRequest, resumeData: resumeDataAsBase64String)
+            success = await scheduleParallelDownload(task: task, taskDescription: taskDescription, baseRequest: baseRequest, resumeData: resumeDataAsBase64String)
         } else if isDownloadTask(task: task) || isDataTask(task: task)
         {
-            return await scheduleDownload(task: task, taskDescription: taskDescription, baseRequest: baseRequest, resumeData: resumeData, notificationConfigJsonString: notificationConfigJsonString, earliestBeginDate: earliestBeginDate, skipEnqueuedStatusUpdate: skipEnqueuedStatusUpdate)
+            success = await scheduleDownload(task: task, taskDescription: taskDescription, baseRequest: baseRequest, resumeData: resumeData, notificationConfigJsonString: notificationConfigJsonString, earliestBeginDate: earliestBeginDate, skipEnqueuedStatusUpdate: skipEnqueuedStatusUpdate)
         } else
         {
-            return await scheduleUpload(task: task, taskDescription: taskDescription, baseRequest: baseRequest, notificationConfigJsonString: notificationConfigJsonString, earliestBeginDate: earliestBeginDate, skipEnqueuedStatusUpdate: skipEnqueuedStatusUpdate)
+            success = await scheduleUpload(task: task, taskDescription: taskDescription, baseRequest: baseRequest, notificationConfigJsonString: notificationConfigJsonString, earliestBeginDate: earliestBeginDate, skipEnqueuedStatusUpdate: skipEnqueuedStatusUpdate)
         }
+        if !success && isResume && !resumeDataAsBase64String.isEmpty {
+            NativeStore.shared.putLocalResumeData(ResumeData(task: task, data: resumeDataAsBase64String))
+        }
+        return success
     }
     
     
@@ -807,6 +813,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     /// Returns the number of tasks canceled
     private func methodReset(call: FlutterMethodCall, result: @escaping FlutterResult) async {
         let group = call.arguments as! String
+        NativeStore.shared.deleteLocalResumeDataForGroup(group)
         var counter = NativeDependent.resetGroup(group)
         counter += await LogicalTaskManager.shared.reset(group: group)
         counter += await NativeRetry.resetGroup(group)
@@ -1137,9 +1144,14 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             return
         }
         if (taskStatusOrdinal == nil) {
+            NativeStore.shared.deleteLocalResumeData(taskId: task.taskId)
             UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [task.taskId])
         } else {
-            let notificationType = notificationTypeForTaskStatus(status: TaskStatus(rawValue: taskStatusOrdinal!)!)
+            let status = TaskStatus(rawValue: taskStatusOrdinal!)!
+            if isFinalState(status: status) {
+                NativeStore.shared.deleteLocalResumeData(taskId: task.taskId)
+            }
+            let notificationType = notificationTypeForTaskStatus(status: status)
             updateNotification(task: task, notificationType: notificationType, notificationConfig: notificationConfig)
         }
         result(nil)
@@ -1580,10 +1592,17 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                     )
                     break
                 }
-                var resumeDataAsBase64String = ""
-                BDPlugin.propertyLock.withLock {
-                    resumeDataAsBase64String = BDPlugin.localResumeData[task.taskId] ?? ""
+                UrlSessionDelegate.createUrlSession()
+                let isAlreadyActive = await UrlSessionDelegate.getUrlSessionTaskWithId(taskId: task.taskId) != nil
+                    || ParallelDownloader.getDownload(for: task.taskId) != nil
+                    || (await BDPlugin.currentHoldingQueue()?.isEnqueued(task.taskId) ?? false)
+                if isAlreadyActive {
+                    os_log("TaskId %@ is already active; ignoring duplicate resume", log: log, type: .info, task.taskId)
+                    break
                 }
+                let resumeDataAsBase64String = NativeStore.shared.getLocalResumeData(taskId: task.taskId)?.data
+                    ?? NativeStore.shared.getUndeliveredResumeData(taskId: task.taskId)?.data
+                    ?? ""
                 if resumeDataAsBase64String.isEmpty {
                     os_log("Resume data for taskId %@ no longer available: restarting", log: log, type: .info, task.taskId)
                 }

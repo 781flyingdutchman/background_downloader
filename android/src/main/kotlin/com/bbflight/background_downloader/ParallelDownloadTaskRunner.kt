@@ -149,10 +149,14 @@ class ParallelDownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) 
                         if (BDPlugin.pausedTaskIds.remove(task.taskId)) {
                             pauseAllChunkTasks()
                             val chunksSnapshot = stateMutex.withLock { chunks.toList() }
+                            val chunksJson = bdJson.encodeToString<List<Chunk>>(chunksSnapshot)
+                            NativeStore.getInstance(context.appContext).putLocalResumeData(
+                                ResumeData(task, chunksJson, -1L, null)
+                            )
                             postOnBackgroundChannel(
                                 "resumeData",
                                 task,
-                                bdJson.encodeToString<List<Chunk>>(chunksSnapshot)
+                                chunksJson
                             )
                             parallelTaskStatusUpdateCompleter.complete(TaskStatus.paused)
                             break

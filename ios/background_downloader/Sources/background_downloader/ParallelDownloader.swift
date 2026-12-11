@@ -557,7 +557,9 @@ public class ParallelDownloader: NSObject {
             os_log("Could not pause chunk tasks for taskId %@", log: log, type: .info, parentTask.taskId)
             return false
         }
-        if !postOnBackgroundChannel(method: "resumeData", task: parentTask, arg: String(data: chunksData, encoding: .utf8)!) {
+        let chunksJsonString = String(data: chunksData, encoding: .utf8)!
+        NativeStore.shared.putLocalResumeData(ResumeData(task: parentTask, data: chunksJsonString))
+        if !postOnBackgroundChannel(method: "resumeData", task: parentTask, arg: chunksJsonString) {
             os_log("Could not post resume data for taskId %@", log: log, type: .info, parentTask.taskId)
             // because we already paused the chunk tasks, cancel and fail cleanly
             cancelAllChunkTasks()

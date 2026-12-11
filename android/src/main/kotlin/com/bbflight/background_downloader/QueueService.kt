@@ -53,7 +53,6 @@ object QueueService {
                 val currentGen = taskGeneration[item.taskId]?.get() ?: 0L
                 if (currentGen == item.generation) {
                     BDPlugin.bgChannelByTaskId.remove(item.taskId)
-                    BDPlugin.localResumeData.remove(item.taskId)
                     BDPlugin.notificationConfigJsonStrings.remove(item.taskId)
                 }
             }
@@ -115,8 +114,8 @@ object QueueService {
         taskGeneration.getOrPut(taskId) { AtomicLong(0L) }.incrementAndGet()
 
     /**
-     * Remove this [taskId] from the [BDPlugin.bgChannelByTaskId] map and the
-     * [BDPlugin.localResumeData] map if not superseded by a newer run.
+     * Remove this [taskId] from [BDPlugin.bgChannelByTaskId] and
+     * [BDPlugin.notificationConfigJsonStrings] if not superseded by a newer run.
      */
     suspend fun cleanupTaskId(taskId: String) {
         val currentGen = taskGeneration[taskId]?.get() ?: 0L

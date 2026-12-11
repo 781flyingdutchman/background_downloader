@@ -14,6 +14,7 @@ enum NativeStoreNamespace: String {
     case statusUpdates = "status_updates"
     case progressUpdates = "progress_updates"
     case resumeData = "resume_data"
+    case localResumeData = "local_resume_data"
     case tempUploadFiles = "temp_upload_files"
     case logicalTasks = "logical_tasks"
     case retryTasks = "retry_tasks"
@@ -639,5 +640,78 @@ final class NativeStore {
     private func logError(_ db: OpaquePointer, context: String) {
         let msg = String(cString: sqlite3_errmsg(db))
         os_log("NativeStore error (%@): %@", log: log, type: .error, context, msg)
+    }
+}
+
+extension NativeStore {
+    func putLocalResumeData(_ resumeData: ResumeData) {
+        do {
+            let encoded = try JSONEncoder().encode(resumeData)
+            guard let payload = String(data: encoded, encoding: .utf8) else {
+                return
+            }
+            put(namespace: .localResumeData, key: resumeData.task.taskId, payload: payload)
+        } catch {
+            os_log(
+                "Failed to encode local resume data for taskId %@: %@",
+                log: log,
+                type: .error,
+                resumeData.task.taskId,
+                error.localizedDescription
+            )
+        }
+    }
+
+    private func decodeResumeData(_ raw: String, context: String, taskId: String) -> ResumeData? {
+        guard let data = raw.data(using: .utf8) else {
+            return nil
+        }
+        do {
+            return try JSONDecoder().decode(ResumeData.self, from: data)
+        } catch {
+            os_log(
+                "Skipping undecodable %@ for taskId %@: %@",
+                log: log,
+                type: .error,
+                context,
+                taskId,
+                error.localizedDescription
+            )
+            return nil
+        }
+    }
+
+    func getLocalResumeData(taskId: String) -> ResumeData? {
+        guard let raw = get(namespace: .localResumeData, key: taskId) else {
+            return nil
+        }
+        return decodeResumeData(raw, context: "local resume data", taskId: taskId)
+    }
+
+    func popLocalResumeData(taskId: String) -> ResumeData? {
+        guard let raw = pop(namespace: .localResumeData, key: taskId) else {
+            return nil
+        }
+        return decodeResumeData(raw, context: "local resume data", taskId: taskId)
+    }
+
+    func getUndeliveredResumeData(taskId: String) -> ResumeData? {
+        guard let raw = get(namespace: .resumeData, key: taskId) else {
+            return nil
+        }
+        return decodeResumeData(raw, context: "undelivered resume data", taskId: taskId)
+    }
+
+    func deleteLocalResumeData(taskId: String) {
+        _ = delete(namespace: .localResumeData, key: taskId)
+    }
+
+    func deleteLocalResumeDataForGroup(_ group: String) {
+        for (taskId, raw) in getAll(namespace: .localResumeData) {
+            if let resumeData = decodeResumeData(raw, context: "local resume data", taskId: taskId),
+               resumeData.task.group == group {
+                _ = delete(namespace: .localResumeData, key: taskId)
+            }
+        }
     }
 }

@@ -176,12 +176,19 @@ open class TaskRunner(
                 BDPlugin.tasksToReEnqueue.remove(task)
             ) {
                 if (status == TaskStatus.paused || status == TaskStatus.canceled || status == TaskStatus.failed) {
+                    val nativeStore = NativeStore.getInstance(context)
+                    val reEnqueueResumeData = if (status == TaskStatus.paused) {
+                        nativeStore.getLocalResumeData(task.taskId)
+                    } else {
+                        nativeStore.deleteLocalResumeData(task.taskId)
+                        null
+                    }
                     WiFi.reEnqueue(
                         EnqueueItem(
                             context,
                             task,
                             BDPlugin.notificationConfigJsonStrings[task.taskId],
-                            BDPlugin.localResumeData[task.taskId]
+                            reEnqueueResumeData
                         )
                     )
                 }
@@ -514,9 +521,8 @@ open class TaskRunner(
          * Attempts to post this to the Dart side via background channel. If that is not
          * successful, stores the resume data locally for later retrieval by the Dart side.
          *
-         * Also stores a copy in memory and persists it in [NativeStore]
-         * ([NativeStoreNamespaces.LOCAL_RESUME_DATA]), so notifications can resume a task
-         * even after process death.
+         * Also persists a copy in [NativeStore] ([NativeStoreNamespaces.LOCAL_RESUME_DATA]),
+         * so notifications can resume a task even after process death.
          */
         suspend fun processResumeData(
             resumeData: ResumeData,
@@ -529,7 +535,6 @@ open class TaskRunner(
                 }
                 return
             }
-            BDPlugin.localResumeData[resumeData.task.taskId] = resumeData
             if (context != null) {
                 NativeStore.getInstance(context).putLocalResumeData(resumeData)
             }

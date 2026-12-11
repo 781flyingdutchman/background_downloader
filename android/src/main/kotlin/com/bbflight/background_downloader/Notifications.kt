@@ -258,11 +258,9 @@ class NotificationReceiver : BroadcastReceiver() {
 
         internal fun resolveResumeData(
             taskId: String,
-            inMemory: Map<String, ResumeData>,
             store: KeyValueStore
         ): ResumeData? =
-            inMemory[taskId]
-                ?: store.getLocalResumeData(taskId)
+            store.getLocalResumeData(taskId)
                 ?: store.getUndeliveredResumeData(taskId)
 
         internal fun planResumeAction(
@@ -270,13 +268,12 @@ class NotificationReceiver : BroadcastReceiver() {
             parsedTask: Task?,
             notificationConfigJsonString: String?,
             isTaskAlreadyActive: Boolean,
-            inMemory: Map<String, ResumeData>,
             store: KeyValueStore
         ): ResumeActionPlan {
             if (isTaskAlreadyActive) {
                 return ResumeActionPlan(ResumeActionKind.ignoreAlreadyActive)
             }
-            val resumeData = resolveResumeData(taskId, inMemory, store)
+            val resumeData = resolveResumeData(taskId, store)
             return when {
                 resumeData != null && notificationConfigJsonString != null -> ResumeActionPlan(
                     ResumeActionKind.resumeWithData,
@@ -394,7 +391,6 @@ class NotificationReceiver : BroadcastReceiver() {
                         parsedTask = parsedTask,
                         notificationConfigJsonString = notificationConfigJsonString,
                         isTaskAlreadyActive = isTaskActiveOnPlatform(context, taskId),
-                        inMemory = BDPlugin.localResumeData,
                         store = NativeStore.getInstance(context)
                     )
                     when (plan.kind) {
