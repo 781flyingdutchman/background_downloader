@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:path/path.dart' as p;
 
@@ -27,8 +28,9 @@ enum HlsOutputMode {
   /// Concatenates the initialization section (if any) and all segments in
   /// playback order into a single file at the task's destination file path.
   ///
-  /// Encrypted streams (`#EXT-X-KEY` with `METHOD != NONE`) cannot be stitched
-  /// without decryption and will fail cleanly.
+  /// Encrypted streams (`#EXT-X-KEY` with `METHOD != NONE`), streams with
+  /// separate demuxed audio renditions, and subtitle renditions cannot be
+  /// stitched without muxing/decryption and will fail cleanly.
   stitchSegments,
 }
 
@@ -52,7 +54,8 @@ Future<bool> registerHlsLogicalTaskHandler({bool registerPlugins = false}) =>
 /// `hls` (`.m3u8`) protocol.
 extension type const HlsDownloadTask(LogicalTask task) implements LogicalTask {
   /// Creates an HLS (`.m3u8`) [LogicalTask] configured with [url],
-  /// [variantSelection], [maxConcurrentSegments], and [outputMode].
+  /// [variantSelection], [preferredAudioLanguage], [subtitleSelection],
+  /// [subtitleLanguages], [maxConcurrentSegments], and [outputMode].
   HlsDownloadTask.create({
     required String url,
     String? taskId,
@@ -73,6 +76,9 @@ extension type const HlsDownloadTask(LogicalTask task) implements LogicalTask {
     Duration? stallTimeout,
     HlsVariantSelection variantSelection = HlsVariantSelection.highestBandwidth,
     int? targetBandwidth,
+    String? preferredAudioLanguage,
+    HlsSubtitleSelection? subtitleSelection,
+    List<String>? subtitleLanguages,
     int maxConcurrentSegments = 4,
     HlsOutputMode outputMode = HlsOutputMode.localPlaylist,
     int subTaskRetries = 2,
@@ -99,6 +105,17 @@ extension type const HlsDownloadTask(LogicalTask task) implements LogicalTask {
          protocolData: {
            'variantSelection': variantSelection.name,
            'targetBandwidth': ?targetBandwidth,
+           'preferredAudioLanguage': ?preferredAudioLanguage,
+           'subtitleSelection':
+               (subtitleSelection ??
+                       (subtitleLanguages != null &&
+                               subtitleLanguages.isNotEmpty
+                           ? HlsSubtitleSelection.selectedLanguages
+                           : outputMode == HlsOutputMode.stitchSegments
+                           ? HlsSubtitleSelection.none
+                           : HlsSubtitleSelection.defaultOnly))
+                   .name,
+           'subtitleLanguages': ?subtitleLanguages,
            'maxConcurrentSegments': maxConcurrentSegments.clamp(1, 16),
            'outputMode': outputMode.name,
            'subTaskRetries': subTaskRetries,
@@ -108,14 +125,15 @@ extension type const HlsDownloadTask(LogicalTask task) implements LogicalTask {
 }
 
 /// Pure-Dart [LogicalTaskHandler] that downloads VOD `.m3u8` HLS streams
-/// (master or media playlists), including `#EXT-X-KEY`, `#EXT-X-MAP`, and
-/// `#EXT-X-BYTERANGE` segments using duration-weighted progress and a
-/// sliding concurrency window.
+/// (master or media playlists), including demuxed `#EXT-X-MEDIA` audio and
+/// subtitle renditions, `#EXT-X-KEY`, `#EXT-X-MAP`, and `#EXT-X-BYTERANGE`
+/// segments using weighted progress and a sliding concurrency window.
 final class HlsLogicalTaskHandler extends LogicalTaskHandler {
   static const _phaseManifest = 'manifest';
-  static const _phaseMediaPlaylist = 'mediaPlaylist';
+  static const _phaseMediaPlaylists = 'mediaPlaylists';
   static const _phaseAssets = 'assets';
   static const _manifestWeight = 0.03;
+  static const _mediaPlaylistsTotalWeight = 0.03;
 
   @override
   Future<LogicalTaskResponse> onStart(LogicalTaskContext context) async {
@@ -154,9 +172,10 @@ final class HlsLogicalTaskHandler extends LogicalTaskHandler {
     final phase = context.state['phase'] as String?;
     return switch (update.status) {
       .complete => switch (phase) {
-        _phaseManifest || _phaseMediaPlaylist => _handlePlaylistDownloaded(
+        _phaseManifest => _handleInitialManifestDownloaded(context),
+        _phaseMediaPlaylists => _handleMediaPlaylistSubTaskComplete(
           context,
-          isInitialManifest: phase == _phaseManifest,
+          update.task.taskId,
         ),
         _phaseAssets => _handleAssetDownloaded(context, update.task.taskId),
         _ => LogicalTaskResponse.fail(
@@ -182,12 +201,31 @@ final class HlsLogicalTaskHandler extends LogicalTaskHandler {
   @override
   Future<LogicalTaskResponse> onResume(LogicalTaskContext context) async {
     final phase = context.state['phase'] as String?;
+    if (phase == _phaseMediaPlaylists) {
+      await _reconcileCompletedMediaPlaylistsOnDisk(context);
+      if (_allMediaPlaylistsComplete(context)) {
+        final next = await _handleAllMediaPlaylistsDownloaded(context);
+        return next.status == null && next.statusUpdate == null
+            ? LogicalTaskResponse(
+                tasksToEnqueue: next.tasksToEnqueue,
+                cancelAllSubTasks: next.cancelAllSubTasks,
+                status: TaskStatus.running,
+              )
+            : next;
+      }
+      final toEnqueue = _fillMediaPlaylistWindow(context);
+      return LogicalTaskResponse(
+        resumeAllSubTasks: true,
+        tasksToEnqueue: toEnqueue.isEmpty ? null : toEnqueue,
+        status: TaskStatus.running,
+      );
+    }
     if (phase == _phaseAssets) {
       await _reconcileCompletedFilesOnDisk(context);
-      final toEnqueue = _fillSlidingWindow(context);
       if (_allAssetsComplete(context)) {
         return _finalizeHlsOutput(context);
       }
+      final toEnqueue = _fillSlidingWindow(context);
       return LogicalTaskResponse(
         resumeAllSubTasks: true,
         tasksToEnqueue: toEnqueue.isEmpty ? null : toEnqueue,
@@ -207,16 +245,13 @@ final class HlsLogicalTaskHandler extends LogicalTaskHandler {
         status: TaskStatus.canceled,
       );
 
-  Future<LogicalTaskResponse> _handlePlaylistDownloaded(
-    LogicalTaskContext context, {
-    required bool isInitialManifest,
-  }) async {
-    final localName = isInitialManifest
-        ? (context.state['manifestLocalName'] as String? ?? 'initial.m3u8')
-        : (context.state['mediaPlaylistLocalName'] as String? ?? 'media.m3u8');
-    final playlistUrl = isInitialManifest
-        ? (context.state['manifestUrl'] as String? ?? context.task.url)
-        : (context.state['mediaPlaylistUrl'] as String? ?? context.task.url);
+  Future<LogicalTaskResponse> _handleInitialManifestDownloaded(
+    LogicalTaskContext context,
+  ) async {
+    final localName =
+        context.state['manifestLocalName'] as String? ?? 'initial.m3u8';
+    final playlistUrl =
+        context.state['manifestUrl'] as String? ?? context.task.url;
 
     final file = File(p.join(context.workingDirectory.path, localName));
     if (!await file.exists()) {
@@ -237,12 +272,8 @@ final class HlsLogicalTaskHandler extends LogicalTaskHandler {
     }
 
     return switch (parsed) {
-      M3u8MasterPlaylist() => _handleMasterPlaylist(
-        context,
-        parsed,
-        isInitialManifest: isInitialManifest,
-      ),
-      M3u8MediaPlaylist() => _handleMediaPlaylist(
+      M3u8MasterPlaylist() => _handleMasterPlaylist(context, parsed),
+      M3u8MediaPlaylist() => _handleDirectMediaPlaylist(
         context,
         parsed,
         localName: localName,
@@ -251,23 +282,16 @@ final class HlsLogicalTaskHandler extends LogicalTaskHandler {
     };
   }
 
-  LogicalTaskResponse _handleMasterPlaylist(
+  Future<LogicalTaskResponse> _handleMasterPlaylist(
     LogicalTaskContext context,
-    M3u8MasterPlaylist parsed, {
-    required bool isInitialManifest,
-  }) {
-    if (!isInitialManifest) {
-      return LogicalTaskResponse.fail(
-        context.task,
-        TaskException('Nested master HLS playlists are not supported'),
-      );
-    }
+    M3u8MasterPlaylist parsed,
+  ) async {
     final variantSelection = _readVariantSelection(context.task);
     final targetBandwidth =
         (context.task.protocolData['targetBandwidth'] as num?)?.toInt();
-    final HlsVariant chosen;
+    final HlsVariant chosenVariant;
     try {
-      chosen = M3u8Parser.selectVariant(
+      chosenVariant = M3u8Parser.selectVariant(
         parsed,
         selection: variantSelection,
         targetBandwidth: targetBandwidth,
@@ -275,68 +299,272 @@ final class HlsLogicalTaskHandler extends LogicalTaskHandler {
     } on FormatException catch (e) {
       return LogicalTaskResponse.fail(context.task, TaskException(e.message));
     }
-    final variantTask = _buildWorkDownloadTask(
-      context: context,
-      subIdSuffix: 'variant',
-      url: chosen.uri.toString(),
-      filename: 'media.m3u8',
+
+    final preferredAudioLanguage =
+        context.task.protocolData['preferredAudioLanguage'] as String?;
+    final chosenAudio = M3u8Parser.selectAudioRendition(
+      parsed,
+      chosenVariant,
+      preferredLanguage: preferredAudioLanguage,
     );
+    final hasSeparateAudio =
+        chosenAudio != null &&
+        chosenAudio.uri != null &&
+        chosenAudio.uri != chosenVariant.uri;
+
+    final effectiveAudioLang =
+        chosenAudio?.language ??
+        chosenAudio?.assocLanguage ??
+        preferredAudioLanguage;
+    final chosenSubtitles = M3u8Parser.selectSubtitleRenditions(
+      parsed,
+      chosenVariant,
+      selection: _readSubtitleSelection(context.task),
+      languages: _readSubtitleLanguages(context.task),
+      preferredAudioLanguage: effectiveAudioLang,
+    );
+    final closedCaptions = M3u8Parser.selectClosedCaptionsRenditions(
+      parsed,
+      chosenVariant,
+    );
+
+    final outputMode = _readOutputMode(context.task);
+    if (outputMode == HlsOutputMode.stitchSegments) {
+      if (hasSeparateAudio) {
+        return LogicalTaskResponse.fail(
+          context.task,
+          TaskException(
+            'HLS streams with separate audio renditions cannot be concatenated '
+            'into a single file; use HlsOutputMode.localPlaylist',
+          ),
+        );
+      }
+      if (chosenSubtitles.isNotEmpty) {
+        return LogicalTaskResponse.fail(
+          context.task,
+          TaskException(
+            'HLS subtitle renditions cannot be concatenated into a single '
+            'file; use HlsOutputMode.localPlaylist or '
+            'HlsSubtitleSelection.none',
+          ),
+        );
+      }
+    }
+
+    final playlists = <Map<String, dynamic>>[
+      {
+        'id': 'video',
+        'kind': 'video',
+        'url': chosenVariant.uri.toString(),
+        'workName': 'video.m3u8',
+        'destSuffix': '_video.m3u8',
+        'assetWorkPrefix': '',
+        'assetDestPrefix': '',
+      },
+      if (hasSeparateAudio)
+        {
+          'id': 'audio',
+          'kind': 'audio',
+          'url': chosenAudio.uri!.toString(),
+          'workName': 'audio.m3u8',
+          'destSuffix': '_audio.m3u8',
+          'assetWorkPrefix': 'audio_',
+          'assetDestPrefix': '_audio',
+        },
+      for (var k = 0; k < chosenSubtitles.length; k++)
+        {
+          'id': 'sub_$k',
+          'kind': 'subtitle',
+          'url': chosenSubtitles[k].uri!.toString(),
+          'workName': 'sub_$k.m3u8',
+          'destSuffix': '_sub_$k.m3u8',
+          'assetWorkPrefix': 'sub_${k}_',
+          'assetDestPrefix': '_sub_$k',
+        },
+    ];
+
     context.state
-      ..['phase'] = _phaseMediaPlaylist
-      ..['mediaPlaylistUrl'] = chosen.uri.toString()
-      ..['mediaPlaylistLocalName'] = 'media.m3u8';
+      ..['phase'] = _phaseMediaPlaylists
+      ..['isMaster'] = true
+      ..['selectedVariantIndex'] = parsed.variants.indexOf(chosenVariant)
+      ..['selectedAudioRenditionIndex'] = hasSeparateAudio
+          ? parsed.mediaRenditions.indexOf(chosenAudio)
+          : null
+      ..['selectedSubtitleRenditionIndices'] = [
+        for (final s in chosenSubtitles) parsed.mediaRenditions.indexOf(s),
+      ]
+      ..['hasClosedCaptions'] = closedCaptions.isNotEmpty
+      ..['playlists'] = playlists
+      ..['playlistInFlight'] = <String, int>{}
+      ..['completedPlaylistIndices'] = <int>[];
+
+    await _reconcileCompletedMediaPlaylistsOnDisk(context);
+    if (_allMediaPlaylistsComplete(context)) {
+      return _handleAllMediaPlaylistsDownloaded(context);
+    }
+    final toEnqueue = _fillMediaPlaylistWindow(context);
     return LogicalTaskResponse(
-      tasksToEnqueue: [
-        LogicalSubTaskRequest(variantTask, progressWeight: _manifestWeight),
-      ],
+      tasksToEnqueue: toEnqueue.isEmpty ? null : toEnqueue,
     );
   }
 
-  Future<LogicalTaskResponse> _handleMediaPlaylist(
+  Future<LogicalTaskResponse> _handleDirectMediaPlaylist(
     LogicalTaskContext context,
     M3u8MediaPlaylist parsed, {
     required String localName,
     required String playlistUrl,
   }) async {
-    final allowLive =
-        context.task.protocolData['allowLivePlaylist'] as bool? ?? false;
+    final descriptor = <String, dynamic>{
+      'id': 'video',
+      'kind': 'video',
+      'url': playlistUrl,
+      'workName': localName,
+      'destSuffix': '',
+      'assetWorkPrefix': '',
+      'assetDestPrefix': '',
+    };
+    final validationError = _validateMediaPlaylist(
+      context.task,
+      parsed,
+      kind: 'video',
+    );
+    if (validationError != null) {
+      return validationError;
+    }
+
+    context.state
+      ..['isMaster'] = false
+      ..['hasClosedCaptions'] = false
+      ..['playlists'] = [descriptor];
+
+    return _startAssetPhase(context, [(descriptor, parsed)]);
+  }
+
+  Future<LogicalTaskResponse> _handleMediaPlaylistSubTaskComplete(
+    LogicalTaskContext context,
+    String subTaskId,
+  ) async {
+    final inFlight = _readIntMap(context, 'playlistInFlight');
+    final completedIndex = inFlight.remove(subTaskId);
+    context.state['playlistInFlight'] = inFlight;
+
+    if (completedIndex != null) {
+      final completed = _readIntList(context, 'completedPlaylistIndices');
+      if (!completed.contains(completedIndex)) {
+        completed.add(completedIndex);
+        context.state['completedPlaylistIndices'] = completed;
+      }
+    }
+
+    if (_allMediaPlaylistsComplete(context)) {
+      return _handleAllMediaPlaylistsDownloaded(context);
+    }
+
+    final toEnqueue = _fillMediaPlaylistWindow(context);
+    return LogicalTaskResponse(
+      tasksToEnqueue: toEnqueue.isEmpty ? null : toEnqueue,
+    );
+  }
+
+  Future<LogicalTaskResponse> _handleAllMediaPlaylistsDownloaded(
+    LogicalTaskContext context,
+  ) async {
+    final playlists = _readPlaylists(context);
+    final workDir = context.workingDirectory.path;
+    final parsedPlaylists =
+        <(Map<String, dynamic> descriptor, M3u8MediaPlaylist playlist)>[];
+
+    for (final pl in playlists) {
+      final workName = pl['workName'] as String;
+      final plUrl = pl['url'] as String;
+      final kind = pl['kind'] as String;
+      final file = File(p.join(workDir, workName));
+      if (!await file.exists()) {
+        return LogicalTaskResponse.fail(
+          context.task,
+          TaskFileSystemException(
+            'Downloaded playlist file missing: $workName',
+          ),
+        );
+      }
+      final content = await file.readAsString();
+      final M3u8Playlist parsed;
+      try {
+        parsed = M3u8Parser.parse(content, Uri.parse(plUrl));
+      } on FormatException catch (e) {
+        return LogicalTaskResponse.fail(
+          context.task,
+          TaskException('Failed to parse M3U8 playlist: ${e.message}'),
+        );
+      }
+      if (parsed is M3u8MasterPlaylist) {
+        return LogicalTaskResponse.fail(
+          context.task,
+          TaskException('Nested master HLS playlists are not supported'),
+        );
+      }
+      final media = parsed as M3u8MediaPlaylist;
+      final validationError = _validateMediaPlaylist(
+        context.task,
+        media,
+        kind: kind,
+      );
+      if (validationError != null) {
+        return validationError;
+      }
+      parsedPlaylists.add((pl, media));
+    }
+
+    return _startAssetPhase(context, parsedPlaylists);
+  }
+
+  LogicalTaskResponse? _validateMediaPlaylist(
+    LogicalTask task,
+    M3u8MediaPlaylist parsed, {
+    required String kind,
+  }) {
+    final allowLive = task.protocolData['allowLivePlaylist'] as bool? ?? false;
     if (!parsed.isVod && !allowLive) {
       return LogicalTaskResponse.fail(
-        context.task,
+        task,
         TaskException(
           'Live HLS playlists without #EXT-X-ENDLIST are not supported',
         ),
       );
     }
-    if (parsed.segments.isEmpty) {
+    if (parsed.segments.isEmpty && kind != 'subtitle') {
       return LogicalTaskResponse.fail(
-        context.task,
+        task,
         TaskException('HLS playlist contains no segments'),
       );
     }
-    final outputMode = _readOutputMode(context.task);
+    final outputMode = _readOutputMode(task);
     if (outputMode == HlsOutputMode.stitchSegments &&
         parsed.segments.any(
           (s) => s.key != null && s.key!.method.toUpperCase() != 'NONE',
         )) {
       return LogicalTaskResponse.fail(
-        context.task,
+        task,
         TaskException(
           'Encrypted HLS streams cannot be concatenated without decryption; '
           'use HlsOutputMode.localPlaylist',
         ),
       );
     }
+    return null;
+  }
 
-    final assets = _buildAssetList(parsed);
+  Future<LogicalTaskResponse> _startAssetPhase(
+    LogicalTaskContext context,
+    List<(Map<String, dynamic> descriptor, M3u8MediaPlaylist playlist)>
+    parsedPlaylists,
+  ) async {
+    final assets = _buildMultiPlaylistAssetList(parsedPlaylists);
     context.state
       ..['phase'] = _phaseAssets
-      ..['mediaPlaylistUrl'] = playlistUrl
-      ..['mediaPlaylistLocalName'] = localName
       ..['assets'] = assets
       ..['inFlight'] = <String, int>{}
-      ..['completedIndices'] = <int>[]
-      ..['nextPendingIndex'] = 0;
+      ..['completedIndices'] = <int>[];
 
     await _reconcileCompletedFilesOnDisk(context);
     if (_allAssetsComplete(context)) {
@@ -352,12 +580,12 @@ final class HlsLogicalTaskHandler extends LogicalTaskHandler {
     LogicalTaskContext context,
     String subTaskId,
   ) async {
-    final inFlight = _readInFlight(context);
+    final inFlight = _readIntMap(context, 'inFlight');
     final completedIndex = inFlight.remove(subTaskId);
     context.state['inFlight'] = inFlight;
 
     if (completedIndex != null) {
-      final completed = _readCompletedIndices(context);
+      final completed = _readIntList(context, 'completedIndices');
       if (!completed.contains(completedIndex)) {
         completed.add(completedIndex);
         context.state['completedIndices'] = completed;
@@ -389,106 +617,182 @@ final class HlsLogicalTaskHandler extends LogicalTaskHandler {
     );
   }
 
-  List<Map<String, dynamic>> _buildAssetList(M3u8MediaPlaylist playlist) {
-    final keyWorkNames = <String, String>{};
-    final mapWorkNames = <String, String>{};
+  List<Map<String, dynamic>> _buildMultiPlaylistAssetList(
+    List<(Map<String, dynamic> descriptor, M3u8MediaPlaylist playlist)>
+    parsedPlaylists,
+  ) {
     final items = <Map<String, dynamic>>[];
 
-    for (final seg in playlist.segments) {
-      final key = seg.key;
-      if (key != null &&
-          key.uri != null &&
-          key.method.toUpperCase() != 'NONE') {
-        final keyUri = key.uri!.toString();
-        if (!keyWorkNames.containsKey(keyUri)) {
-          final name = 'key_${keyWorkNames.length}.bin';
-          keyWorkNames[keyUri] = name;
-          items.add({
-            'kind': 'key',
-            'url': keyUri,
-            'workName': name,
-            'destSuffix': '_key_${keyWorkNames.length - 1}.bin',
-            'duration': 0.0,
-          });
-        }
-      }
-      final initMap = seg.initMap;
-      if (initMap != null) {
-        final mapUri = initMap.uri.toString();
-        if (!mapWorkNames.containsKey(mapUri)) {
-          final ext = _safeExtension(initMap.uri.path, '.mp4');
-          final name = 'init_${mapWorkNames.length}$ext';
-          mapWorkNames[mapUri] = name;
-          items.add({
-            'kind': 'map',
-            'url': mapUri,
-            'workName': name,
-            'destSuffix': '_init_${mapWorkNames.length - 1}$ext',
-            'duration': 0.0,
-            if (initMap.byteRange != null)
-              'rangeHeader': initMap.byteRange!.toRangeHeader(
-                initMap.byteRange!.resolveStart(0),
-              ),
-          });
-        }
-      }
-    }
+    for (final (pl, playlist) in parsedPlaylists) {
+      final plId = pl['id'] as String;
+      final plKind = pl['kind'] as String;
+      final workPrefix = pl['assetWorkPrefix'] as String? ?? '';
+      final destPrefix = pl['assetDestPrefix'] as String? ?? '';
 
-    var segOrdinal = 0;
-    for (final seg in playlist.segments) {
-      final ext = _safeExtension(seg.uri.path, '.ts');
-      final padded = segOrdinal.toString().padLeft(5, '0');
-      items.add({
-        'kind': 'segment',
-        'segmentIndex': segOrdinal,
-        'url': seg.uri.toString(),
-        'workName': 'seg_$padded$ext',
-        'destSuffix': '_seg_$padded$ext',
-        'duration': seg.duration,
-        if (seg.byteRange != null)
-          'rangeHeader': seg.byteRange!.toRangeHeader(
-            seg.byteRange!.resolveStart(0),
-          ),
-      });
-      segOrdinal++;
+      final keyWorkNames = <String, String>{};
+      final mapWorkNames = <String, String>{};
+
+      for (final seg in playlist.segments) {
+        final key = seg.key;
+        if (key != null &&
+            key.uri != null &&
+            key.method.toUpperCase() != 'NONE') {
+          final keyUri = key.uri!.toString();
+          if (!keyWorkNames.containsKey(keyUri)) {
+            final idx = keyWorkNames.length;
+            final name = '${workPrefix}key_$idx.bin';
+            keyWorkNames[keyUri] = name;
+            items.add({
+              'playlistId': plId,
+              'playlistKind': plKind,
+              'kind': 'key',
+              'url': keyUri,
+              'workName': name,
+              'destSuffix': '${destPrefix}_key_$idx.bin',
+              'duration': 0.0,
+            });
+          }
+        }
+        final initMap = seg.initMap;
+        if (initMap != null) {
+          final mapUri = initMap.uri.toString();
+          if (!mapWorkNames.containsKey(mapUri)) {
+            final idx = mapWorkNames.length;
+            final ext = _safeExtension(initMap.uri.path, '.mp4');
+            final name = '${workPrefix}init_$idx$ext';
+            mapWorkNames[mapUri] = name;
+            items.add({
+              'playlistId': plId,
+              'playlistKind': plKind,
+              'kind': 'map',
+              'url': mapUri,
+              'workName': name,
+              'destSuffix': '${destPrefix}_init_$idx$ext',
+              'duration': 0.0,
+              if (initMap.byteRange != null)
+                'rangeHeader': initMap.byteRange!.toRangeHeader(
+                  initMap.byteRange!.resolveStart(0),
+                ),
+            });
+          }
+        }
+      }
+
+      final fallbackExt = switch (plKind) {
+        'audio' => '.aac',
+        'subtitle' => '.vtt',
+        _ => '.ts',
+      };
+      var segOrdinal = 0;
+      for (final seg in playlist.segments) {
+        final ext = _safeExtension(seg.uri.path, fallbackExt);
+        final padded = segOrdinal.toString().padLeft(5, '0');
+        items.add({
+          'playlistId': plId,
+          'playlistKind': plKind,
+          'kind': 'segment',
+          'segmentIndex': segOrdinal,
+          'url': seg.uri.toString(),
+          'workName': '${workPrefix}seg_$padded$ext',
+          'destSuffix': '${destPrefix}_seg_$padded$ext',
+          'duration': seg.duration,
+          if (seg.byteRange != null)
+            'rangeHeader': seg.byteRange!.toRangeHeader(
+              seg.byteRange!.resolveStart(0),
+            ),
+        });
+        segOrdinal++;
+      }
     }
 
     // Assign progress weights summing to <= 0.90 (after manifest weights) so
-    // weighted progress smoothly approaches ~0.95 before reaching 1.0 on finish.
+    // weighted progress smoothly approaches ~0.96 before reaching 1.0 on finish.
     const availableWeight = 0.90;
-    final nonSegCount = items.where((e) => e['kind'] != 'segment').length;
-    const auxWeightEach = 0.005;
-    final totalAuxWeight = (nonSegCount * auxWeightEach).clamp(0.0, 0.15);
-    final segBudget = availableWeight - totalAuxWeight;
-    final totalDuration = items
-        .where((e) => e['kind'] == 'segment')
-        .fold<double>(
-          0.0,
-          (sum, e) => sum + ((e['duration'] as num).toDouble()),
-        );
-    final segCount = items.length - nonSegCount;
+    final auxItems = <Map<String, dynamic>>[];
+    final subtitleSegs = <Map<String, dynamic>>[];
+    final audioSegs = <Map<String, dynamic>>[];
+    final videoSegs = <Map<String, dynamic>>[];
 
     for (final item in items) {
-      final double weight;
       if (item['kind'] != 'segment') {
-        weight = nonSegCount == 0 ? 0.0 : totalAuxWeight / nonSegCount;
-      } else if (totalDuration > 0) {
-        weight =
-            segBudget * ((item['duration'] as num).toDouble() / totalDuration);
+        auxItems.add(item);
       } else {
-        weight = segBudget / segCount;
+        switch (item['playlistKind']) {
+          case 'subtitle':
+            subtitleSegs.add(item);
+          case 'audio':
+            audioSegs.add(item);
+          default:
+            videoSegs.add(item);
+        }
       }
-      item['weight'] = weight;
     }
 
+    const auxWeightEach = 0.005;
+    final totalAuxWeight = (auxItems.length * auxWeightEach).clamp(0.0, 0.10);
+    final auxWeight = auxItems.isEmpty ? 0.0 : totalAuxWeight / auxItems.length;
+    for (final item in auxItems) {
+      item['weight'] = auxWeight;
+    }
+
+    final subtitleBudget = subtitleSegs.isEmpty
+        ? 0.0
+        : math.min(0.05, subtitleSegs.length * 0.002);
+    final remaining = availableWeight - totalAuxWeight - subtitleBudget;
+    final audioBudget = audioSegs.isEmpty
+        ? 0.0
+        : (videoSegs.isEmpty ? remaining : remaining * 0.15);
+    final videoBudget = videoSegs.isEmpty ? 0.0 : remaining - audioBudget;
+
+    void assignSegmentWeights(List<Map<String, dynamic>> segs, double budget) {
+      if (segs.isEmpty) {
+        return;
+      }
+      final totalDur = segs.fold<double>(
+        0.0,
+        (sum, e) => sum + ((e['duration'] as num).toDouble()),
+      );
+      for (final seg in segs) {
+        seg['weight'] = totalDur > 0
+            ? budget * ((seg['duration'] as num).toDouble() / totalDur)
+            : budget / segs.length;
+      }
+    }
+
+    assignSegmentWeights(subtitleSegs, subtitleBudget);
+    assignSegmentWeights(audioSegs, audioBudget);
+    assignSegmentWeights(videoSegs, videoBudget);
+
     return items;
+  }
+
+  Future<void> _reconcileCompletedMediaPlaylistsOnDisk(
+    LogicalTaskContext context,
+  ) async {
+    final playlists = _readPlaylists(context);
+    final completed = _readIntList(context, 'completedPlaylistIndices').toSet();
+    final workDir = context.workingDirectory.path;
+    for (var i = 0; i < playlists.length; i++) {
+      if (completed.contains(i)) {
+        continue;
+      }
+      final workName = playlists[i]['workName'] as String;
+      final file = File(p.join(workDir, workName));
+      if (await file.exists() && await file.length() > 0) {
+        completed.add(i);
+      }
+    }
+    final inFlight = _readIntMap(context, 'playlistInFlight')
+      ..removeWhere((_, idx) => completed.contains(idx));
+    context.state['playlistInFlight'] = inFlight;
+    context.state['completedPlaylistIndices'] = completed.toList()..sort();
   }
 
   Future<void> _reconcileCompletedFilesOnDisk(
     LogicalTaskContext context,
   ) async {
     final assets = _readAssets(context);
-    final completed = _readCompletedIndices(context).toSet();
+    final completed = _readIntList(context, 'completedIndices').toSet();
     final workDir = context.workingDirectory.path;
     for (var i = 0; i < assets.length; i++) {
       if (completed.contains(i)) {
@@ -500,18 +804,54 @@ final class HlsLogicalTaskHandler extends LogicalTaskHandler {
         completed.add(i);
       }
     }
+    final inFlight = _readIntMap(context, 'inFlight')
+      ..removeWhere((_, idx) => completed.contains(idx));
+    context.state['inFlight'] = inFlight;
     context.state['completedIndices'] = completed.toList()..sort();
+  }
+
+  List<LogicalSubTaskRequest> _fillMediaPlaylistWindow(
+    LogicalTaskContext context,
+  ) {
+    final playlists = _readPlaylists(context);
+    final inFlight = _readIntMap(context, 'playlistInFlight');
+    final completed = _readIntList(context, 'completedPlaylistIndices').toSet();
+    final inFlightIndices = inFlight.values.toSet();
+    final limit = _readMaxConcurrent(context.task);
+    final weight = playlists.isEmpty
+        ? 0.0
+        : _mediaPlaylistsTotalWeight / playlists.length;
+
+    final requests = <LogicalSubTaskRequest>[];
+    for (var i = 0; i < playlists.length; i++) {
+      if (inFlight.length >= limit) {
+        break;
+      }
+      if (completed.contains(i) || inFlightIndices.contains(i)) {
+        continue;
+      }
+      final pl = playlists[i];
+      final subTask = _buildWorkDownloadTask(
+        context: context,
+        subIdSuffix: 'playlist_$i',
+        url: pl['url'] as String,
+        filename: pl['workName'] as String,
+      );
+      inFlight[subTask.taskId] = i;
+      inFlightIndices.add(i);
+      requests.add(LogicalSubTaskRequest(subTask, progressWeight: weight));
+    }
+
+    context.state['playlistInFlight'] = inFlight;
+    return requests;
   }
 
   List<LogicalSubTaskRequest> _fillSlidingWindow(LogicalTaskContext context) {
     final assets = _readAssets(context);
-    final inFlight = _readInFlight(context);
-    final completed = _readCompletedIndices(context).toSet();
+    final inFlight = _readIntMap(context, 'inFlight');
+    final completed = _readIntList(context, 'completedIndices').toSet();
     final inFlightIndices = inFlight.values.toSet();
-    final maxConcurrent =
-        (context.task.protocolData['maxConcurrentSegments'] as num?)?.toInt() ??
-        4;
-    final limit = maxConcurrent.clamp(1, 16);
+    final limit = _readMaxConcurrent(context.task);
 
     final requests = <LogicalSubTaskRequest>[];
     for (var i = 0; i < assets.length; i++) {
@@ -600,19 +940,20 @@ final class HlsLogicalTaskHandler extends LogicalTaskHandler {
     String workDir,
     File destFile,
   ) async {
-    final playlistLocalName =
-        context.state['mediaPlaylistLocalName'] as String? ?? 'initial.m3u8';
-    final playlistUrl =
-        context.state['mediaPlaylistUrl'] as String? ?? context.task.url;
-    final rawPlaylist = await File(p.join(workDir, playlistLocalName))
-        .readAsString();
+    final isMaster = context.state['isMaster'] as bool? ?? false;
+    final hasClosedCaptions =
+        context.state['hasClosedCaptions'] as bool? ?? false;
+    final playlists = _readPlaylists(context);
+    final needsMasterOutput =
+        isMaster && (playlists.length > 1 || hasClosedCaptions);
 
     final destStem = p.basenameWithoutExtension(context.task.filename);
-    final keyUriMap = <String, String>{};
-    final mapUriMap = <String, String>{};
-    final segmentLocalUris = <String>[];
+    final keyUriMapByPlaylist = <String, Map<String, String>>{};
+    final mapUriMapByPlaylist = <String, Map<String, String>>{};
+    final segmentLocalUrisByPlaylist = <String, List<String>>{};
 
     for (final asset in assets) {
+      final playlistId = asset['playlistId'] as String? ?? 'video';
       final kind = asset['kind'] as String;
       final workName = asset['workName'] as String;
       final destFilename = '$destStem${asset['destSuffix']}';
@@ -622,27 +963,130 @@ final class HlsLogicalTaskHandler extends LogicalTaskHandler {
 
       switch (kind) {
         case 'key':
-          keyUriMap[asset['url'] as String] = destFilename;
+          keyUriMapByPlaylist.putIfAbsent(
+            playlistId,
+            () => <String, String>{},
+          )[asset['url'] as String] = destFilename;
         case 'map':
-          mapUriMap[asset['url'] as String] = destFilename;
+          mapUriMapByPlaylist.putIfAbsent(
+            playlistId,
+            () => <String, String>{},
+          )[asset['url'] as String] = destFilename;
         case 'segment':
-          segmentLocalUris.add(destFilename);
+          segmentLocalUrisByPlaylist
+              .putIfAbsent(playlistId, () => <String>[])
+              .add(destFilename);
       }
     }
 
-    final rewritten = M3u8Parser.rewriteMediaPlaylist(
-      rawPlaylist,
-      Uri.parse(playlistUrl),
-      segmentLocalUris: segmentLocalUris,
-      keyUriMap: keyUriMap,
-      mapUriMap: mapUriMap,
-    );
-    final tempManifest = File('${destFile.path}.part');
-    await tempManifest.writeAsString(rewritten, flush: true);
-    if (await destFile.exists()) {
-      await destFile.delete();
+    if (!needsMasterOutput) {
+      final pl = playlists.first;
+      final plId = pl['id'] as String;
+      final plLocalName = pl['workName'] as String;
+      final plUrl = pl['url'] as String;
+      final rawPlaylist = await File(p.join(workDir, plLocalName))
+          .readAsString();
+      final rewritten = M3u8Parser.rewriteMediaPlaylist(
+        rawPlaylist,
+        Uri.parse(plUrl),
+        segmentLocalUris: segmentLocalUrisByPlaylist[plId] ?? const [],
+        keyUriMap: keyUriMapByPlaylist[plId] ?? const {},
+        mapUriMap: mapUriMapByPlaylist[plId] ?? const {},
+      );
+      await _writeAtomicFile(destFile, rewritten);
+      return;
     }
-    await tempManifest.rename(destFile.path);
+
+    final manifestLocalName =
+        context.state['manifestLocalName'] as String? ?? 'initial.m3u8';
+    final manifestUrl =
+        context.state['manifestUrl'] as String? ?? context.task.url;
+    final rawMaster = await File(p.join(workDir, manifestLocalName))
+        .readAsString();
+    final sourceMaster = M3u8Parser.parse(
+      rawMaster,
+      Uri.parse(manifestUrl),
+    ) as M3u8MasterPlaylist;
+
+    final variantIndex = (context.state['selectedVariantIndex'] as num).toInt();
+    final chosenVariant = sourceMaster.variants[variantIndex];
+    final audioIdx = (context.state['selectedAudioRenditionIndex'] as num?)
+        ?.toInt();
+    final chosenAudio = audioIdx != null
+        ? sourceMaster.mediaRenditions[audioIdx]
+        : null;
+    final subIndices = _readIntList(
+      context,
+      'selectedSubtitleRenditionIndices',
+    );
+    final chosenSubtitles = [
+      for (final idx in subIndices) sourceMaster.mediaRenditions[idx],
+    ];
+    final closedCaptions = M3u8Parser.selectClosedCaptionsRenditions(
+      sourceMaster,
+      chosenVariant,
+    );
+
+    late String localVariantPlaylistUri;
+    String? localAudioPlaylistUri;
+    final subtitleEntries =
+        <(HlsMediaRendition rendition, String localPlaylistUri)>[];
+    var subCounter = 0;
+
+    for (final pl in playlists) {
+      final plId = pl['id'] as String;
+      final plKind = pl['kind'] as String;
+      final plLocalName = pl['workName'] as String;
+      final plUrl = pl['url'] as String;
+      final localChildFilename = '$destStem${pl['destSuffix']}';
+
+      final rawPlaylist = await File(p.join(workDir, plLocalName))
+          .readAsString();
+      final rewritten = M3u8Parser.rewriteMediaPlaylist(
+        rawPlaylist,
+        Uri.parse(plUrl),
+        segmentLocalUris: segmentLocalUrisByPlaylist[plId] ?? const [],
+        keyUriMap: keyUriMapByPlaylist[plId] ?? const {},
+        mapUriMap: mapUriMapByPlaylist[plId] ?? const {},
+      );
+      final targetChildFile = File(
+        p.join(destFile.parent.path, localChildFilename),
+      );
+      await _writeAtomicFile(targetChildFile, rewritten);
+
+      switch (plKind) {
+        case 'video':
+          localVariantPlaylistUri = localChildFilename;
+        case 'audio':
+          localAudioPlaylistUri = localChildFilename;
+        case 'subtitle':
+          subtitleEntries.add((
+            chosenSubtitles[subCounter++],
+            localChildFilename,
+          ));
+      }
+    }
+
+    final masterContent = M3u8Parser.buildLocalMasterPlaylist(
+      variant: chosenVariant,
+      localVariantPlaylistUri: localVariantPlaylistUri,
+      audioRendition: chosenAudio,
+      localAudioPlaylistUri: localAudioPlaylistUri,
+      subtitleRenditions: subtitleEntries,
+      closedCaptionsRenditions: closedCaptions,
+      version: sourceMaster.version,
+      independentSegments: sourceMaster.independentSegments,
+    );
+    await _writeAtomicFile(destFile, masterContent);
+  }
+
+  Future<void> _writeAtomicFile(File target, String contents) async {
+    final part = File('${target.path}.part');
+    await part.writeAsString(contents, flush: true);
+    if (await target.exists()) {
+      await target.delete();
+    }
+    await part.rename(target.path);
   }
 
   DownloadTask _buildWorkDownloadTask({
@@ -681,6 +1125,22 @@ final class HlsLogicalTaskHandler extends LogicalTaskHandler {
     );
   }
 
+  HlsSubtitleSelection _readSubtitleSelection(LogicalTask task) {
+    final raw = task.protocolData['subtitleSelection'] as String?;
+    return HlsSubtitleSelection.values.firstWhere(
+      (v) => v.name == raw,
+      orElse: () => HlsSubtitleSelection.defaultOnly,
+    );
+  }
+
+  List<String>? _readSubtitleLanguages(LogicalTask task) {
+    final raw = task.protocolData['subtitleLanguages'];
+    if (raw is! List) {
+      return null;
+    }
+    return raw.map((e) => e.toString()).toList(growable: false);
+  }
+
   HlsOutputMode _readOutputMode(LogicalTask task) {
     final raw = task.protocolData['outputMode'] as String?;
     return HlsOutputMode.values.firstWhere(
@@ -689,27 +1149,42 @@ final class HlsLogicalTaskHandler extends LogicalTaskHandler {
     );
   }
 
+  int _readMaxConcurrent(LogicalTask task) =>
+      ((task.protocolData['maxConcurrentSegments'] as num?)?.toInt() ?? 4)
+          .clamp(1, 16);
+
+  List<Map<String, dynamic>> _readPlaylists(LogicalTaskContext context) =>
+      (context.state['playlists'] as List? ?? const [])
+          .map((e) => Map<String, dynamic>.from(e as Map))
+          .toList(growable: false);
+
   List<Map<String, dynamic>> _readAssets(LogicalTaskContext context) =>
       (context.state['assets'] as List? ?? const [])
           .map((e) => Map<String, dynamic>.from(e as Map))
           .toList(growable: false);
 
-  Map<String, int> _readInFlight(LogicalTaskContext context) {
-    final raw = context.state['inFlight'] as Map? ?? const {};
+  Map<String, int> _readIntMap(LogicalTaskContext context, String key) {
+    final raw = context.state[key] as Map? ?? const {};
     return {
       for (final entry in raw.entries)
         entry.key.toString(): (entry.value as num).toInt(),
     };
   }
 
-  List<int> _readCompletedIndices(LogicalTaskContext context) =>
-      (context.state['completedIndices'] as List? ?? const [])
+  List<int> _readIntList(LogicalTaskContext context, String key) =>
+      (context.state[key] as List? ?? const [])
           .map((e) => (e as num).toInt())
           .toList();
 
+  bool _allMediaPlaylistsComplete(LogicalTaskContext context) {
+    final playlists = context.state['playlists'] as List? ?? const [];
+    final completed = _readIntList(context, 'completedPlaylistIndices').toSet();
+    return playlists.isNotEmpty && completed.length >= playlists.length;
+  }
+
   bool _allAssetsComplete(LogicalTaskContext context) {
     final assets = context.state['assets'] as List? ?? const [];
-    final completed = _readCompletedIndices(context).toSet();
+    final completed = _readIntList(context, 'completedIndices').toSet();
     return assets.isNotEmpty && completed.length >= assets.length;
   }
 

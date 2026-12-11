@@ -180,6 +180,9 @@ Future<void> downloadHlsVideo() async {
     filename: 'video.m3u8',
     directory: 'hls/sample_video', // give each localPlaylist task its own directory
     variantSelection: HlsVariantSelection.highestBandwidth,
+    preferredAudioLanguage: 'en',
+    subtitleSelection: HlsSubtitleSelection.selectedLanguages,
+    subtitleLanguages: const ['en', 'es'],
     maxConcurrentSegments: 4,
     outputMode: HlsOutputMode.localPlaylist,
     subTaskRetries: 2,
@@ -225,21 +228,32 @@ if (result.status == TaskStatus.complete) {
 
 | Mode | Behavior | Recommended `filename` |
 | :--- | :--- | :--- |
-| `HlsOutputMode.localPlaylist` *(default)* | Downloads all segments, `#EXT-X-KEY` keys, and `#EXT-X-MAP` init sections into the task's destination directory (named with the destination filename stem) and writes a rewritten local `.m3u8` playlist referencing those relative filenames. | `'video.m3u8'` inside a dedicated `directory` (e.g. `'hls/video_1'`) |
-| `HlsOutputMode.stitchSegments` | Concatenates the initialization section (if present) and all segments in playback order into a single media file at the task's destination path. Encrypted streams (`#EXT-X-KEY` with `METHOD != NONE`) cannot be stitched without decryption and fail cleanly. | `'video.mp4'` or `'video.ts'` |
+| `HlsOutputMode.localPlaylist` *(default)* | Downloads the selected variant's segments, `#EXT-X-KEY` keys, `#EXT-X-MAP` init sections, and any selected `#EXT-X-MEDIA` demuxed audio or subtitle renditions into the task's destination directory (named with the destination filename stem). When separate audio, subtitle renditions, or `CLOSED-CAPTIONS` declarations are present in a master playlist, writes a rewritten local Master Playlist at `filename` pointing to rewritten child `.m3u8` playlists; otherwise writes a single rewritten Media Playlist. | `'video.m3u8'` inside a dedicated `directory` (e.g. `'hls/video_1'`) |
+| `HlsOutputMode.stitchSegments` | Concatenates the initialization section (if present) and all segments of a single muxed, unencrypted track into one media file at the task's destination path. Encrypted streams (`#EXT-X-KEY` with `METHOD != NONE`), streams with separate demuxed audio renditions, and subtitle renditions cannot be stitched without muxing/decryption and fail cleanly—use `HlsOutputMode.localPlaylist`. | `'video.mp4'` or `'video.ts'` |
 
-#### Variant Selection & Configuration
+#### Variant, Audio & Subtitle Selection
 
-When `url` points to an HLS master playlist, `variantSelection` controls which stream variant is chosen:
-* `HlsVariantSelection.highestBandwidth` *(default)*: Picks the variant with the highest `BANDWIDTH`.
-* `HlsVariantSelection.lowestBandwidth`: Picks the variant with the lowest `BANDWIDTH`.
-* `HlsVariantSelection.closestBandwidth`: Picks the variant whose `BANDWIDTH` is closest to `targetBandwidth`.
+When `url` points to an HLS master playlist:
+* **`variantSelection`** (`HlsVariantSelection`):
+  * `HlsVariantSelection.highestBandwidth` *(default)*: Picks the variant with the highest `BANDWIDTH`.
+  * `HlsVariantSelection.lowestBandwidth`: Picks the variant with the lowest `BANDWIDTH`.
+  * `HlsVariantSelection.closestBandwidth`: Picks the variant whose `BANDWIDTH` is closest to `targetBandwidth`.
+* **`preferredAudioLanguage`**: Optional BCP-47 language tag (e.g. `'en'`, `'es-MX'`) used when the selected variant references an `#EXT-X-MEDIA:TYPE=AUDIO` group. Supports exact and primary-subtag matching and falls back to `DEFAULT=YES`, `AUTOSELECT=YES`, or the first candidate. If the selected audio rendition has an external `URI`, its media playlist and segments are downloaded alongside the video.
+* **`subtitleSelection`** (`HlsSubtitleSelection`) & **`subtitleLanguages`**: Controls `#EXT-X-MEDIA:TYPE=SUBTITLES` renditions (WebVTT or fMP4/IMSC1) in the selected variant's `SUBTITLES` group:
+  * `HlsSubtitleSelection.defaultOnly` *(default in `localPlaylist` mode when `subtitleLanguages` is omitted)*: Downloads `DEFAULT=YES` subtitle renditions plus `FORCED=YES` renditions matching the active audio language.
+  * `HlsSubtitleSelection.selectedLanguages` *(automatically chosen when non-empty `subtitleLanguages` is provided)*: Downloads subtitle renditions matching `subtitleLanguages` (exact or primary-subtag match).
+  * `HlsSubtitleSelection.all`: Downloads every subtitle rendition with a `URI` in the variant's `SUBTITLES` group.
+  * `HlsSubtitleSelection.none` *(default in `stitchSegments` mode when omitted)*: Skips downloading separate subtitle renditions.
+* **`CLOSED-CAPTIONS`**: In-band CEA-608/708 closed captions (`#EXT-X-MEDIA:TYPE=CLOSED-CAPTIONS`) live inside the video segments and are preserved in the rewritten local Master Playlist without extra downloads.
+
+> [!TIP]
+> **External sidecar subtitles (`.vtt` / `.srt` outside the `.m3u8`):** If your backend supplies external subtitle URLs separately from the `.m3u8` manifest, download them together with your `HlsDownloadTask` into the same `directory` using [`FileDownloader().transfers.startAll`](transfers.md#batch-transfers-transfersstartall) or `enqueueAll([hlsTask, subtitleTask])`.
 
 Additional `HlsDownloadTask.create` options:
-* `maxConcurrentSegments`: Sliding concurrency window for segment downloads (default `4`, clamped to `1..16`).
-* `subTaskRetries`: Native auto-retry count applied to each manifest, key, init, and segment sub-task (default `2`).
+* `maxConcurrentSegments`: Sliding concurrency window for media playlists and segment downloads (default `4`, clamped to `1..16`).
+* `subTaskRetries`: Native auto-retry count applied to each manifest, playlist, key, init, and segment sub-task (default `2`).
 * `allowLivePlaylist`: Whether playlists without `#EXT-X-ENDLIST` are allowed (default `false`, which fails cleanly on live streams).
-* Supports VOD master & media playlists, `#EXT-X-KEY`, `#EXT-X-MAP`, `#EXT-X-BYTERANGE`, and duration-weighted progress reporting.
+* Supports VOD master & media playlists, `#EXT-X-KEY`, `#EXT-X-MAP`, `#EXT-X-BYTERANGE`, and weighted progress reporting.
 
 ---
 
