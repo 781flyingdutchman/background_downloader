@@ -334,9 +334,7 @@ object LogicalTaskManager {
         return mutexFor(task.taskId).withLock {
             val record = getOrLoadRecord(appContext, task.taskId) ?: return@withLock false
             if (record.status.isFinalState()) return@withLock false
-            val nativeStore = NativeStore.getInstance(appContext)
-            nativeStore.deletePausedTask(task.taskId)
-            nativeStore.deleteResumeData(task.taskId)
+            TaskCoordinator.deletePausedAndResumeData(appContext, task.taskId)
             record.task = task
             if (notificationConfigJsonString != null) {
                 record.notificationConfigJsonString = notificationConfigJsonString
@@ -674,12 +672,12 @@ object LogicalTaskManager {
             val activeIds = record.activeSubTaskIds.toList()
             for (subId in activeIds) {
                 cancelPendingDelayJob(record.task.taskId, subId)
-                BDPlugin.pauseTaskWithId(subId)
+                TaskCoordinator.pause(context, subId)
             }
         } else if (!response.taskIdsToPause.isNullOrEmpty()) {
             for (subId in response.taskIdsToPause) {
                 cancelPendingDelayJob(record.task.taskId, subId)
-                BDPlugin.pauseTaskWithId(subId)
+                TaskCoordinator.pause(context, subId)
             }
         }
 
@@ -820,25 +818,18 @@ object LogicalTaskManager {
         resumeData: ResumeData?
     ) {
         suppressedSubTaskCancelIds.remove(subTask.taskId)
-        val hq = BDPlugin.ensureHoldingQueue(context)
-        if (hq == null) {
-            BDPlugin.doEnqueue(
+        val hqActive = TaskCoordinator.isHoldingQueueActive(context)
+        if (!hqActive || delayMillis <= 0L) {
+            TaskCoordinator.submit(
                 context = context,
                 task = subTask,
                 notificationConfigJsonString = null,
                 resumeData = resumeData,
+                isResume = resumeData != null,
+                bypassHoldingQueue = false,
+                bypassGates = true,
+                skipEnqueuedStatusUpdate = true,
                 initialDelayMillis = delayMillis
-            )
-            return
-        }
-        if (delayMillis <= 0L) {
-            hq.add(
-                EnqueueItem(
-                    context = context,
-                    task = subTask,
-                    notificationConfigJsonString = null,
-                    resumeData = resumeData
-                )
             )
             return
         }
@@ -857,24 +848,16 @@ object LogicalTaskManager {
                 ) {
                     return@withLock
                 }
-                val currentHq = BDPlugin.ensureHoldingQueue(context)
-                if (currentHq != null) {
-                    currentHq.add(
-                        EnqueueItem(
-                            context = context,
-                            task = subTask,
-                            notificationConfigJsonString = null,
-                            resumeData = resumeData
-                        )
-                    )
-                } else {
-                    BDPlugin.doEnqueue(
-                        context = context,
-                        task = subTask,
-                        notificationConfigJsonString = null,
-                        resumeData = resumeData
-                    )
-                }
+                TaskCoordinator.submit(
+                    context = context,
+                    task = subTask,
+                    notificationConfigJsonString = null,
+                    resumeData = resumeData,
+                    isResume = resumeData != null,
+                    bypassHoldingQueue = false,
+                    bypassGates = true,
+                    skipEnqueuedStatusUpdate = true
+                )
             }
         }
     }

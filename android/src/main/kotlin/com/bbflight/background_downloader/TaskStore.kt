@@ -5,6 +5,8 @@ import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.util.Log
+import kotlinx.serialization.InternalSerializationApi
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 
 internal enum class TaskState(val wireValue: String) {
@@ -13,7 +15,8 @@ internal enum class TaskState(val wireValue: String) {
     queued("queued"),
     running("running"),
     retrying("retrying"),
-    paused("paused");
+    paused("paused"),
+    failedResumable("failed_resumable");
 
     companion object {
         fun fromWire(value: String): TaskState? =
@@ -110,12 +113,17 @@ internal interface TaskStore {
     ): StoredTaskRow?
 
     fun deleteTask(taskId: String): StoredTaskRow?
-    fun deleteTasksByIds(taskIds: Collection<String>): List<StoredTaskRow>
+    fun deleteTasksByIds(
+        taskIds: Collection<String>,
+        states: Set<TaskState>? = null
+    ): List<StoredTaskRow>
     fun deleteTasksByGroup(
         group: String,
         states: Set<TaskState>? = null,
         includeChildren: Boolean = false
     ): List<StoredTaskRow>
+
+    fun allocateUidtJobId(): Int
 
     // Dependencies
     fun setDependencies(taskId: String, dependsOnIds: Collection<String>)
@@ -163,8 +171,18 @@ internal object TaskStoreProvider {
 
     fun getInstance(context: Context): SqliteTaskStore {
         return instance ?: synchronized(this) {
-            instance ?: SqliteTaskStore(NativeStore.getInstance(context.applicationContext)).also {
-                instance = it
+            instance ?: run {
+                val appContext = context.applicationContext
+                val nativeStore = NativeStore.getInstance(appContext)
+                val store = SqliteTaskStore(nativeStore)
+                TaskStoreMigrator.migrateV1ToV2(
+                    kvStore = nativeStore,
+                    hqStore = nativeStore,
+                    taskStore = store,
+                    includeLogicalTasks = false
+                )
+                instance = store
+                store
             }
         }
     }
@@ -174,7 +192,22 @@ internal object TaskStoreConstants {
     const val EVENT_TYPE_STATUS = "status"
     const val EVENT_TYPE_PROGRESS = "progress"
     const val SETTING_MIGRATED_V1_TO_V2 = "migrated_v1_to_v2"
+    const val SETTING_NEXT_UIDT_JOB_ID = "next_uidt_job_id"
     const val SQLITE_IN_CHUNK_SIZE = 500
+    val activeStates: Set<TaskState> = setOf(
+        TaskState.dependent,
+        TaskState.scheduled,
+        TaskState.queued,
+        TaskState.running,
+        TaskState.retrying
+    )
+    val activeStatesWithoutRetry: Set<TaskState> = setOf(
+        TaskState.dependent,
+        TaskState.scheduled,
+        TaskState.queued,
+        TaskState.running
+    )
+    val taskForIdStates: Set<TaskState> = activeStates + TaskState.paused
 }
 
 /**
@@ -307,26 +340,40 @@ internal class SqliteTaskStore(
         if (existing != null) {
             db.delete("tasks", "task_id = ?", arrayOf(taskId))
         }
+        db.delete("task_dependencies", "task_id = ?", arrayOf(taskId))
         existing
     }
 
-    override fun deleteTasksByIds(taskIds: Collection<String>): List<StoredTaskRow> {
-        if (taskIds.isEmpty()) return emptyList()
+    override fun deleteTasksByIds(
+        taskIds: Collection<String>,
+        states: Set<TaskState>?
+    ): List<StoredTaskRow> {
+        if (taskIds.isEmpty() || (states != null && states.isEmpty())) return emptyList()
         return inTransaction {
             val db = nativeStore.writableDatabase
             val removed = ArrayList<StoredTaskRow>()
+            val stateClause = if (states != null) {
+                " AND state IN (${states.joinToString(",") { "?" }})"
+            } else {
+                ""
+            }
+            val stateArgs = states?.map { it.wireValue } ?: emptyList()
             for (chunk in taskIds.distinct().chunked(TaskStoreConstants.SQLITE_IN_CHUNK_SIZE)) {
                 val placeholders = chunk.joinToString(",") { "?" }
-                val args = chunk.toTypedArray()
+                val args = (chunk + stateArgs).toTypedArray()
                 db.rawQuery(
-                    "SELECT $TASK_COLUMNS FROM tasks WHERE task_id IN ($placeholders)",
+                    "SELECT $TASK_COLUMNS FROM tasks WHERE task_id IN ($placeholders)$stateClause",
                     args
                 ).use { cursor ->
                     while (cursor.moveToNext()) {
                         readTaskRow(cursor)?.let { removed.add(it) }
                     }
                 }
-                db.delete("tasks", "task_id IN ($placeholders)", args)
+                db.delete("tasks", "task_id IN ($placeholders)$stateClause", args)
+            }
+            for (removedChunk in removed.map { it.taskId }.chunked(TaskStoreConstants.SQLITE_IN_CHUNK_SIZE)) {
+                val placeholders = removedChunk.joinToString(",") { "?" }
+                db.delete("task_dependencies", "task_id IN ($placeholders)", removedChunk.toTypedArray())
             }
             removed
         }
@@ -364,8 +411,25 @@ internal class SqliteTaskStore(
                 }
             }
             db.delete("tasks", whereSql, argsArray)
+            for (removedChunk in removed.map { it.taskId }.chunked(TaskStoreConstants.SQLITE_IN_CHUNK_SIZE)) {
+                val placeholders = removedChunk.joinToString(",") { "?" }
+                db.delete("task_dependencies", "task_id IN ($placeholders)", removedChunk.toTypedArray())
+            }
             removed
         }
+    }
+
+    override fun allocateUidtJobId(): Int = inTransaction {
+        val current = nativeStore.writableDatabase.rawQuery(
+            "SELECT value FROM settings WHERE key = ? LIMIT 1",
+            arrayOf(TaskStoreConstants.SETTING_NEXT_UIDT_JOB_ID)
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0).toIntOrNull() else null
+        } ?: 100_000
+        val allocated = if (current < 100_000 || current >= Int.MAX_VALUE - 1) 100_000 else current
+        val next = if (allocated >= Int.MAX_VALUE - 1) 100_000 else allocated + 1
+        putSetting(TaskStoreConstants.SETTING_NEXT_UIDT_JOB_ID, next.toString(), System.currentTimeMillis())
+        allocated
     }
 
     private fun upsertTaskLocked(db: SQLiteDatabase, row: StoredTaskRow) {
@@ -970,17 +1034,26 @@ internal class InMemoryTaskStore : TaskStore {
     }
 
     override fun deleteTask(taskId: String): StoredTaskRow? = synchronized(lock) {
+        dependencies.remove(taskId)
         tasks.remove(taskId)
     }
 
-    override fun deleteTasksByIds(taskIds: Collection<String>): List<StoredTaskRow> =
-        inTransaction {
-            val removed = ArrayList<StoredTaskRow>()
-            for (id in taskIds.distinct()) {
-                tasks.remove(id)?.let { removed.add(it) }
+    override fun deleteTasksByIds(
+        taskIds: Collection<String>,
+        states: Set<TaskState>?
+    ): List<StoredTaskRow> = inTransaction {
+        if (taskIds.isEmpty() || (states != null && states.isEmpty())) return@inTransaction emptyList()
+        val removed = ArrayList<StoredTaskRow>()
+        for (id in taskIds.distinct()) {
+            val row = tasks[id] ?: continue
+            if (states == null || row.state in states) {
+                tasks.remove(id)
+                dependencies.remove(id)
+                removed.add(row)
             }
-            removed
         }
+        removed
+    }
 
     override fun deleteTasksByGroup(
         group: String,
@@ -995,8 +1068,17 @@ internal class InMemoryTaskStore : TaskStore {
         }.sortedWith(compareBy({ it.priority }, { it.creationTime }, { it.taskId }))
         for (row in matching) {
             tasks.remove(row.taskId)
+            dependencies.remove(row.taskId)
         }
         matching
+    }
+
+    override fun allocateUidtJobId(): Int = inTransaction {
+        val current = settings[TaskStoreConstants.SETTING_NEXT_UIDT_JOB_ID]?.toIntOrNull() ?: 100_000
+        val allocated = if (current < 100_000 || current >= Int.MAX_VALUE - 1) 100_000 else current
+        val next = if (allocated >= Int.MAX_VALUE - 1) 100_000 else allocated + 1
+        settings[TaskStoreConstants.SETTING_NEXT_UIDT_JOB_ID] = next.toString()
+        allocated
     }
 
     override fun setDependencies(taskId: String, dependsOnIds: Collection<String>): Unit =
@@ -1172,9 +1254,54 @@ internal class InMemoryTaskStore : TaskStore {
     }
 }
 
+@OptIn(InternalSerializationApi::class)
+@Serializable
+internal data class RetryItem(
+    val task: Task,
+    val notificationConfigJsonString: String? = null,
+    val resumeData: ResumeData? = null,
+    val scheduledAtMillis: Long = 0L,
+    val retryAtMillis: Long = 0L
+)
+
+@OptIn(InternalSerializationApi::class)
+@Serializable
+internal data class RetryProgressState(
+    val highWaterMarkBytes: Long = 0L,
+    val totalRetriesUsed: Int = 0
+)
+
+@OptIn(InternalSerializationApi::class)
+@Serializable
+internal data class ScheduledItem(
+    val task: Task,
+    val notificationConfigJsonString: String? = null,
+    val scheduledAtMillis: Long = 0L,
+    val earliestStartTimeMillis: Long = 0L
+)
+
+@OptIn(InternalSerializationApi::class)
+@Serializable
+internal data class DependentItem(
+    val task: Task,
+    val notificationConfigJsonString: String? = null,
+    val remainingDependencyIds: MutableList<String> = mutableListOf(),
+    val startAfterRequires: Int? = null,
+    val createdAtMillis: Long = 0L,
+    var matchedAny: Boolean = false
+)
+
+@OptIn(InternalSerializationApi::class)
+@Serializable
+internal data class RecentCompletion(
+    val taskId: String,
+    val statusOrdinal: Int,
+    val finishedAtMillis: Long
+)
+
 /**
  * Idempotent one-time migrator from v1 `kv_store` + `holding_queue` tables to v2 normalized
- * [TaskStore] tables. Not auto-invoked until Phase 2 coordinator activation.
+ * [TaskStore] tables.
  */
 internal object TaskStoreMigrator {
 
@@ -1182,7 +1309,8 @@ internal object TaskStoreMigrator {
         kvStore: KeyValueStore,
         hqStore: HoldingQueueStore,
         taskStore: TaskStore,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        includeLogicalTasks: Boolean = true
     ): Boolean {
         if (taskStore.getSetting(TaskStoreConstants.SETTING_MIGRATED_V1_TO_V2) == "1") {
             return false
@@ -1206,36 +1334,38 @@ internal object TaskStoreMigrator {
                     .onFailure { Log.w(BDPlugin.TAG, "TaskStoreMigrator: skipping corrupt resume_data $taskId: $it") }
             }
 
-            // 1. LOGICAL_TASKS (highest precedence for LogicalTasks so composite state isn't lost)
-            for ((taskId, raw) in kvStore.getAll(NativeStoreNamespaces.LOGICAL_TASKS)) {
-                val record = runCatching { bdJson.decodeFromString<LogicalTaskRecord>(raw) }
-                    .onFailure { Log.w(BDPlugin.TAG, "TaskStoreMigrator: skipping corrupt logical_task $taskId: $it") }
-                    .getOrNull() ?: continue
-                val state = if (record.status == TaskStatus.paused) TaskState.paused else TaskState.running
-                val retryState = retryStates[taskId]
-                val resumeJson = resumeDataMap[taskId]?.second
-                taskStore.upsertTask(
-                    StoredTaskRow(
-                        taskId = record.task.taskId,
-                        group = record.task.group,
-                        host = record.task.host(),
-                        taskType = record.task.taskType,
-                        parentTaskId = record.task.logicalParentId(),
-                        priority = record.task.priority,
-                        creationTime = record.task.creationTime,
-                        state = state,
-                        generation = 1L,
-                        taskJson = bdJson.encodeToString(record.task),
-                        notificationConfigJson = record.notificationConfigJsonString,
-                        resumeDataJson = resumeJson,
-                        canResume = if (state == TaskState.paused) (resumeJson != null || record.task.allowPause) else null,
-                        retryHighWaterBytes = retryState?.highWaterMarkBytes ?: 0L,
-                        retryTotalUsed = retryState?.totalRetriesUsed ?: 0,
-                        compositeStateJson = raw,
-                        createdAtMs = record.task.creationTime,
-                        updatedAtMs = nowMs
+            // 1. LOGICAL_TASKS (highest precedence for LogicalTasks so composite state isn't lost; skipped before Phase 3)
+            if (includeLogicalTasks) {
+                for ((taskId, raw) in kvStore.getAll(NativeStoreNamespaces.LOGICAL_TASKS)) {
+                    val record = runCatching { bdJson.decodeFromString<LogicalTaskRecord>(raw) }
+                        .onFailure { Log.w(BDPlugin.TAG, "TaskStoreMigrator: skipping corrupt logical_task $taskId: $it") }
+                        .getOrNull() ?: continue
+                    val state = if (record.status == TaskStatus.paused) TaskState.paused else TaskState.running
+                    val retryState = retryStates[taskId]
+                    val resumeJson = resumeDataMap[taskId]?.second
+                    taskStore.upsertTask(
+                        StoredTaskRow(
+                            taskId = record.task.taskId,
+                            group = record.task.group,
+                            host = record.task.host(),
+                            taskType = record.task.taskType,
+                            parentTaskId = record.task.logicalParentId(),
+                            priority = record.task.priority,
+                            creationTime = record.task.creationTime,
+                            state = state,
+                            generation = 1L,
+                            taskJson = bdJson.encodeToString(record.task),
+                            notificationConfigJson = record.notificationConfigJsonString,
+                            resumeDataJson = resumeJson,
+                            canResume = if (state == TaskState.paused) (resumeJson != null || record.task.allowPause) else null,
+                            retryHighWaterBytes = retryState?.highWaterMarkBytes ?: 0L,
+                            retryTotalUsed = retryState?.totalRetriesUsed ?: 0,
+                            compositeStateJson = raw,
+                            createdAtMs = record.task.creationTime,
+                            updatedAtMs = nowMs
+                        )
                     )
-                )
+                }
             }
 
             // 2. DEPENDENT_TASKS
@@ -1419,6 +1549,34 @@ internal object TaskStoreMigrator {
                             retryHighWaterBytes = retryState?.highWaterMarkBytes ?: 0L,
                             retryTotalUsed = retryState?.totalRetriesUsed ?: 0,
                             createdAtMs = task.creationTime,
+                            updatedAtMs = nowMs
+                        )
+                    )
+                }
+            }
+
+            // 7b. Orphan RESUME_DATA (failed-but-resumable tasks or chunk resume data)
+            for ((taskId, pair) in resumeDataMap) {
+                val (resumeData, raw) = pair
+                if (!includeLogicalTasks && resumeData.task.isLogicalTask()) {
+                    continue
+                }
+                if (!taskStore.hasTask(resumeData.task.taskId)) {
+                    taskStore.upsertTask(
+                        StoredTaskRow(
+                            taskId = resumeData.task.taskId,
+                            group = resumeData.task.group,
+                            host = resumeData.task.host(),
+                            taskType = resumeData.task.taskType,
+                            parentTaskId = resumeData.task.logicalParentId(),
+                            priority = resumeData.task.priority,
+                            creationTime = resumeData.task.creationTime,
+                            state = TaskState.failedResumable,
+                            generation = 1L,
+                            taskJson = bdJson.encodeToString(resumeData.task),
+                            resumeDataJson = raw,
+                            canResume = true,
+                            createdAtMs = resumeData.task.creationTime,
                             updatedAtMs = nowMs
                         )
                     )

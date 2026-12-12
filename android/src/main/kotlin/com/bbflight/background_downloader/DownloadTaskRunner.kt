@@ -389,7 +389,6 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
      * Posts resume data if the task can resume, otherwise fails the task
      */
     private suspend fun pauseResult(usesUri: Boolean, destUri: Uri?, resumeStart: Long): TaskStatus {
-        BDPlugin.pausedTaskIds.remove(task.taskId)
         if (taskCanResume) {
             Log.i(TAG, "Task ${task.taskId} paused")
             processResumeData(
@@ -399,11 +398,12 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
             )
             return TaskStatus.paused
         }
-        if (BDPlugin.tasksToReEnqueue.contains(task) && serverAcceptsRanges) {
+        if (TaskCoordinator.isPendingReEnqueue(task) && serverAcceptsRanges) {
             // pause was triggered by re-enqueue request due to WiFi requirement change
             // so we only store local resumeData without posting it
             Log.i(TAG, "Task ${task.taskId} paused in order to re-enqueue")
-            NativeStore.getInstance(context.appContext).putResumeData(
+            TaskCoordinator.putResumeData(
+                context.appContext,
                 ResumeData(task, tempFilePath, resumeStart, eTagHeader)
             )
             return TaskStatus.paused
@@ -637,7 +637,12 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
             val resumeData = ResumeData(
                 task, tempFilePath, verifiedBytes, eTagHeader
             )
-            if (NativeRetry.willRetryAfterFailure(context.appContext, task, verifiedBytes)) {
+            if (RetryPolicy.willRetryAfterFailure(
+                    TaskStoreProvider.getInstance(context.appContext),
+                    task,
+                    verifiedBytes
+                )
+            ) {
                 // Keep resume data internally for the upcoming native retry rather than posting to Dart
                 pendingRetryResumeData = resumeData
             } else {

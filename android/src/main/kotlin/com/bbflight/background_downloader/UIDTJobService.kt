@@ -5,63 +5,85 @@ import android.app.job.JobParameters
 import android.app.job.JobService
 import android.content.Context
 import android.os.Build
-import android.os.PersistableBundle
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
 import kotlin.coroutines.coroutineContext
 
 class UIDTJobService : JobService() {
 
     internal val jobs = java.util.concurrent.ConcurrentHashMap<Int, Job>()
     internal val jobContexts = java.util.concurrent.ConcurrentHashMap<Int, UIDTJobContext>()
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onStartJob(params: JobParameters?): Boolean {
         Log.d(TaskRunner.TAG, "Starting UIDT JobService")
         if (params == null) return false
 
         val extras = params.extras
-        val taskJson = extras.getString(TaskWorker.keyTask)
-        if (taskJson == null) {
-            Log.e(TaskRunner.TAG, "Task JSON not found in job parameters")
-            return false
-        }
-
         val jobContext = UIDTJobContext(this, params)
+        val inputTaskId = extras.getString(TransferWorker.keyTaskId)
         try {
-            jobContext.task = bdJson.decodeFromString(taskJson)
-            jobContext.notificationConfigJsonString = extras.getString(TaskWorker.keyNotificationConfig)
-            if (jobContext.notificationConfigJsonString != null) {
-                jobContext.notificationConfig = bdJson.decodeFromString(jobContext.notificationConfigJsonString!!)
+            if (inputTaskId != null) {
+                val expectedGen = extras.getLong(TransferWorker.keyGeneration, 0L)
+                val row = TaskStoreProvider.getInstance(applicationContext).getTask(inputTaskId)
+                if (row == null ||
+                    row.state != TaskState.running ||
+                    (expectedGen != 0L && row.generation != expectedGen)
+                ) {
+                    Log.i(
+                        TaskRunner.TAG,
+                        "Skipping UIDT job for taskId $inputTaskId gen $expectedGen " +
+                            "(store state=${row?.state}, gen=${row?.generation})"
+                    )
+                    return false
+                }
+                jobContext.task = bdJson.decodeFromString(row.taskJson)
+                jobContext.notificationConfigJsonString = row.notificationConfigJson
+                if (jobContext.notificationConfigJsonString != null) {
+                    jobContext.notificationConfig = bdJson.decodeFromString(jobContext.notificationConfigJsonString!!)
+                }
+                jobContext.rowResumeData = row.resumeDataJson?.let {
+                    runCatching { bdJson.decodeFromString<ResumeData>(it) }.getOrNull()
+                }
+                jobContext.generation = row.generation
+            } else {
+                val taskJson = extras.getString(TransferWorker.keyTask)
+                if (taskJson == null) {
+                    Log.e(TaskRunner.TAG, "Task JSON not found in job parameters")
+                    return false
+                }
+                jobContext.task = bdJson.decodeFromString(taskJson)
+                jobContext.notificationConfigJsonString = extras.getString(TransferWorker.keyNotificationConfig)
+                if (jobContext.notificationConfigJsonString != null) {
+                    jobContext.notificationConfig = bdJson.decodeFromString(jobContext.notificationConfigJsonString!!)
+                }
+                jobContext.generation = 0L
             }
         } catch (e: Exception) {
             Log.e(TaskRunner.TAG, "Failed to decode task or notification config: $e")
             return false
         }
 
-        // Determine runner based on task type.
-        val runner = when (jobContext.task.taskType) {
-            "DownloadTask" -> DownloadTaskRunner(jobContext)
-            "UriDownloadTask" -> DownloadTaskRunner(jobContext)
-            "UploadTask" -> UploadTaskRunner(jobContext)
-            "UriUploadTask" -> UploadTaskRunner(jobContext)
-            "MultiUploadTask" -> UploadTaskRunner(jobContext)
-            "DataTask" -> DataTaskRunner(jobContext)
-            "ParallelDownloadTask" -> ParallelDownloadTaskRunner(jobContext)
-            else -> {
-                Log.e(TaskRunner.TAG, "Unknown task type: ${jobContext.task.taskType}")
-                return false
-            }
+        val runner = TaskRunnerFactory.create(jobContext, jobContext.task) ?: run {
+            Log.e(TaskRunner.TAG, "Unknown task type: ${jobContext.task.taskType}")
+            return false
         }
 
         jobContexts[params.jobId] = jobContext
-        BDPlugin.activeUidtJobTaskIds.add(jobContext.task.taskId)
-        val job = CoroutineScope(Dispatchers.IO).launch {
+        ActiveTransferRegistry.register(
+            taskId = jobContext.task.taskId,
+            generation = jobContext.generation,
+            host = jobContext.task.host(),
+            group = jobContext.task.group,
+            isUidt = true
+        )
+        val job = serviceScope.launch {
             try {
                 runner.run()
                 Log.d(TaskRunner.TAG, "UIDT JobService finished for taskId ${jobContext.task.taskId}")
@@ -74,7 +96,7 @@ class UIDTJobService : JobService() {
                     jobs.remove(params.jobId, currentJob)
                 }
                 jobContexts.remove(params.jobId, jobContext)
-                BDPlugin.activeUidtJobTaskIds.remove(jobContext.task.taskId)
+                ActiveTransferRegistry.unregister(jobContext.task.taskId, jobContext.generation)
                 if (!jobContext.isStopped) {
                     jobFinished(params, false) // retries managed internally
                 }
@@ -108,6 +130,8 @@ class UIDTJobService : JobService() {
         override var networkSpeed: Double = -1.0
         override var taskCanResume: Boolean = false
         override var notificationConfigJsonString: String? = null
+        override var generation: Long = 0L
+        internal var rowResumeData: ResumeData? = null
         override val runId: String? = null
         override var runInForeground: Boolean
             get() = true
@@ -141,10 +165,19 @@ class UIDTJobService : JobService() {
 
 
         override fun getInputLong(key: String, defaultValue: Long): Long {
+            if (key == TransferWorker.keyStartByte) {
+                rowResumeData?.let { return it.requiredStartByte }
+            }
             return params.extras.getLong(key, defaultValue)
         }
 
         override fun getInputString(key: String): String? {
+            rowResumeData?.let { resume ->
+                when (key) {
+                    TransferWorker.keyResumeDataData -> return resume.data
+                    TransferWorker.keyETag -> return resume.eTag
+                }
+            }
             return params.extras.getString(key)
         }
 

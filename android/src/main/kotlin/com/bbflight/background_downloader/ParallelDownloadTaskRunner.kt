@@ -135,10 +135,12 @@ class ParallelDownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) 
                         }
                         taskCanResume = task.allowPause
                         processCanResume(task, taskCanResume)
-                        val nativeStore = NativeStore.getInstance(context.appContext)
                         for (chunk in decoded) {
                             if (chunk.status != TaskStatus.complete) {
-                                val chunkResumeData = nativeStore.getResumeData(chunk.task.taskId)
+                                val chunkResumeData = TaskCoordinator.getResumeData(
+                                    context.appContext,
+                                    chunk.task.taskId
+                                )
                                 BDPlugin.enqueueChunkTask(
                                     context.appContext,
                                     chunk.task,
@@ -158,10 +160,8 @@ class ParallelDownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) 
                             }
                             break
                         }
-                        // 'pause' is signalled by adding the taskId to a static list
-                        if (BDPlugin.pausedTaskIds.remove(task.taskId)) {
+                        if (ActiveTransferRegistry.isPauseRequested(task.taskId, context.generation)) {
                             pauseAllChunkTasks()
-                            val nativeStore = NativeStore.getInstance(context.appContext)
                             val deadline = System.currentTimeMillis() + 2000L
                             while (System.currentTimeMillis() < deadline) {
                                 val pendingChunkIds = stateMutex.withLock {
@@ -169,14 +169,15 @@ class ParallelDownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) 
                                         it.status != TaskStatus.complete && !it.status.isFinalState()
                                     }.map { it.task.taskId }
                                 }
-                                if (pendingChunkIds.all { nativeStore.hasResumeData(it) }) {
+                                if (pendingChunkIds.all { TaskCoordinator.hasResumeData(context.appContext, it) }) {
                                     break
                                 }
                                 delay(50)
                             }
                             val chunksSnapshot = stateMutex.withLock { chunks.toList() }
                             val chunksJson = bdJson.encodeToString<List<Chunk>>(chunksSnapshot)
-                            nativeStore.putResumeData(
+                            TaskCoordinator.putResumeData(
+                                context.appContext,
                                 ResumeData(task, chunksJson, -1L, null)
                             )
                             parallelTaskStatusUpdateCompleter.complete(TaskStatus.paused)
@@ -350,13 +351,12 @@ class ParallelDownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) 
         val chunkTasks = stateMutex.withLock { chunks.map { it.task } }
         val chunkIds = chunkTasks.map { it.taskId }
         BDPlugin.cancelTasksWithIds(context.appContext, chunkIds)
-        val store = NativeStore.getInstance(context.appContext)
         for (chunkTask in chunkTasks) {
-            val chunkResume = store.getResumeData(chunkTask.taskId)
+            val chunkResume = TaskCoordinator.getResumeData(context.appContext, chunkTask.taskId)
             if (chunkResume != null && chunkResume.data.isNotEmpty()) {
                 runCatching { File(chunkResume.data).delete() }
             }
-            store.deleteResumeData(chunkTask.taskId)
+            TaskCoordinator.deleteResumeData(context.appContext, chunkTask.taskId)
             runCatching { File(chunkTask.filePath(context.appContext)).delete() }
         }
     }

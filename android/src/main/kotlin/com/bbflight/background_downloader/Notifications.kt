@@ -258,16 +258,18 @@ class NotificationReceiver : BroadcastReceiver() {
 
         internal fun resolveResumeData(
             taskId: String,
-            store: KeyValueStore
-        ): ResumeData? =
-            store.getResumeData(taskId)
+            store: TaskStore
+        ): ResumeData? {
+            val raw = store.getTask(taskId)?.resumeDataJson ?: return null
+            return runCatching { bdJson.decodeFromString<ResumeData>(raw) }.getOrNull()
+        }
 
         internal fun planResumeAction(
             taskId: String,
             parsedTask: Task?,
             notificationConfigJsonString: String?,
             isTaskAlreadyActive: Boolean,
-            store: KeyValueStore
+            store: TaskStore
         ): ResumeActionPlan {
             if (isTaskAlreadyActive) {
                 return ResumeActionPlan(ResumeActionKind.ignoreAlreadyActive)
@@ -291,29 +293,8 @@ class NotificationReceiver : BroadcastReceiver() {
             }
         }
 
-        internal suspend fun isTaskActiveOnPlatform(context: Context, taskId: String): Boolean {
-            if (BDPlugin.activeUidtJobTaskIds.contains(taskId)) {
-                return true
-            }
-            if (Build.VERSION.SDK_INT >= 34) {
-                val jobScheduler =
-                    context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
-                jobScheduler?.getPendingJob(taskId.hashCode())?.let { jobInfo ->
-                    val jobTaskJson = jobInfo.extras.getString(TaskWorker.keyTask)
-                    if (jobTaskJson != null) {
-                        val jobTask =
-                            runCatching { bdJson.decodeFromString<Task>(jobTaskJson) }.getOrNull()
-                        if (jobTask?.taskId == taskId) {
-                            return true
-                        }
-                    }
-                }
-            }
-            val workInfos = withContext(Dispatchers.IO) {
-                WorkManager.getInstance(context).getWorkInfosByTag("taskId=$taskId").get()
-            }
-            return workInfos.any { !it.state.isFinished }
-        }
+        internal suspend fun isTaskActiveOnPlatform(context: Context, taskId: String): Boolean =
+            TaskCoordinator.isTaskActive(context, taskId)
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -361,9 +342,7 @@ class NotificationReceiver : BroadcastReceiver() {
     ) {
         when (intent.action) {
             actionCancelActive -> {
-                BDPlugin.cancelActiveTaskWithId(
-                    context, taskId, WorkManager.getInstance(context)
-                )
+                TaskCoordinator.cancel(context, listOf(taskId))
             }
 
             actionCancelInactive -> {
@@ -374,7 +353,26 @@ class NotificationReceiver : BroadcastReceiver() {
                     if (task.isLogicalTask() || LogicalTaskManager.hasTask(context, task.taskId)) {
                         LogicalTaskManager.cancel(context, task.taskId)
                     } else {
-                        BDPlugin.cancelInactiveTask(context, task, notificationConfigJsonString)
+                        val resumeData = TaskCoordinator.getResumeData(context, task.taskId)
+                        TaskCoordinator.deleteTempFilesForResumeData(context, task, resumeData)
+                        TaskCoordinator.deletePausedAndResumeData(context, task.taskId)
+                        val canceled = TaskCoordinator.cancel(context, listOf(task.taskId))
+                        if (!canceled) {
+                            if (notificationConfigJsonString != null) {
+                                NotificationService.createUpdateNotificationWorker(
+                                    context,
+                                    bdJson.encodeToString(task),
+                                    notificationConfigJsonString,
+                                    TaskStatus.canceled.ordinal
+                                )
+                            }
+                            TaskCoordinator.emitStatusUpdate(
+                                task,
+                                TaskStatus.canceled,
+                                androidx.preference.PreferenceManager.getDefaultSharedPreferences(context),
+                                context = context
+                            )
+                        }
                     }
                     with(NotificationManagerCompat.from(context)) {
                         cancel(task.taskId.hashCode())
@@ -388,7 +386,7 @@ class NotificationReceiver : BroadcastReceiver() {
                 if (LogicalTaskManager.hasTask(context, taskId)) {
                     LogicalTaskManager.pause(context, taskId)
                 } else {
-                    BDPlugin.pauseTaskWithId(taskId)
+                    TaskCoordinator.pause(context, taskId)
                 }
             }
 
@@ -414,7 +412,7 @@ class NotificationReceiver : BroadcastReceiver() {
                         parsedTask = parsedTask,
                         notificationConfigJsonString = notificationConfigJsonString,
                         isTaskAlreadyActive = isTaskActiveOnPlatform(context, taskId),
-                        store = NativeStore.getInstance(context)
+                        store = TaskStoreProvider.getInstance(context)
                     )
                     when (plan.kind) {
                         ResumeActionKind.ignoreAlreadyActive -> {
@@ -443,15 +441,23 @@ class NotificationReceiver : BroadcastReceiver() {
                         }
 
                         ResumeActionKind.cancelMissingTask -> {
-                            if (plan.task != null) {
-                                BDPlugin.cancelInactiveTask(
-                                    context,
+                            if (!TaskCoordinator.cancel(context, listOf(taskId)) && plan.task != null) {
+                                val resumeData = TaskCoordinator.getResumeData(context, taskId)
+                                TaskCoordinator.deleteTempFilesForResumeData(context, plan.task, resumeData)
+                                TaskCoordinator.deletePausedAndResumeData(context, taskId)
+                                if (notificationConfigJsonString != null) {
+                                    NotificationService.createUpdateNotificationWorker(
+                                        context,
+                                        bdJson.encodeToString(plan.task),
+                                        notificationConfigJsonString,
+                                        TaskStatus.canceled.ordinal
+                                    )
+                                }
+                                TaskCoordinator.emitStatusUpdate(
                                     plan.task,
-                                    notificationConfigJsonString
-                                )
-                            } else {
-                                BDPlugin.cancelActiveTaskWithId(
-                                    context, taskId, WorkManager.getInstance(context)
+                                    TaskStatus.canceled,
+                                    androidx.preference.PreferenceManager.getDefaultSharedPreferences(context),
+                                    context = context
                                 )
                             }
                             with(NotificationManagerCompat.from(context)) {
@@ -547,16 +553,17 @@ class NotificationReceiver : BroadcastReceiver() {
         resumeData: ResumeData?,
         notificationConfigJsonString: String?
     ) {
-        BDPlugin.pausedTaskIds.remove(taskId) // reset flag from an earlier pause
-        if (!BDPlugin.doEnqueue(
-                context,
-                task,
-                notificationConfigJsonString,
-                resumeData
+        if (!TaskCoordinator.submit(
+                context = context,
+                task = task,
+                notificationConfigJsonString = notificationConfigJsonString,
+                resumeData = resumeData,
+                isResume = true,
+                bypassHoldingQueue = true,
+                bypassGates = true
             )
         ) {
             Log.i(TAG, "Could not enqueue taskId $taskId to resume")
-            BDPlugin.ensureHoldingQueue(context)?.taskFinished(task)
         } else {
             Log.i(TAG, "Resumed taskId $taskId from notification")
         }
@@ -693,8 +700,8 @@ object NotificationService {
         // create dummy TaskWorker
         val requestBuilder = OneTimeWorkRequestBuilder<UpdateNotificationWorker>()
         val dataBuilder =
-            Data.Builder().putString(TaskWorker.keyTask, taskJson)
-                .putString(TaskWorker.keyNotificationConfig, notificationConfigJson)
+            Data.Builder().putString(TransferWorker.keyTask, taskJson)
+                .putString(TransferWorker.keyNotificationConfig, notificationConfigJson)
         if (taskStatusOrdinal != null) {
             dataBuilder.putInt(UpdateNotificationWorker.keyTaskStatusOrdinal, taskStatusOrdinal)
         }

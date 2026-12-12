@@ -4,6 +4,7 @@ import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -17,7 +18,7 @@ import java.util.concurrent.atomic.AtomicLong
  */
 @Suppress("ConstPropertyName")
 object QueueService {
-    private val scope = CoroutineScope(Dispatchers.Default)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private data class DeletionItem(
         val taskId: String,
@@ -64,7 +65,7 @@ object QueueService {
                 withContext(Dispatchers.Main) {
                     try {
                         val argList = mutableListOf<Any>(
-                            TaskWorker.taskToJsonString(bgPost.task)
+                            TransferWorker.taskToJsonString(bgPost.task)
                         )
                         if (bgPost.arg is ArrayList<*>) {
                             argList.addAll(bgPost.arg)

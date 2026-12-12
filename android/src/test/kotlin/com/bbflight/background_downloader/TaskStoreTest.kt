@@ -472,4 +472,64 @@ class TaskStoreTest {
         // Second call is a strict no-op
         assertFalse(TaskStoreMigrator.migrateV1ToV2(kv, hq, taskStore, nowMs = 20_000L))
     }
+
+    @Test
+    fun phase2HardeningStateFilterCascadeDeleteUidtIdAllocatorAndOrphanResume() {
+        val store = InMemoryTaskStore()
+        val now = 5000L
+
+        // State-filtered deleteTasksByIds + cascade dependency delete
+        store.upsertTask(makeRow("q1", state = TaskState.queued))
+        store.upsertTask(makeRow("r1", state = TaskState.running))
+        store.upsertTask(makeRow("d1", state = TaskState.dependent))
+        store.setDependencies("d1", listOf("r1"))
+
+        val deletedQueued = store.deleteTasksByIds(listOf("q1", "r1", "d1"), states = setOf(TaskState.queued))
+        assertEquals(listOf("q1"), deletedQueued.map { it.taskId })
+        assertTrue(store.hasTask("r1"))
+        assertTrue(store.hasTask("d1"))
+
+        // Deleting dependent row cascades task_dependencies cleanup
+        store.deleteTask("d1")
+        assertTrue(store.getDependencies("d1").isEmpty())
+        assertTrue(store.findDependentTaskIds("r1").isEmpty())
+
+        // UIDT job ID allocator is monotonic and collision-free
+        val id1 = store.allocateUidtJobId()
+        val id2 = store.allocateUidtJobId()
+        val id3 = store.allocateUidtJobId()
+        assertEquals(100_000, id1)
+        assertEquals(100_001, id2)
+        assertEquals(100_002, id3)
+
+        // Orphan RESUME_DATA + includeLogicalTasks = false migration
+        val kv = FakeKeyValueStore()
+        val hq = SimpleHoldingQueueStore()
+        val logTask = makeTask("log-skip", taskType = "LogicalTask", protocol = "hls")
+        kv.put(
+            NativeStoreNamespaces.LOGICAL_TASKS,
+            "log-skip",
+            """{"task":{"taskId":"log-skip","url":"https://example.com/l","filename":"l","headers":{},"baseDirectory":0,"group":"hls","updates":3,"priority":5,"creationTime":1,"taskType":"LogicalTask","protocol":"hls"},"workingDirectoryRelativePath":"w","status":4}"""
+        )
+        val orphanTask = makeTask("orphan-1")
+        val orphanResume = ResumeData(orphanTask, "/tmp/orphan.part", 512L, "e1")
+        kv.put(NativeStoreNamespaces.RESUME_DATA, "orphan-1", bdJson.encodeToString(orphanResume))
+
+        val freshStore = InMemoryTaskStore()
+        assertTrue(
+            TaskStoreMigrator.migrateV1ToV2(
+                kv,
+                hq,
+                freshStore,
+                nowMs = now,
+                includeLogicalTasks = false
+            )
+        )
+        assertNull(freshStore.getTask("log-skip"))
+        val mOrphan = freshStore.getTask("orphan-1")
+        assertNotNull(mOrphan)
+        assertEquals(TaskState.failedResumable, mOrphan?.state)
+        assertEquals(true, mOrphan?.canResume)
+        assertTrue(mOrphan?.resumeDataJson?.contains("orphan.part") == true)
+    }
 }

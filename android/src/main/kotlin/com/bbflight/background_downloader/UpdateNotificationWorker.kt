@@ -10,16 +10,15 @@ import kotlinx.serialization.json.Json
  * NotificationConfig and a TaskStatus.
  *
  * Used to update a task notification initiated from the Dart side, when
- * no actual TaskWorker is active for the task, e.g. when failing for the
- * last time on retry.  We need a [TaskWorker] in order to call the
- * [NotificationService] to update the associated notification.
+ * no actual [TransferWorker] is active for the task, e.g. when failing for the
+ * last time on retry.
  *
  * Note this implementation is only valid for two situations:
  * - taskStatus is null -> deletes the notification
  * - taskStatus is TaskStatus.failed -> displays error notification if needed
  */
 class UpdateNotificationWorker(applicationContext: Context, workerParams: WorkerParameters) :
-    TaskWorker(applicationContext, workerParams) {
+    TransferWorker(applicationContext, workerParams) {
 
     companion object {
         const val keyTaskStatusOrdinal = "taskStatusOrdinal"

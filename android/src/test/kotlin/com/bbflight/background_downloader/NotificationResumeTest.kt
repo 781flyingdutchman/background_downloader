@@ -10,53 +10,23 @@ import org.junit.Test
 
 class NotificationResumeTest {
 
-    private class InMemoryKeyValueStore : KeyValueStore {
-        private val buckets = HashMap<String, MutableMap<String, String>>()
-
-        private fun bucket(namespace: String): MutableMap<String, String> =
-            buckets.getOrPut(namespace) { LinkedHashMap() }
-
-        override fun put(namespace: String, key: String, payload: String) {
-            bucket(namespace)[key] = payload
-        }
-
-        override fun get(namespace: String, key: String): String? =
-            buckets[namespace]?.get(key)
-
-        override fun contains(namespace: String, key: String): Boolean =
-            buckets[namespace]?.containsKey(key) == true
-
-        override fun getAll(namespace: String): Map<String, String> =
-            buckets[namespace]?.toMap() ?: emptyMap()
-
-        override fun keys(namespace: String): Set<String> =
-            buckets[namespace]?.keys?.toSet() ?: emptySet()
-
-        override fun count(namespace: String): Int =
-            buckets[namespace]?.size ?: 0
-
-        override fun delete(namespace: String, key: String): Boolean =
-            buckets[namespace]?.remove(key) != null
-
-        override fun clear(namespace: String) {
-            buckets.remove(namespace)
-        }
-
-        override fun popAll(namespace: String): Map<String, String> {
-            val existing = buckets.remove(namespace) ?: return emptyMap()
-            return existing.toMap()
-        }
-
-        override fun putAndDelete(
-            putNamespace: String,
-            putKey: String,
-            putPayload: String,
-            deleteNamespace: String,
-            deleteKey: String
-        ) {
-            put(putNamespace, putKey, putPayload)
-            delete(deleteNamespace, deleteKey)
-        }
+    private fun putResumeRow(store: TaskStore, task: Task, resumeDataJson: String) {
+        store.upsertTask(
+            StoredTaskRow(
+                taskId = task.taskId,
+                group = task.group,
+                host = task.host(),
+                taskType = task.taskType,
+                priority = task.priority,
+                creationTime = task.creationTime,
+                state = TaskState.failedResumable,
+                taskJson = bdJson.encodeToString(task),
+                resumeDataJson = resumeDataJson,
+                canResume = true,
+                createdAtMs = 1000L,
+                updatedAtMs = 1000L
+            )
+        )
     }
 
     private fun makeTask(id: String = "task-1", priority: Int = 5): Task = Task(
@@ -80,19 +50,18 @@ class NotificationResumeTest {
         val task = makeTask("t-resolve")
         val resumeData = ResumeData(task, "/tmp/local.tmp", 200L, "\"etag-local\"")
 
-        val store = InMemoryKeyValueStore()
-        store.putResumeData(resumeData)
+        val store = InMemoryTaskStore()
+        putResumeRow(store, task, bdJson.encodeToString(resumeData))
 
-        // Reads RESUME_DATA non-destructively
         val resolved = NotificationReceiver.resolveResumeData(task.taskId, store)
         assertEquals(resumeData, resolved)
-        assertTrue(store.contains(NativeStoreNamespaces.RESUME_DATA, task.taskId))
+        assertTrue(store.hasTask(task.taskId))
 
-        // Corrupt JSON in RESUME_DATA -> skips safely and returns null
-        store.put(NativeStoreNamespaces.RESUME_DATA, task.taskId, "{corrupt json")
+        // Corrupt JSON -> skips safely and returns null
+        putResumeRow(store, task, "{corrupt json")
         assertNull(NotificationReceiver.resolveResumeData(task.taskId, store))
 
-        store.deleteResumeData(task.taskId)
+        store.deleteTask(task.taskId)
         assertNull(NotificationReceiver.resolveResumeData(task.taskId, store))
     }
 
@@ -100,8 +69,8 @@ class NotificationResumeTest {
     fun planResumeActionResumesFromNativeStoreAfterProcessKill() {
         val task = makeTask("t-kill")
         val persisted = ResumeData(task, "/tmp/killed.tmp", 4096L, "\"etag-k\"")
-        val store = InMemoryKeyValueStore()
-        store.putResumeData(persisted)
+        val store = InMemoryTaskStore()
+        putResumeRow(store, task, bdJson.encodeToString(persisted))
 
         val plan = NotificationReceiver.planResumeAction(
             taskId = task.taskId,
@@ -119,8 +88,8 @@ class NotificationResumeTest {
     @Test
     fun planResumeActionIgnoresDuplicateTapWhenTaskAlreadyActive() {
         val task = makeTask("t-dup")
-        val store = InMemoryKeyValueStore()
-        // Simulate first tap already cleared RESUME_DATA and scheduled the task
+        val store = InMemoryTaskStore()
+        // Simulate first tap already scheduled the task
         val plan = NotificationReceiver.planResumeAction(
             taskId = task.taskId,
             parsedTask = task,
@@ -136,7 +105,7 @@ class NotificationResumeTest {
     @Test
     fun planResumeActionRestartsTaskWhenResumeDataMissingButTaskPresent() {
         val task = makeTask("t-restart")
-        val store = InMemoryKeyValueStore()
+        val store = InMemoryTaskStore()
 
         val plan = NotificationReceiver.planResumeAction(
             taskId = task.taskId,
@@ -156,8 +125,8 @@ class NotificationResumeTest {
     fun planResumeActionCancelsWhenNotificationConfigOrTaskMissing() {
         val task = makeTask("t-cancel")
         val persisted = ResumeData(task, "/tmp/cancel.tmp", 1024L, null)
-        val store = InMemoryKeyValueStore()
-        store.putResumeData(persisted)
+        val store = InMemoryTaskStore()
+        putResumeRow(store, task, bdJson.encodeToString(persisted))
 
         // Missing notificationConfig even when resumeData exists
         val missingConfigPlan = NotificationReceiver.planResumeAction(
@@ -171,7 +140,7 @@ class NotificationResumeTest {
         assertEquals(task.taskId, missingConfigPlan.task?.taskId)
 
         // Missing both resumeData and parsedTask
-        store.deleteResumeData(task.taskId)
+        store.deleteTask(task.taskId)
         val missingBothPlan = NotificationReceiver.planResumeAction(
             taskId = task.taskId,
             parsedTask = null,
@@ -227,7 +196,7 @@ class NotificationResumeTest {
     @Test
     fun shouldUseUidtJobSchedulerRequiresPriorityZeroRunningNotificationApi34PermissionAndAppOp() {
         assertTrue(
-            BDPlugin.shouldUseUidtJobScheduler(
+            TransferDispatcher.shouldUseUidtJobScheduler(
                 taskPriority = 0,
                 hasRunningNotification = true,
                 sdkInt = 34,
@@ -236,7 +205,7 @@ class NotificationResumeTest {
             )
         )
         assertFalse(
-            BDPlugin.shouldUseUidtJobScheduler(
+            TransferDispatcher.shouldUseUidtJobScheduler(
                 taskPriority = 1,
                 hasRunningNotification = true,
                 sdkInt = 34,
@@ -245,7 +214,7 @@ class NotificationResumeTest {
             )
         )
         assertFalse(
-            BDPlugin.shouldUseUidtJobScheduler(
+            TransferDispatcher.shouldUseUidtJobScheduler(
                 taskPriority = 0,
                 hasRunningNotification = false,
                 sdkInt = 34,
@@ -254,7 +223,7 @@ class NotificationResumeTest {
             )
         )
         assertFalse(
-            BDPlugin.shouldUseUidtJobScheduler(
+            TransferDispatcher.shouldUseUidtJobScheduler(
                 taskPriority = 0,
                 hasRunningNotification = true,
                 sdkInt = 33,
@@ -263,7 +232,7 @@ class NotificationResumeTest {
             )
         )
         assertFalse(
-            BDPlugin.shouldUseUidtJobScheduler(
+            TransferDispatcher.shouldUseUidtJobScheduler(
                 taskPriority = 0,
                 hasRunningNotification = true,
                 sdkInt = 34,
@@ -272,7 +241,7 @@ class NotificationResumeTest {
             )
         )
         assertFalse(
-            BDPlugin.shouldUseUidtJobScheduler(
+            TransferDispatcher.shouldUseUidtJobScheduler(
                 taskPriority = 0,
                 hasRunningNotification = true,
                 sdkInt = 34,
