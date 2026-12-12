@@ -1072,6 +1072,7 @@ internal object TaskCoordinator {
             store.inTransaction {
                 val runningRows = store.queryTasks(states = setOf(TaskState.running), includeChildren = true)
                 for (row in runningRows) {
+                    if (row.taskType == "LogicalTask") continue
                     if (row.taskId in activeIds) continue
                     val hasWm = row.taskId in unfinishedWmTaskIds
                     val uidtId = TransferDispatcher.parseUidtJobId(row.platformRef)
@@ -1124,6 +1125,7 @@ internal object TaskCoordinator {
         val isLogical = task.isLogicalTask()
         val isChunk = task.group == TaskRunner.chunkGroup
         val isChild = task.logicalParentId() != null
+        val effectiveParentId = task.compositeParentId()
 
         QueueService.markTaskActive(task.taskId)
         BDPlugin.backgroundChannel(plugin)?.let {
@@ -1176,17 +1178,6 @@ internal object TaskCoordinator {
 
         val prefs = PreferenceManager.getDefaultSharedPreferences(appContext)
         BDPlugin.requireWifi = RequireWiFi.entries[prefs.getInt(BDPlugin.keyRequireWiFi, 0)]
-        val activeLogicalDepIds = if (!isResume && !bypassGates && !isChild && !isChunk) {
-            buildSet {
-                for (id in task.options?.startAfterTaskIds ?: emptyList()) {
-                    if (id.isNotEmpty() && LogicalTaskManager.hasTask(appContext, id)) {
-                        add(id)
-                    }
-                }
-            }
-        } else {
-            emptySet()
-        }
 
         val decisionSucceeded = coordinatorMutex.withLock {
             store.inTransaction {
@@ -1202,7 +1193,7 @@ internal object TaskCoordinator {
                     when (val depDecision = DependencyEvaluator.evaluateDependencies(
                         store,
                         task,
-                        logicalHasTask = { id -> id in activeLogicalDepIds },
+                        logicalHasTask = { false },
                         nowMs = now
                     )) {
                         EnqueueDependencyDecision.Discard -> return@inTransaction false
@@ -1222,7 +1213,7 @@ internal object TaskCoordinator {
                                 group = task.group,
                                 host = task.host(),
                                 taskType = task.taskType,
-                                parentTaskId = task.logicalParentId(),
+                                parentTaskId = effectiveParentId,
                                 priority = task.priority,
                                 creationTime = task.creationTime,
                                 state = TaskState.dependent,
@@ -1263,7 +1254,7 @@ internal object TaskCoordinator {
                             group = task.group,
                             host = task.host(),
                             taskType = task.taskType,
-                            parentTaskId = task.logicalParentId(),
+                            parentTaskId = effectiveParentId,
                             priority = task.priority,
                             creationTime = task.creationTime,
                             state = TaskState.scheduled,
@@ -1301,7 +1292,7 @@ internal object TaskCoordinator {
                         group = task.group,
                         host = task.host(),
                         taskType = task.taskType,
-                        parentTaskId = task.logicalParentId(),
+                        parentTaskId = effectiveParentId,
                         priority = task.priority,
                         creationTime = task.creationTime,
                         state = TaskState.queued,
@@ -1337,7 +1328,7 @@ internal object TaskCoordinator {
                     group = task.group,
                     host = task.host(),
                     taskType = task.taskType,
-                    parentTaskId = task.logicalParentId(),
+                    parentTaskId = effectiveParentId,
                     priority = task.priority,
                     creationTime = task.creationTime,
                     state = TaskState.running,
@@ -1400,7 +1391,8 @@ internal object TaskCoordinator {
                 appContext,
                 task,
                 effectiveNotificationConfigJson,
-                plugin = plugin
+                plugin = plugin,
+                skipEnqueuedStatusUpdate = skipEnqueuedStatusUpdate
             )
         }
 
@@ -1506,6 +1498,7 @@ internal object TaskCoordinator {
                             includeChildren = true
                         )
                         for (r in runningRows) {
+                            if (r.taskType == "LogicalTask" || r.group == TaskRunner.chunkGroup) continue
                             activeSlots[r.taskId] = r.host to r.group
                         }
                         val queuedMeta = store.queryQueuedMeta()
@@ -1638,7 +1631,7 @@ internal object TaskCoordinator {
                     finishedTaskId = task.taskId,
                     status = TaskStatus.failed,
                     nowMs = now,
-                    recordRecentCompletion = task.logicalParentId() == null
+                    recordRecentCompletion = task.compositeParentId() == null
                 )
             }
         }
@@ -1709,6 +1702,7 @@ internal object TaskCoordinator {
         val store = TaskStoreProvider.getInstance(appContext)
         val prefs = PreferenceManager.getDefaultSharedPreferences(appContext)
         val isChild = task.logicalParentId() != null
+        val chunkParentId = task.chunkParentId()
 
         // 1. Intercept WiFi re-enqueue transitions before modifying retry/terminal state
         if ((status.isFinalState() || status == TaskStatus.paused) && tasksToReEnqueue.remove(task)) {
@@ -1806,6 +1800,7 @@ internal object TaskCoordinator {
         var statusUpdateToSend: TaskStatusUpdate? = null
         var tempResumeToDeleteOnSuccess: ResumeData? = null
         var notifyLogicalChild = false
+        var notifyChunkParentId: String? = null
 
         coordinatorMutex.withLock {
             store.inTransaction {
@@ -1839,7 +1834,7 @@ internal object TaskCoordinator {
                     return@inTransaction
                 }
 
-                // Check retry eligibility on failure
+                // Check retry eligibility on failure (shared by top-level transfers and parallel chunks)
                 if (status == TaskStatus.failed && task.retries > 0) {
                     val durableBytes = retryResumeData?.requiredStartByte ?: 0L
                     val decision = RetryPolicy.evaluateRetry(
@@ -1871,6 +1866,32 @@ internal object TaskCoordinator {
                         )
                         return@inTransaction
                     }
+                }
+
+                // ParallelDownloadTask chunk: keep chunk persistence internal and route status directly to parent runner
+                if (chunkParentId != null) {
+                    notifyChunkParentId = chunkParentId
+                    if (status == TaskStatus.paused) {
+                        val existingResumeJson = row.resumeDataJson
+                        if (existingResumeJson != null) {
+                            store.upsertTask(
+                                row.copy(
+                                    state = TaskState.failedResumable,
+                                    generation = row.generation + 1L,
+                                    resumeDataJson = existingResumeJson,
+                                    canResume = true,
+                                    platformRef = null,
+                                    updatedAtMs = now
+                                )
+                            )
+                        } else {
+                            store.deleteTask(task.taskId)
+                        }
+                    } else if (status.isFinalState()) {
+                        tempResumeToDeleteOnSuccess = decodeResumeData(row.resumeDataJson)
+                        store.deleteTask(task.taskId)
+                    }
+                    return@inTransaction
                 }
 
                 val update = buildStatusUpdate(
@@ -2007,6 +2028,26 @@ internal object TaskCoordinator {
             return TransferFinishedOutcome(stale = false, willRetry = false, finalStatus = status)
         }
 
+        if (notifyChunkParentId != null) {
+            if (status == TaskStatus.failed) {
+                TransferDispatcher.cancelWorkManagerByTag(appContext, "taskId=${task.taskId}")
+            }
+            if (status.isFinalState()) {
+                if (tempResumeToDeleteOnSuccess != null) {
+                    deleteTempFilesForResumeData(appContext, task, tempResumeToDeleteOnSuccess)
+                }
+                QueueService.cleanupTaskId(task.taskId)
+            }
+            BDPlugin.parallelDownloadTaskWorkers[notifyChunkParentId]?.chunkStatusUpdate(
+                task.taskId,
+                status,
+                taskException,
+                responseBody
+            )
+            advanceQueue(appContext)
+            return TransferFinishedOutcome(stale = false, willRetry = false, finalStatus = status)
+        }
+
         val pendingRetry = retryDecision
         if (pendingRetry != null) {
             TransferDispatcher.cancelWorkManagerByTag(appContext, "taskId=${task.taskId}")
@@ -2018,18 +2059,20 @@ internal object TaskCoordinator {
                 generation = newGeneration,
                 delayMillis = pendingRetry.delaySeconds * 1000L
             )
-            emitStatusOnly(
-                task = retryTask,
-                status = TaskStatus.waitingToRetry,
-                prefs = prefs,
-                context = appContext
-            )
-            emitProgressUpdate(
-                task = retryTask,
-                progress = -4.0,
-                prefs = prefs,
-                context = appContext
-            )
+            if (chunkParentId == null) {
+                emitStatusOnly(
+                    task = retryTask,
+                    status = TaskStatus.waitingToRetry,
+                    prefs = prefs,
+                    context = appContext
+                )
+                emitProgressUpdate(
+                    task = retryTask,
+                    progress = -4.0,
+                    prefs = prefs,
+                    context = appContext
+                )
+            }
             advanceQueue(appContext)
             return TransferFinishedOutcome(stale = false, willRetry = true, finalStatus = status)
         }
@@ -2261,6 +2304,7 @@ internal object TaskCoordinator {
         if (regularIds.isEmpty()) return allSucceeded
 
         val canceledRows = ArrayList<StoredTaskRow>()
+        val canceledChildRows = ArrayList<StoredTaskRow>()
         var combinedDepPlan = DependencyCompletionPlan()
         val missingIds = ArrayList<String>()
 
@@ -2290,6 +2334,13 @@ internal object TaskCoordinator {
                         toCancelDeps.addAll(plan.toCancel)
                         toLaunchDeps.addAll(plan.toLaunch)
                         toPurgeDeps.addAll(plan.toPurge)
+                        if (row.parentTaskId == null && row.taskType == "ParallelDownloadTask") {
+                            val children = store.queryTasks(parentTaskId = row.taskId, includeChildren = true)
+                            if (children.isNotEmpty()) {
+                                val deletedChildren = store.deleteTasksByIds(children.map { it.taskId })
+                                canceledChildRows.addAll(deletedChildren)
+                            }
+                        }
                     } else {
                         missingIds.add(id)
                     }
@@ -2299,6 +2350,25 @@ internal object TaskCoordinator {
         }
 
         val prefs = PreferenceManager.getDefaultSharedPreferences(appContext)
+        for (childRow in canceledChildRows) {
+            if (childRow.state == TaskState.running) {
+                ActiveTransferRegistry.cancelActiveHooks(childRow.taskId)
+                TransferDispatcher.cancelUidtJob(appContext, childRow.taskId, childRow.platformRef)
+                TransferDispatcher.cancelWorkManagerByTag(appContext, "taskId=${childRow.taskId}")
+            } else if (childRow.state == TaskState.scheduled || childRow.state == TaskState.retrying) {
+                TransferDispatcher.cancelDelayedWakeWork(appContext, childRow.taskId)
+            }
+            val childTask = runCatching { bdJson.decodeFromString<Task>(childRow.taskJson) }.getOrNull()
+            if (childTask != null) {
+                decodeResumeData(childRow.resumeDataJson)?.let {
+                    deleteTempFilesForResumeData(appContext, childTask, it)
+                }
+                if (childTask.group == TaskRunner.chunkGroup) {
+                    runCatching { File(childTask.filePath(appContext)).delete() }
+                }
+                QueueService.cleanupTaskId(childTask.taskId)
+            }
+        }
         for (row in canceledRows) {
             val task = runCatching { bdJson.decodeFromString<Task>(row.taskJson) }.getOrNull()
             if (row.taskType == "ParallelDownloadTask") {
@@ -2329,7 +2399,7 @@ internal object TaskCoordinator {
                     if (tasksToReEnqueue.isEmpty()) {
                         WiFi.reEnqueue(null)
                     }
-                    if (isHoldingQueueActive(appContext) && task.providesStatusUpdates()) {
+                    if (row.parentTaskId == null && isHoldingQueueActive(appContext) && task.providesStatusUpdates()) {
                         val enqueuedUpdate = TaskStatusUpdate(
                             task = task,
                             taskStatus = TaskStatus.enqueued,
@@ -2342,7 +2412,7 @@ internal object TaskCoordinator {
                         )
                         postStatusUpdate(store, task, enqueuedUpdate, persistIfFinal = false)
                     }
-                } else {
+                } else if (row.parentTaskId == null) {
                     val cancelUpdate = buildStatusUpdate(task = task, status = TaskStatus.canceled)
                     emitProgressUpdate(task, -2.0, prefs, context = appContext)
                     postStatusUpdate(store, task, cancelUpdate, persistIfFinal = true)
@@ -2358,6 +2428,11 @@ internal object TaskCoordinator {
                     if (task.options?.hasOnFinishCallback() == true) {
                         Callbacks.invokeOnTaskFinishedCallback(appContext, cancelUpdate)
                     }
+                } else {
+                    if (task.group == TaskRunner.chunkGroup) {
+                        runCatching { File(task.filePath(appContext)).delete() }
+                    }
+                    QueueService.cleanupTaskId(task.taskId)
                 }
             } else {
                 TransferDispatcher.cancelWorkManagerByTag(appContext, "taskId=${row.taskId}")
@@ -2391,13 +2466,15 @@ internal object TaskCoordinator {
                 val task = raw?.let { runCatching { bdJson.decodeFromString<Task>(it) }.getOrNull() }
                 if (task?.taskId == taskId) {
                     found = true
-                    emitStatusUpdate(
-                        task = task,
-                        status = TaskStatus.canceled,
-                        prefs = PreferenceManager.getDefaultSharedPreferences(context),
-                        context = context
-                    )
-                    updateNotificationOnExternalCancel(context, task, null, wasRunning = true)
+                    if (task.compositeParentId() == null) {
+                        emitStatusUpdate(
+                            task = task,
+                            status = TaskStatus.canceled,
+                            prefs = PreferenceManager.getDefaultSharedPreferences(context),
+                            context = context
+                        )
+                        updateNotificationOnExternalCancel(context, task, null, wasRunning = true)
+                    }
                     jobScheduler.cancel(jobInfo.id)
                 }
             }
@@ -2534,14 +2611,6 @@ internal object TaskCoordinator {
         val store = TaskStoreProvider.getInstance(appContext)
         ActiveTransferRegistry.clearPendingPause(task.taskId)
         if (task.isLogicalTask() || LogicalTaskManager.hasTask(appContext, task.taskId)) {
-            coordinatorMutex.withLock {
-                store.inTransaction {
-                    val existing = store.getTask(task.taskId)
-                    if (existing?.state == TaskState.paused || existing?.state == TaskState.failedResumable) {
-                        store.deleteTask(task.taskId)
-                    }
-                }
-            }
             return LogicalTaskManager.resume(
                 appContext,
                 task,
@@ -2571,6 +2640,7 @@ internal object TaskCoordinator {
         var counter = LogicalTaskManager.reset(appContext, group)
 
         val deletedRows: List<StoredTaskRow>
+        val deletedChildRows = ArrayList<StoredTaskRow>()
         var depPlan = DependencyCompletionPlan()
 
         coordinatorMutex.withLock {
@@ -2581,6 +2651,12 @@ internal object TaskCoordinator {
                 val toLaunch = ArrayList<StoredTaskRow>()
                 val toPurge = ArrayList<StoredTaskRow>()
                 for (row in removed) {
+                    if (row.parentTaskId == null && row.taskType == "ParallelDownloadTask") {
+                        val children = store.queryTasks(parentTaskId = row.taskId, includeChildren = true)
+                        if (children.isNotEmpty()) {
+                            deletedChildRows.addAll(store.deleteTasksByIds(children.map { it.taskId }))
+                        }
+                    }
                     if (row.parentTaskId == null && row.state != TaskState.failedResumable) {
                         val plan = DependencyEvaluator.processCompletionInStore(
                             taskStore = store,
@@ -2600,6 +2676,25 @@ internal object TaskCoordinator {
         }
 
         val prefs = PreferenceManager.getDefaultSharedPreferences(appContext)
+        for (childRow in deletedChildRows) {
+            if (childRow.state == TaskState.running) {
+                ActiveTransferRegistry.cancelActiveHooks(childRow.taskId)
+                TransferDispatcher.cancelUidtJob(appContext, childRow.taskId, childRow.platformRef)
+                TransferDispatcher.cancelWorkManagerByTag(appContext, "taskId=${childRow.taskId}")
+            } else if (childRow.state == TaskState.scheduled || childRow.state == TaskState.retrying) {
+                TransferDispatcher.cancelDelayedWakeWork(appContext, childRow.taskId)
+            }
+            val childTask = runCatching { bdJson.decodeFromString<Task>(childRow.taskJson) }.getOrNull()
+            if (childTask != null) {
+                decodeResumeData(childRow.resumeDataJson)?.let {
+                    deleteTempFilesForResumeData(appContext, childTask, it)
+                }
+                if (childTask.group == TaskRunner.chunkGroup) {
+                    runCatching { File(childTask.filePath(appContext)).delete() }
+                }
+                QueueService.cleanupTaskId(childTask.taskId)
+            }
+        }
         for (row in deletedRows) {
             val task = runCatching { bdJson.decodeFromString<Task>(row.taskJson) }.getOrNull()
             if (row.taskType == "ParallelDownloadTask") {
@@ -2632,6 +2727,11 @@ internal object TaskCoordinator {
                     if (task.options?.hasOnFinishCallback() == true) {
                         Callbacks.invokeOnTaskFinishedCallback(appContext, cancelUpdate)
                     }
+                } else {
+                    if (task.group == TaskRunner.chunkGroup) {
+                        runCatching { File(task.filePath(appContext)).delete() }
+                    }
+                    QueueService.cleanupTaskId(task.taskId)
                 }
             }
         }
@@ -2700,21 +2800,12 @@ internal object TaskCoordinator {
         } else {
             TaskStoreConstants.activeStatesWithoutRetry
         }
-        val seenIds = HashSet<String>()
-        val result = ArrayList<Task>()
-        for (logicalTask in LogicalTaskManager.allTasks(appContext, group)) {
-            if (seenIds.add(logicalTask.taskId)) {
-                result.add(logicalTask)
-            }
-        }
         val rows = store.queryTasks(group = group, states = states, includeChildren = false)
-        for (row in rows) {
-            val task = runCatching { bdJson.decodeFromString<Task>(row.taskJson) }.getOrNull() ?: continue
-            if (task.logicalParentId() == null && seenIds.add(task.taskId)) {
-                result.add(task)
-            }
+        return rows.mapNotNull { row ->
+            runCatching { bdJson.decodeFromString<Task>(row.taskJson) }
+                .getOrNull()
+                ?.takeIf { it.compositeParentId() == null }
         }
-        return result
     }
 
     fun pausedTasks(context: Context, group: String?): List<Task> {
@@ -2726,13 +2817,12 @@ internal object TaskCoordinator {
         ).mapNotNull { row ->
             runCatching { bdJson.decodeFromString<Task>(row.taskJson) }
                 .getOrNull()
-                ?.takeIf { it.group != TaskRunner.chunkGroup && it.logicalParentId() == null }
+                ?.takeIf { it.compositeParentId() == null }
         }
     }
 
     suspend fun taskForId(context: Context, taskId: String): Task? {
         val appContext = context.applicationContext
-        LogicalTaskManager.taskForId(appContext, taskId)?.let { return it }
         val store = TaskStoreProvider.getInstance(appContext)
         val expired: List<StoredTaskRow>
         coordinatorMutex.withLock {
@@ -2748,12 +2838,12 @@ internal object TaskCoordinator {
             return null
         }
         return runCatching { bdJson.decodeFromString<Task>(row.taskJson) }.getOrNull()
-            ?.takeIf { it.logicalParentId() == null }
+            ?.takeIf { it.compositeParentId() == null }
     }
 
     suspend fun isTaskActive(context: Context, taskId: String): Boolean {
         val appContext = context.applicationContext
-        if (ActiveTransferRegistry.isActive(taskId) || LogicalTaskManager.hasTask(appContext, taskId)) {
+        if (ActiveTransferRegistry.isActive(taskId)) {
             return true
         }
         val row = TaskStoreProvider.getInstance(appContext).getTask(taskId)
@@ -2814,7 +2904,7 @@ internal object TaskCoordinator {
                             group = resumeData.task.group,
                             host = resumeData.task.host(),
                             taskType = resumeData.task.taskType,
-                            parentTaskId = resumeData.task.logicalParentId(),
+                            parentTaskId = resumeData.task.compositeParentId(),
                             priority = resumeData.task.priority,
                             creationTime = resumeData.task.creationTime,
                             state = TaskState.failedResumable,
@@ -2851,6 +2941,14 @@ internal object TaskCoordinator {
                 }
                 had
             }
+        }
+    }
+
+    suspend fun clearAllResumeData(context: Context): Int {
+        val appContext = context.applicationContext
+        val store = TaskStoreProvider.getInstance(appContext)
+        return coordinatorMutex.withLock {
+            store.clearAllResumeData()
         }
     }
 
@@ -2928,6 +3026,18 @@ internal object TaskCoordinator {
             }
             return
         }
+        val chunkParentId = task.chunkParentId()
+        if (chunkParentId != null) {
+            if (status != TaskStatus.enqueued && status != TaskStatus.waitingToRetry) {
+                BDPlugin.parallelDownloadTaskWorkers[chunkParentId]?.chunkStatusUpdate(
+                    task.taskId,
+                    status,
+                    taskException,
+                    responseBody
+                )
+            }
+            return
+        }
 
         if (status == TaskStatus.paused) {
             val resolvedCanResume = if (task.isLogicalTask()) {
@@ -2952,7 +3062,7 @@ internal object TaskCoordinator {
                                 group = task.group,
                                 host = task.host(),
                                 taskType = task.taskType,
-                                parentTaskId = task.logicalParentId(),
+                                parentTaskId = task.compositeParentId(),
                                 priority = task.priority,
                                 creationTime = task.creationTime,
                                 state = TaskState.paused,
@@ -2962,6 +3072,7 @@ internal object TaskCoordinator {
                                     ?: BDPlugin.notificationConfigJsonStrings[task.taskId],
                                 resumeDataJson = encodedResume,
                                 canResume = resolvedCanResume,
+                                compositeStateJson = existing?.compositeStateJson,
                                 createdAtMs = existing?.createdAtMs ?: now,
                                 updatedAtMs = now
                             )
@@ -3095,6 +3206,16 @@ internal object TaskCoordinator {
                     expectedFileSize,
                     downloadSpeed,
                     timeRemaining
+                )
+            }
+            return
+        }
+        val chunkParentId = task.chunkParentId()
+        if (chunkParentId != null) {
+            if (progress in 0.0..1.0) {
+                BDPlugin.parallelDownloadTaskWorkers[chunkParentId]?.chunkProgressUpdate(
+                    task.taskId,
+                    progress
                 )
             }
             return
@@ -3288,7 +3409,7 @@ internal object TaskCoordinator {
                         finishedTaskId = task.taskId,
                         status = TaskStatus.canceled,
                         nowMs = clock(),
-                        recordRecentCompletion = task.logicalParentId() == null
+                        recordRecentCompletion = task.compositeParentId() == null
                     )
                 }
             }
@@ -3351,7 +3472,7 @@ internal object TaskCoordinator {
                     finishedTaskId = task.taskId,
                     status = TaskStatus.failed,
                     nowMs = clock(),
-                    recordRecentCompletion = task.logicalParentId() == null
+                    recordRecentCompletion = task.compositeParentId() == null
                 )
             }
         }

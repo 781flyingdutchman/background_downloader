@@ -70,6 +70,28 @@ func logicalParentId(task: Task) -> String? {
     return task.options?.subTaskOptions?.parentTaskId
 }
 
+private struct ChunkTaskMeta: Decodable {
+    let parentTaskId: String?
+}
+
+/// Returns the parent ParallelDownloadTask's taskId if [task] is a parallel chunk task, otherwise nil
+func chunkParentId(task: Task) -> String? {
+    guard task.group == chunkGroup,
+          !task.metaData.isEmpty,
+          let data = task.metaData.data(using: .utf8),
+          let decoded = try? JSONDecoder().decode(ChunkTaskMeta.self, from: data),
+          let parentId = decoded.parentTaskId,
+          !parentId.isEmpty else {
+        return nil
+    }
+    return parentId
+}
+
+/// Returns the composite parent ID for either a logical sub-task or a parallel chunk task
+func compositeParentId(task: Task) -> String? {
+    return logicalParentId(task: task) ?? chunkParentId(task: task)
+}
+
 /// True if this state is not a final state (i.e. more changes may happen)
 func isNotFinalState(status: TaskStatus) -> Bool {
     return status == .enqueued || status == .running || status == .waitingToRetry || status == .paused
@@ -498,7 +520,8 @@ func getHost(_ task: Task) -> String  {
 /// Calculate progress, network speed and time remaining, and send this at an appropriate
 /// interval to the Dart side
 func updateProgress(task: Task, generation: Int64? = nil, totalBytesExpected: Int64, totalBytesDone: Int64) {
-    let info = ActiveTransferRegistry.shared.readState(taskId: task.taskId, generation: generation) { state in
+    let resolvedGen = generation ?? TaskStore.shared.getTask(taskId: task.taskId)?.generation
+    let info = ActiveTransferRegistry.shared.readState(taskId: task.taskId, generation: resolvedGen) { state in
         (
             lastProgressUpdateTime: state?.lastProgressUpdateTime ?? 0.0,
             lastProgressValue: state?.lastProgressValue ?? 0.0,
@@ -523,7 +546,7 @@ func updateProgress(task: Task, generation: Int64? = nil, totalBytesExpected: In
             let timeRemaining: TimeInterval = newNetworkSpeed > 0 && newNetworkSpeed.isFinite && remainingBytes >= 0
                 ? (remainingBytes / newNetworkSpeed / 1000000.0)
                 : -1.0
-            ActiveTransferRegistry.shared.withState(taskId: task.taskId, generation: generation) { state in
+            ActiveTransferRegistry.shared.withState(taskId: task.taskId, generation: resolvedGen) { state in
                 state.lastProgressUpdateTime = now
                 state.lastProgressValue = progress
                 state.lastTotalBytesDone = totalBytesDone
@@ -576,6 +599,12 @@ func processProgressUpdate(task: Task, progress: Double, expectedFileSize: Int64
         )
         return
     }
+    if let chunkParent = chunkParentId(task: task) {
+        if progress >= 0.0 && progress <= 1.0 {
+            ParallelDownloader.getDownload(for: chunkParent)?.chunkProgressUpdate(chunkTaskId: task.taskId, progress: progress)
+        }
+        return
+    }
     if let onNativeTaskProgressChange = BDPlugin.onNativeTaskProgressChange {
         onNativeTaskProgressChange(task, progress)
     }
@@ -595,7 +624,7 @@ func processProgressUpdate(task: Task, progress: Double, expectedFileSize: Int64
 
 /// Record whether [task] supports pause/resume natively
 func processCanResume(task: Task, taskCanResume: Bool) {
-    if logicalParentId(task: task) != nil {
+    if compositeParentId(task: task) != nil {
         return
     }
     ActiveTransferRegistry.shared.setCanResume(taskId: task.taskId, canResume: taskCanResume)

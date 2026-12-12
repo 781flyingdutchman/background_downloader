@@ -276,4 +276,45 @@ class TaskCoordinatorTest {
         ActiveTransferRegistry.unregister("t1", 1L)
         assertFalse(ActiveTransferRegistry.isActive("t1"))
     }
+
+    @Test
+    fun compositeParentIdAndLogicalDependencyLookupFromTaskStore() {
+        val logicalChild = makeTask(
+            "log-child",
+            options = TaskOptions(subTaskOptions = SubTaskOptions(parentTaskId = "log-parent"))
+        )
+        assertEquals("log-parent", logicalChild.logicalParentId())
+        assertEquals("log-parent", logicalChild.compositeParentId())
+
+        val chunkTask = Task(
+            taskId = "chunk-1",
+            url = "https://example.com/file.bin",
+            filename = "c1",
+            headers = emptyMap(),
+            baseDirectory = BaseDirectory.applicationDocuments,
+            group = TaskRunner.chunkGroup,
+            updates = Updates.statusAndProgress,
+            retries = 0,
+            retriesRemaining = 0,
+            priority = 5,
+            creationTime = 1000L,
+            metaData = """{"parentTaskId":"pd-parent","from":0,"to":99}""",
+            taskType = "DownloadTask"
+        )
+        assertEquals(null, chunkTask.logicalParentId())
+        assertEquals("pd-parent", chunkTask.chunkParentId())
+        assertEquals("pd-parent", chunkTask.compositeParentId())
+
+        val normalTask = makeTask("plain")
+        assertEquals(null, normalTask.chunkParentId())
+        assertEquals(null, normalTask.compositeParentId())
+
+        // DependencyEvaluator sees active & paused LogicalTasks directly in TaskStore
+        val store = InMemoryTaskStore()
+        val logicalParent = makeTask("log-p", taskType = "LogicalTask", allowPause = true)
+        store.upsertTask(makeRow(logicalParent, state = TaskState.running))
+        assertTrue(DependencyEvaluator.isTaskActive(store, "log-p") { false })
+        store.upsertTask(makeRow(logicalParent, state = TaskState.paused))
+        assertTrue(DependencyEvaluator.isTaskActive(store, "log-p") { false })
+    }
 }

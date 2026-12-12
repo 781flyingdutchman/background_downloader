@@ -411,4 +411,158 @@ final class TaskCoordinatorTests: XCTestCase {
         let poppedProg = taskStore.popAllUndeliveredEvents(eventType: TaskStoreConstants.eventTypeProgress)
         XCTAssertNotNil(poppedProg["evt-1"])
     }
+
+    func testCompositeParentIdSlotExclusionAndNativeChunkRouting() async {
+        // 1. compositeParentId identifies both logical sub-tasks and chunkGroup tasks
+        let subTask = makeTask(
+            id: "sub-task-1",
+            options: TaskOptions(subTaskOptions: SubTaskOptions(parentTaskId: "log-parent"))
+        )
+        XCTAssertEqual(logicalParentId(task: subTask), "log-parent")
+        XCTAssertEqual(compositeParentId(task: subTask), "log-parent")
+
+        let chunkTask = Task(
+            url: "https://example.com/chunk.bin",
+            filename: "c1",
+            baseDirectory: BaseDirectory.temporary.rawValue,
+            group: chunkGroup,
+            updates: Updates.statusChangeAndProgressUpdates.rawValue,
+            metaData: "{\"parentTaskId\":\"pd-parent\",\"from\":\"0\",\"to\":\"99\"}",
+            taskType: "DownloadTask"
+        )
+        XCTAssertNil(logicalParentId(task: chunkTask))
+        XCTAssertEqual(chunkParentId(task: chunkTask), "pd-parent")
+        XCTAssertEqual(compositeParentId(task: chunkTask), "pd-parent")
+
+        // 2. SlotScheduler excludes LogicalTask parents and children from active slot usage
+        let nowMs: Int64 = 1000
+        let logicalParentRow = StoredTaskRow(
+            taskId: "log-parent",
+            group: "hls",
+            host: "example.com",
+            taskType: "LogicalTask",
+            parentTaskId: nil,
+            priority: 5,
+            creationTime: 100,
+            state: .running,
+            generation: 1,
+            taskJson: "{}",
+            compositeStateJson: "{\"taskId\":\"log-parent\"}",
+            createdAtMs: nowMs,
+            updatedAtMs: nowMs
+        )
+        let logicalChildRow = StoredTaskRow(
+            taskId: "log-child",
+            group: "hls",
+            host: "example.com",
+            taskType: "DownloadTask",
+            parentTaskId: "log-parent",
+            priority: 5,
+            creationTime: 101,
+            state: .running,
+            generation: 1,
+            taskJson: "{}",
+            createdAtMs: nowMs,
+            updatedAtMs: nowMs
+        )
+        let selected = SlotScheduler.selectNextToStart(
+            config: HoldingQueueConfig(isActive: true, maxConcurrent: 1, maxConcurrentByHost: 1, maxConcurrentByGroup: 1),
+            queued: [QueuedTaskMeta(taskId: "q-next", priority: 5, creationTime: 102, host: "example.com", group: "hls")],
+            running: [logicalParentRow, logicalChildRow]
+        )
+        XCTAssertEqual(selected, ["q-next"])
+
+        // 3. completeTransferSync preserves compositeStateJson on paused LogicalTask
+        taskStore.upsertTask(logicalParentRow)
+        let pausedLogical = Task(
+            taskId: "log-parent",
+            url: "https://example.com/p",
+            filename: "p",
+            baseDirectory: BaseDirectory.applicationDocuments.rawValue,
+            group: "hls",
+            updates: Updates.statusChangeAndProgressUpdates.rawValue,
+            allowPause: true,
+            taskType: "LogicalTask",
+            protocolName: "hls"
+        )
+        coordinator.completeTransferSync(task: pausedLogical, generation: nil, status: .paused)
+        let pausedRow = taskStore.getTask(taskId: "log-parent")
+        XCTAssertEqual(pausedRow?.state, .paused)
+        XCTAssertEqual(pausedRow?.compositeStateJson, "{\"taskId\":\"log-parent\"}")
+        let allPaused = coordinator.pausedTasksJsonStrings(group: nil)
+        XCTAssertEqual(allPaused.count, 1)
+        await outbox.flush()
+        let logParentEvents = taskStore.popAllUndeliveredEvents(eventType: TaskStoreConstants.eventTypeStatus)
+        XCTAssertNotNil(logParentEvents["log-parent"])
+
+        // 4. Chunk completion and retry do NOT leak into EventOutbox or pausedTasks
+        let chunkRow = StoredTaskRow(
+            taskId: chunkTask.taskId,
+            group: chunkGroup,
+            host: "example.com",
+            taskType: "DownloadTask",
+            parentTaskId: "pd-parent",
+            priority: 5,
+            creationTime: 200,
+            state: .running,
+            generation: 1,
+            taskJson: jsonStringFor(task: chunkTask)!,
+            createdAtMs: nowMs,
+            updatedAtMs: nowMs
+        )
+        taskStore.upsertTask(chunkRow)
+        coordinator.completeTransferSync(task: chunkTask, generation: 1, status: .paused, resumeData: Data("res".utf8))
+        XCTAssertEqual(taskStore.getTask(taskId: chunkTask.taskId)?.state, .paused)
+        XCTAssertEqual(coordinator.pausedTasksJsonStrings(group: chunkGroup).count, 0)
+
+        let retryingChunk = chunkTask.copyWith(retries: 1, retriesRemaining: 1)
+        taskStore.upsertTask(
+            StoredTaskRow(
+                taskId: retryingChunk.taskId,
+                group: chunkGroup,
+                host: "example.com",
+                taskType: "DownloadTask",
+                parentTaskId: "pd-parent",
+                priority: 5,
+                creationTime: 200,
+                state: .running,
+                generation: 2,
+                taskJson: jsonStringFor(task: retryingChunk)!,
+                createdAtMs: nowMs,
+                updatedAtMs: nowMs
+            )
+        )
+        coordinator.completeTransferSync(task: retryingChunk, generation: 2, status: .failed)
+        XCTAssertEqual(taskStore.getTask(taskId: retryingChunk.taskId)?.state, .retrying)
+        await outbox.flush()
+        XCTAssertTrue(taskStore.popAllUndeliveredEvents(eventType: TaskStoreConstants.eventTypeStatus).isEmpty)
+
+        // 5. updateProgress(generation: nil) preserves mimeType/charSet stored under TaskStore generation
+        let mimeTaskId = "mime-preserve-\(UUID().uuidString)"
+        let mimeTask = makeTask(id: mimeTaskId)
+        let sharedRow = StoredTaskRow(
+            taskId: mimeTaskId,
+            group: mimeTask.group,
+            host: "example.com",
+            taskType: mimeTask.taskType,
+            parentTaskId: nil,
+            priority: mimeTask.priority,
+            creationTime: mimeTask.creationTime,
+            state: .running,
+            generation: 1,
+            taskJson: jsonStringFor(task: mimeTask)!,
+            createdAtMs: nowMs,
+            updatedAtMs: nowMs
+        )
+        TaskStore.shared.upsertTask(sharedRow)
+        defer {
+            _ = TaskStore.shared.deleteTask(taskId: mimeTaskId)
+            ActiveTransferRegistry.shared.removeState(taskId: mimeTaskId, expectedGeneration: 1)
+        }
+        ActiveTransferRegistry.shared.setMimeType("application/zip", charSet: nil, taskId: mimeTaskId, generation: 1)
+        updateProgress(task: mimeTask, totalBytesExpected: 1000, totalBytesDone: 500)
+        let preserved = ActiveTransferRegistry.shared.mimeAndCharSet(taskId: mimeTaskId, generation: 1)
+        XCTAssertEqual(preserved.0, "application/zip")
+        XCTAssertNil(preserved.1)
+    }
 }

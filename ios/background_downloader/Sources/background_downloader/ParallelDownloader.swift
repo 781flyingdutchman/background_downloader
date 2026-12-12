@@ -61,23 +61,28 @@ func scheduleParallelDownload(
         let session = UrlSessionDelegate.createConfiguredForegroundSession()
         return await withCheckedContinuation { continuation in
             let dataTask = session.dataTask(with: request) { (data, response, error) in
-                if let httpResponse = response as? HTTPURLResponse, error == nil {
-                    if httpResponse.statusCode == 404 {
-                        os_log("URL not found for taskId %@", log: log, type: .info, effectiveTask.taskId)
-                    }
-                    else if !parallelDownload.start(responseStatusCode: httpResponse.statusCode, contentLengthFromHeader: Int64(httpResponse.value(forHTTPHeaderField: "Content-Length") ?? "-1") ?? -1, responseHeaders: httpResponse.allHeaderFields ) {
-                        os_log("Cannot chunk or enqueue download", log: log, type: .info)
-                    } else {
-                        if !skipEnqueuedStatusUpdate {
-                            processStatusUpdate(task: effectiveTask, status: TaskStatus.enqueued)
+                _Concurrency.Task {
+                    if let httpResponse = response as? HTTPURLResponse, error == nil {
+                        if httpResponse.statusCode == 404 {
+                            os_log("URL not found for taskId %@", log: log, type: .info, effectiveTask.taskId)
+                        } else if !(await parallelDownload.start(
+                            responseStatusCode: httpResponse.statusCode,
+                            contentLengthFromHeader: Int64(httpResponse.value(forHTTPHeaderField: "Content-Length") ?? "-1") ?? -1,
+                            responseHeaders: httpResponse.allHeaderFields
+                        )) {
+                            os_log("Cannot chunk or enqueue download", log: log, type: .info)
+                        } else {
+                            if !skipEnqueuedStatusUpdate {
+                                processStatusUpdate(task: effectiveTask, status: TaskStatus.enqueued)
+                            }
+                            continuation.resume(returning: true)
+                            return
                         }
-                        continuation.resume(returning: true)
-                        return
+                    } else {
+                        os_log("Error making HEAD request for taskId %@", log: log, type: .info, effectiveTask.taskId)
                     }
-                } else {
-                    os_log("Error making HEAD request for taskId %@", log: log, type: .info, effectiveTask.taskId)
+                    continuation.resume(returning: false)
                 }
-                continuation.resume(returning: false)
             }
             dataTask.priority = 1 - Float(effectiveTask.priority) / 10
             dataTask.resume()
@@ -140,7 +145,6 @@ public class ParallelDownloader: NSObject {
     }
 
     private let stateLock = NSLock()
-    private var retryWorkItems: [String: DispatchWorkItem] = [:]
     private var isFinished = false
     var parentTask: Task
     var chunks: [Chunk] = []
@@ -162,7 +166,7 @@ public class ParallelDownloader: NSObject {
     /// the content length and header fields
     ///
     /// Returns false if start was unsuccessful
-    public func start(responseStatusCode: Int, contentLengthFromHeader: Int64, responseHeaders: [AnyHashable: Any]) -> Bool {
+    public func start(responseStatusCode: Int, contentLengthFromHeader: Int64, responseHeaders: [AnyHashable: Any]) async -> Bool {
         if !(200...206).contains(responseStatusCode) {
             os_log("TaskId %@ returned response code %d", log: log, type: .info, parentTask.taskId, responseStatusCode)
             return false
@@ -192,13 +196,18 @@ public class ParallelDownloader: NSObject {
         extractContentType(responseHeaders: responseHeaders, task: self.parentTask)
         ParallelDownloader.setDownload(self, for: parentTask.taskId)
         chunks = createChunks(task: parentTask, contentLength: parallelDownloadContentLength)
-        let success = !chunks.isEmpty && enqueueChunkTasks()
-        if success {
+        let enqueued: Bool
+        if chunks.isEmpty {
+            enqueued = false
+        } else {
+            enqueued = await enqueueChunkTasks()
+        }
+        if enqueued {
             processCanResume(task: parentTask, taskCanResume: parentTask.allowPause)
         } else {
             ParallelDownloader.removeDownload(for: parentTask.taskId)
         }
-        return success
+        return enqueued
     }
     
     /// resume: reconstruct [chunks] and enqueue non-complete chunk tasks natively
@@ -225,15 +234,27 @@ public class ParallelDownloader: NSObject {
         var enqueuedChunkIds = [String]()
         for chunk in chunkList where chunk.status != .complete {
             let chunkResumeData = TaskCoordinator.shared.getResumeData(taskId: chunk.task.taskId)?.data ?? ""
-            let ok = await BDPlugin.instance.enqueueChunkTask(
-                chunkTask: chunk.task,
-                resumeDataAsBase64String: chunkResumeData
+            guard let chunkTaskJson = jsonStringFor(task: chunk.task) else {
+                if !enqueuedChunkIds.isEmpty {
+                    _ = await TaskCoordinator.shared.cancel(taskIds: enqueuedChunkIds)
+                }
+                ParallelDownloader.removeDownload(for: parentTask.taskId)
+                return false
+            }
+            let ok = await TaskCoordinator.shared.enqueue(
+                taskJsonString: chunkTaskJson,
+                decodedTask: chunk.task,
+                notificationConfigJsonString: nil,
+                resumeDataAsBase64String: chunkResumeData,
+                isResume: !chunkResumeData.isEmpty,
+                bypassHoldingQueue: true,
+                skipEnqueuedStatusUpdate: true
             )
             if ok {
                 enqueuedChunkIds.append(chunk.task.taskId)
             } else {
                 if !enqueuedChunkIds.isEmpty {
-                    await BDPlugin.instance.cancelTasksNatively(taskIds: enqueuedChunkIds)
+                    _ = await TaskCoordinator.shared.cancel(taskIds: enqueuedChunkIds)
                 }
                 ParallelDownloader.removeDownload(for: parentTask.taskId)
                 return false
@@ -278,18 +299,32 @@ public class ParallelDownloader: NSObject {
         return chunksList
     }
     
-    /// Enqueues all chunk tasks and returns true if successful
-    ///
-    /// Enqueue request is posted to Dart side
-    func enqueueChunkTasks() -> Bool {
-        let jsonEncoder = JSONEncoder()
+    /// Enqueues all chunk tasks natively through TaskCoordinator
+    func enqueueChunkTasks() async -> Bool {
+        var enqueuedIds = [String]()
         for chunk in chunks {
-            guard let taskAsJsonData = try? jsonEncoder.encode(chunk.task)
-            else {
+            guard let taskJson = jsonStringFor(task: chunk.task) else {
+                if !enqueuedIds.isEmpty {
+                    _ = await TaskCoordinator.shared.cancel(taskIds: enqueuedIds)
+                }
                 return false
             }
-            if !postOnBackgroundChannel(method: "enqueueChild", task: parentTask, arg: String(data: taskAsJsonData, encoding: .utf8) as Any) {
-                os_log("Could not enqueue child task for chunk", log: log, type: .info)
+            let ok = await TaskCoordinator.shared.enqueue(
+                taskJsonString: taskJson,
+                decodedTask: chunk.task,
+                notificationConfigJsonString: nil,
+                resumeDataAsBase64String: "",
+                isResume: false,
+                bypassHoldingQueue: true,
+                skipEnqueuedStatusUpdate: true
+            )
+            if ok {
+                enqueuedIds.append(chunk.task.taskId)
+            } else {
+                os_log("Could not enqueue child task for chunk %@", log: log, type: .info, chunk.task.taskId)
+                if !enqueuedIds.isEmpty {
+                    _ = await TaskCoordinator.shared.cancel(taskIds: enqueuedIds)
+                }
                 return false
             }
         }
@@ -298,56 +333,12 @@ public class ParallelDownloader: NSObject {
     
     /// Process incoming [status] update for a chunk with [chunkTaskId]
     ///
-    /// If status is failure, may include [taskException] and [responseBody]
+    /// [TaskCoordinator] handles chunk retries natively before delivering terminal failures here.
     func chunkStatusUpdate(chunkTaskId: String, status: TaskStatus, taskException: TaskException?, responseBody: String?) {
-        let shouldRetry: (chunk: Chunk, waitTimeSeconds: Int)? = stateLock.withLock {
-            guard !isFinished, let chunk = chunks.first(where: { $0.task.taskId == chunkTaskId }) else {
-                return nil
-            }
-            if status == .failed && chunk.task.retriesRemaining > 0 {
-                chunk.task.retriesRemaining -= 1
-                let waitTimeSeconds = 2 << min(chunk.task.retries - chunk.task.retriesRemaining - 1, 8)
-                return (chunk, waitTimeSeconds)
-            }
-            return nil
-        }
-        if let retry = shouldRetry {
-            os_log("Chunk with taskId %@ failed, waiting %d seconds to retry; %d retries remaining", log: log, type: .info, retry.chunk.task.taskId, retry.waitTimeSeconds, retry.chunk.task.retriesRemaining)
-            var workItem: DispatchWorkItem!
-            workItem = DispatchWorkItem { [weak self] in
-                guard let self = self else { return }
-                let canProceed = self.stateLock.withLock { () -> Bool in
-                    _ = self.retryWorkItems.removeValue(forKey: chunkTaskId)
-                    return !self.isFinished && !(workItem?.isCancelled ?? true)
-                }
-                guard canProceed else { return }
-                guard let chunkTaskJson = jsonStringFor(task: retry.chunk.task),
-                      postOnBackgroundChannel(
-                        method: "enqueueChild",
-                        task: self.parentTask,
-                        arg: chunkTaskJson
-                      ) else {
-                    self.chunkStatusUpdate(chunkTaskId: chunkTaskId, status: .failed, taskException: taskException, responseBody: responseBody)
-                    return
-                }
-            }
-            let scheduled = stateLock.withLock { () -> Bool in
-                guard !isFinished else { return false }
-                retryWorkItems[chunkTaskId]?.cancel()
-                retryWorkItems[chunkTaskId] = workItem
-                return true
-            }
-            if scheduled {
-                DispatchQueue.main.asyncAfter(deadline: .now() + Double(retry.waitTimeSeconds), execute: workItem)
-            }
-            return
-        }
-        // no retry
         let newStatusUpdate: TaskStatus? = stateLock.withLock {
             guard !isFinished, let chunk = chunks.first(where: { $0.task.taskId == chunkTaskId }) else {
                 return nil
             }
-            retryWorkItems.removeValue(forKey: chunkTaskId)?.cancel()
             return updateChunkStatus(chunk: chunk, status: status)
         }
         if let newStatusUpdate = newStatusUpdate {
@@ -536,16 +527,27 @@ public class ParallelDownloader: NSObject {
         return .complete
     }
     
+    /// Cancel only chunk tasks and local state without emitting a duplicate parent `.canceled` update
+    func cancelChunksOnly() {
+        let shouldCancel = stateLock.withLock { () -> Bool in
+            guard !isFinished else { return false }
+            isFinished = true
+            return true
+        }
+        guard shouldCancel else { return }
+        cancelAllChunkTasks()
+        removeChunkFiles()
+        let taskId = parentTask.taskId
+        let gen = TaskStore.shared.getTask(taskId: taskId)?.generation
+        ActiveTransferRegistry.shared.removeState(taskId: taskId, expectedGeneration: gen)
+        ParallelDownloader.removeDownload(for: taskId)
+        TaskCoordinator.shared.onParallelTaskFinished()
+    }
+
     /// Cancel this task
     ///
     /// Cancels all chunk tasks and completes the task with [TaskStatus.canceled]
     func cancelTask() {
-        stateLock.withLock {
-            for workItem in retryWorkItems.values {
-                workItem.cancel()
-            }
-            retryWorkItems.removeAll()
-        }
         cancelAllChunkTasks()
         finishTask(status: .canceled)
     }
@@ -555,11 +557,7 @@ public class ParallelDownloader: NSObject {
     /// Pauses all non-complete chunk tasks natively
     func pauseTask() async -> Bool {
         let chunksToPause: [Chunk] = stateLock.withLock {
-            for workItem in retryWorkItems.values {
-                workItem.cancel()
-            }
-            retryWorkItems.removeAll()
-            return chunks.filter { $0.status != .complete }
+            chunks.filter { $0.status != .complete }
         }
         for chunk in chunksToPause {
             _ = await BDPlugin.instance.pauseSingleTask(taskId: chunk.task.taskId)
@@ -600,10 +598,6 @@ public class ParallelDownloader: NSObject {
                 return (false, nil, nil, nil)
             }
             isFinished = true
-            for workItem in retryWorkItems.values {
-                workItem.cancel()
-            }
-            retryWorkItems.removeAll()
             return (true, taskException, responseBody, responseHeaders)
         }
         guard shouldFinish else { return }

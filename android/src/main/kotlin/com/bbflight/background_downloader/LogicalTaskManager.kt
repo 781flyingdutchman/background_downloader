@@ -334,7 +334,6 @@ object LogicalTaskManager {
         return mutexFor(task.taskId).withLock {
             val record = getOrLoadRecord(appContext, task.taskId) ?: return@withLock false
             if (record.status.isFinalState()) return@withLock false
-            TaskCoordinator.deletePausedAndResumeData(appContext, task.taskId)
             record.task = task
             if (notificationConfigJsonString != null) {
                 record.notificationConfigJsonString = notificationConfigJsonString
@@ -892,6 +891,12 @@ object LogicalTaskManager {
             }
         }
         updateParentNotification(context, record, finalUpdate.taskStatus, record.baseProgress)
+        activeRecords.remove(taskId)
+        inMemorySubTaskProgress.remove(taskId)
+        lastProgressEmitTime.remove(taskId)
+        lastProgressEmitValue.remove(taskId)
+        BDPlugin.notificationConfigJsonStrings.remove(taskId)
+        deleteRecordDirectory(context, taskId)
         TaskRunner.processStatusUpdate(
             record.task,
             finalUpdate.taskStatus,
@@ -904,12 +909,6 @@ object LogicalTaskManager {
             charSet = finalUpdate.charSet,
             context = context
         )
-        activeRecords.remove(taskId)
-        inMemorySubTaskProgress.remove(taskId)
-        lastProgressEmitTime.remove(taskId)
-        lastProgressEmitValue.remove(taskId)
-        BDPlugin.notificationConfigJsonStrings.remove(taskId)
-        deleteRecordDirectory(context, taskId)
     }
 
     private suspend fun updateParentNotification(
@@ -964,8 +963,9 @@ object LogicalTaskManager {
     private suspend fun getOrLoadRecord(context: Context, taskId: String): LogicalTaskRecord? {
         activeRecords[taskId]?.let { return it }
         return withContext(Dispatchers.IO) {
-            val raw = NativeStore.getInstance(context)
-                .get(NativeStoreNamespaces.LOGICAL_TASKS, taskId)
+            val raw = TaskStoreProvider.getInstance(context.applicationContext)
+                .getTask(taskId)
+                ?.compositeStateJson
                 ?: return@withContext null
             try {
                 val decoded = bdJson.decodeFromString<LogicalTaskRecord>(raw)
@@ -979,9 +979,14 @@ object LogicalTaskManager {
 
     private suspend fun loadAllPersistedRecords(context: Context): List<LogicalTaskRecord> {
         return withContext(Dispatchers.IO) {
-            val stored = NativeStore.getInstance(context).getAll(NativeStoreNamespaces.LOGICAL_TASKS)
+            val rows = TaskStoreProvider.getInstance(context.applicationContext).queryTasks(
+                states = setOf(TaskState.running, TaskState.paused),
+                includeChildren = false
+            )
             val byId = LinkedHashMap<String, LogicalTaskRecord>()
-            for ((taskId, raw) in stored) {
+            for (row in rows) {
+                if (row.taskType != "LogicalTask") continue
+                val raw = row.compositeStateJson ?: continue
                 try {
                     val rec = bdJson.decodeFromString<LogicalTaskRecord>(raw)
                     if (!rec.status.isFinalState()) {
@@ -989,7 +994,7 @@ object LogicalTaskManager {
                         byId[rec.task.taskId] = cached
                     }
                 } catch (e: Exception) {
-                    Log.w(TAG, "Skipping undecodable LogicalTaskRecord $taskId: $e")
+                    Log.w(TAG, "Skipping undecodable LogicalTaskRecord ${row.taskId}: $e")
                 }
             }
             activeRecords.values.forEach { rec ->
@@ -1004,11 +1009,62 @@ object LogicalTaskManager {
     private suspend fun persistRecord(context: Context, record: LogicalTaskRecord) {
         withContext(Dispatchers.IO) {
             try {
-                NativeStore.getInstance(context).put(
-                    NativeStoreNamespaces.LOGICAL_TASKS,
-                    record.task.taskId,
-                    bdJson.encodeToString(record)
-                )
+                val appContext = context.applicationContext ?: context
+                val store = TaskStoreProvider.getInstance(appContext)
+                val now = System.currentTimeMillis()
+                val encodedComposite = bdJson.encodeToString(record)
+                val encodedTask = bdJson.encodeToString(record.task)
+                val targetState = if (record.status == TaskStatus.paused) {
+                    TaskState.paused
+                } else {
+                    TaskState.running
+                }
+                store.inTransaction {
+                    val existing = store.getTask(record.task.taskId)
+                    val generation = if (existing != null) {
+                        if (existing.state != targetState) existing.generation + 1L else existing.generation
+                    } else {
+                        1L
+                    }
+                    val resolvedCanResume = if (targetState == TaskState.paused) {
+                        BDPlugin.getTaskCanResume(record.task.taskId) ?: record.task.allowPause
+                    } else {
+                        existing?.canResume
+                    }
+                    val resolvedResumeJson = if (targetState == TaskState.paused) {
+                        existing?.resumeDataJson ?: if (resolvedCanResume == true) {
+                            bdJson.encodeToString(ResumeData(record.task, "", 0L, null))
+                        } else {
+                            null
+                        }
+                    } else {
+                        null
+                    }
+                    store.upsertTask(
+                        StoredTaskRow(
+                            taskId = record.task.taskId,
+                            group = record.task.group,
+                            host = record.task.host(),
+                            taskType = record.task.taskType,
+                            parentTaskId = null,
+                            priority = record.task.priority,
+                            creationTime = record.task.creationTime,
+                            state = targetState,
+                            generation = generation,
+                            taskJson = encodedTask,
+                            notificationConfigJson = record.notificationConfigJsonString
+                                ?: existing?.notificationConfigJson
+                                ?: BDPlugin.notificationConfigJsonStrings[record.task.taskId],
+                            resumeDataJson = resolvedResumeJson,
+                            canResume = resolvedCanResume,
+                            retryHighWaterBytes = existing?.retryHighWaterBytes ?: 0L,
+                            retryTotalUsed = existing?.retryTotalUsed ?: 0,
+                            compositeStateJson = encodedComposite,
+                            createdAtMs = existing?.createdAtMs ?: now,
+                            updatedAtMs = now
+                        )
+                    )
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to persist LogicalTask record ${record.task.taskId}: $e")
             }
@@ -1018,8 +1074,8 @@ object LogicalTaskManager {
     private suspend fun deleteRecordDirectory(context: Context, taskId: String) {
         withContext(Dispatchers.IO) {
             try {
-                NativeStore.getInstance(context)
-                    .delete(NativeStoreNamespaces.LOGICAL_TASKS, taskId)
+                TaskStoreProvider.getInstance(context.applicationContext ?: context)
+                    .deleteTask(taskId)
                 taskRootDir(context, taskId)?.deleteRecursively()
             } catch (e: Exception) {
                 Log.d(TAG, "Failed to delete directory for $taskId: $e")

@@ -446,4 +446,84 @@ class TaskStoreTests: XCTestCase {
         XCTAssertEqual(taskStore.getSetting(key: "one"), "1")
         XCTAssertEqual(secondStore.getSetting(key: "two"), "2")
     }
+
+    func testMigrateLogicalTasksIfNeededRunsAfterV1ToV2AndCleansNativeStore() throws {
+        let runningLogical = makeTask(id: "log-run", group: "hls", taskType: "LogicalTask", protocolName: "hls")
+        let pausedLogical = makeTask(id: "log-pause", group: "s3", taskType: "LogicalTask", protocolName: "s3")
+        let legacyPausedLogical = makeTask(id: "log-legacy-paused", group: "tus", taskType: "LogicalTask", protocolName: "tus")
+
+        let runningDict: [String: Any] = [
+            "taskId": "log-run",
+            "protocol": "hls",
+            "group": "hls",
+            "logicalTaskJsonString": jsonStringFor(task: runningLogical)!,
+            "notificationConfigJsonString": "{\"running\":{\"title\":\"Running\"}}",
+            "status": TaskStatus.running.rawValue
+        ]
+        let pausedDict: [String: Any] = [
+            "taskId": "log-pause",
+            "protocol": "s3",
+            "group": "s3",
+            "logicalTaskJsonString": jsonStringFor(task: pausedLogical)!,
+            "status": TaskStatus.paused.rawValue
+        ]
+        nativeStore.put(
+            namespace: .logicalTasks,
+            key: "log-run",
+            payload: String(data: try JSONSerialization.data(withJSONObject: runningDict), encoding: .utf8)!
+        )
+        nativeStore.put(
+            namespace: .logicalTasks,
+            key: "log-pause",
+            payload: String(data: try JSONSerialization.data(withJSONObject: pausedDict), encoding: .utf8)!
+        )
+        nativeStore.put(
+            namespace: .pausedTasks,
+            key: "log-legacy-paused",
+            payload: jsonStringFor(task: legacyPausedLogical)!
+        )
+
+        // Simulate Phase 2B upgrade where migrated_v1_to_v2 is already "1"
+        XCTAssertTrue(
+            TaskStoreMigrator.migrateV1ToV2(
+                nativeStore: nativeStore,
+                taskStore: taskStore,
+                nowMs: 1000,
+                includeLogicalTasks: false
+            )
+        )
+        XCTAssertNil(taskStore.getTask(taskId: "log-run"))
+        XCTAssertNil(taskStore.getTask(taskId: "log-pause"))
+
+        // Phase 3 migration imports all logical records & cleans legacy keys idempotently
+        XCTAssertTrue(
+            TaskStoreMigrator.migrateLogicalTasksIfNeeded(
+                nativeStore: nativeStore,
+                taskStore: taskStore,
+                nowMs: 2000
+            )
+        )
+        XCTAssertFalse(
+            TaskStoreMigrator.migrateLogicalTasksIfNeeded(
+                nativeStore: nativeStore,
+                taskStore: taskStore,
+                nowMs: 3000
+            )
+        )
+
+        let rowRun = taskStore.getTask(taskId: "log-run")
+        XCTAssertEqual(rowRun?.state, .running)
+        XCTAssertNotNil(rowRun?.compositeStateJson)
+        XCTAssertTrue(rowRun?.notificationConfigJson?.contains("Running") == true)
+
+        let rowPause = taskStore.getTask(taskId: "log-pause")
+        XCTAssertEqual(rowPause?.state, .paused)
+        XCTAssertNotNil(rowPause?.compositeStateJson)
+
+        let rowLegacy = taskStore.getTask(taskId: "log-legacy-paused")
+        XCTAssertEqual(rowLegacy?.state, .paused)
+
+        XCTAssertTrue(nativeStore.getAll(namespace: .logicalTasks).isEmpty)
+        XCTAssertNil(nativeStore.get(namespace: .pausedTasks, key: "log-legacy-paused"))
+    }
 }

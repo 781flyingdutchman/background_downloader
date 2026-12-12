@@ -345,8 +345,6 @@ final class LogicalTaskManager: @unchecked Sendable {
             guard let current = self.getOrLoadRecord(taskId: task.taskId),
                   !isFinalState(status: current.status)
             else { return false }
-            NativeStore.shared.deletePausedTask(taskId: task.taskId)
-            TaskCoordinator.shared.deleteResumeDataSync(taskId: task.taskId)
             current.logicalTaskJsonString = taskJsonString
             if let notifJson = notificationConfigJsonString {
                 current.notificationConfigJsonString = notifJson
@@ -512,12 +510,21 @@ final class LogicalTaskManager: @unchecked Sendable {
                     nextRetriesRemaining
                 )
                 let earliestBeginDate = Date().addingTimeInterval(delaySeconds)
-                let ok = await BDPlugin.instance.doEnqueue(
-                    taskJsonString: retryJson,
-                    notificationConfigJsonString: nil,
-                    resumeDataAsBase64String: savedResume,
-                    earliestBeginDate: earliestBeginDate
-                )
+                let ok: Bool
+                if let retryTask = taskFrom(jsonString: retryJson) {
+                    ok = await TaskCoordinator.shared.enqueue(
+                        taskJsonString: retryJson,
+                        decodedTask: retryTask,
+                        notificationConfigJsonString: nil,
+                        resumeDataAsBase64String: savedResume,
+                        isResume: !savedResume.isEmpty,
+                        bypassHoldingQueue: true,
+                        earliestBeginDateOverride: earliestBeginDate,
+                        skipEnqueuedStatusUpdate: false
+                    )
+                } else {
+                    ok = false
+                }
                 if ok {
                     return
                 }
@@ -787,11 +794,20 @@ final class LogicalTaskManager: @unchecked Sendable {
             guard let subTaskJson = record.subTasksJson[subId] else { continue }
             record.activeSubTaskIds.insert(subId)
             let savedResume = record.savedSubTaskResumeData.removeValue(forKey: subId) ?? ""
-            let ok = await BDPlugin.instance.doEnqueue(
-                taskJsonString: subTaskJson,
-                notificationConfigJsonString: nil,
-                resumeDataAsBase64String: savedResume
-            )
+            let ok: Bool
+            if let subTask = taskFrom(jsonString: subTaskJson) {
+                ok = await TaskCoordinator.shared.enqueue(
+                    taskJsonString: subTaskJson,
+                    decodedTask: subTask,
+                    notificationConfigJsonString: nil,
+                    resumeDataAsBase64String: savedResume,
+                    isResume: !savedResume.isEmpty,
+                    bypassHoldingQueue: true,
+                    skipEnqueuedStatusUpdate: false
+                )
+            } else {
+                ok = false
+            }
             if !ok {
                 record.activeSubTaskIds.remove(subId)
             }
@@ -834,11 +850,15 @@ final class LogicalTaskManager: @unchecked Sendable {
                 if let delayMillis = (req["delayMillis"] as? NSNumber)?.doubleValue, delayMillis > 0 {
                     earliestBeginDate = Date().addingTimeInterval(delayMillis / 1000.0)
                 }
-                let ok = await BDPlugin.instance.doEnqueue(
+                let ok = await TaskCoordinator.shared.enqueue(
                     taskJsonString: subTaskJsonString,
+                    decodedTask: subTask,
                     notificationConfigJsonString: nil,
                     resumeDataAsBase64String: resumeBase64,
-                    earliestBeginDate: earliestBeginDate
+                    isResume: !resumeBase64.isEmpty,
+                    bypassHoldingQueue: true,
+                    earliestBeginDateOverride: earliestBeginDate,
+                    skipEnqueuedStatusUpdate: false
                 )
                 if !ok {
                     os_log("Failed to enqueue sub-task %@ for LogicalTask %@", log: log, type: .error, subId, record.taskId)
@@ -1117,20 +1137,66 @@ final class LogicalTaskManager: @unchecked Sendable {
 
     private func persistRecord(_ record: LogicalTaskRecord) -> Bool {
         guard let data = try? JSONSerialization.data(withJSONObject: record.toDictionary(), options: []),
-              let json = String(data: data, encoding: .utf8)
+              let json = String(data: data, encoding: .utf8),
+              let task = record.decodedTask()
         else {
             os_log("Failed to serialize LogicalTaskRecord %@", log: log, type: .error, record.taskId)
             return false
         }
-        NativeStore.shared.put(namespace: .logicalTasks, key: record.taskId, payload: json)
+        let nowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+        let existing = TaskStore.shared.getTask(taskId: record.taskId)
+        let targetState: TaskState = record.status == .paused ? .paused : .running
+        let generation: Int64 = if let existing {
+            existing.state != targetState ? existing.generation + 1 : existing.generation
+        } else {
+            1
+        }
+        let resolvedCanResume: Bool? = if targetState == .paused {
+            ActiveTransferRegistry.shared.getCanResume(taskId: record.taskId) ?? task.allowPause
+        } else {
+            existing?.canResume
+        }
+        let resolvedResumeJson: String? = if targetState == .paused {
+            existing?.resumeDataJson ?? (resolvedCanResume == true ? encodeResumeDataJsonSync(task: task) : nil)
+        } else {
+            nil
+        }
+        let row = StoredTaskRow(
+            taskId: task.taskId,
+            group: task.group,
+            host: getHost(task),
+            taskType: task.taskType,
+            parentTaskId: nil,
+            priority: task.priority,
+            creationTime: task.creationTime,
+            state: targetState,
+            generation: generation,
+            taskJson: record.logicalTaskJsonString,
+            notificationConfigJson: record.notificationConfigJsonString ?? existing?.notificationConfigJson,
+            resumeDataJson: resolvedResumeJson,
+            canResume: resolvedCanResume,
+            retryHighWaterBytes: existing?.retryHighWaterBytes ?? 0,
+            retryTotalUsed: existing?.retryTotalUsed ?? 0,
+            compositeStateJson: json,
+            createdAtMs: existing?.createdAtMs ?? nowMs,
+            updatedAtMs: nowMs
+        )
+        TaskStore.shared.upsertTask(row)
         return true
+    }
+
+    private func encodeResumeDataJsonSync(task: Task) -> String? {
+        let resumeData = ResumeData(task: task, data: "")
+        guard let data = try? JSONEncoder().encode(resumeData) else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 
     private func getOrLoadRecord(taskId: String) -> LogicalTaskRecord? {
         if let cached = stateLock.withLock({ activeRecords[taskId] }) {
             return cached
         }
-        guard let json = NativeStore.shared.get(namespace: .logicalTasks, key: taskId),
+        guard let row = TaskStore.shared.getTask(taskId: taskId),
+              let json = row.compositeStateJson,
               let data = json.data(using: .utf8),
               let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let record = LogicalTaskRecord.fromDictionary(dict)
@@ -1148,8 +1214,10 @@ final class LogicalTaskManager: @unchecked Sendable {
 
     private func loadAllPersistedRecords() -> [LogicalTaskRecord] {
         var resultById: [String: LogicalTaskRecord] = stateLock.withLock { activeRecords }
-        for (_, json) in NativeStore.shared.getAll(namespace: .logicalTasks) {
-            guard let data = json.data(using: .utf8),
+        for row in TaskStore.shared.queryTasks(states: [.running, .paused], includeChildren: false) {
+            guard row.taskType == "LogicalTask",
+                  let json = row.compositeStateJson,
+                  let data = json.data(using: .utf8),
                   let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                   let record = LogicalTaskRecord.fromDictionary(dict)
             else {
@@ -1169,7 +1237,7 @@ final class LogicalTaskManager: @unchecked Sendable {
     }
 
     private func deleteRecordDirectory(for taskId: String) {
-        NativeStore.shared.delete(namespace: .logicalTasks, key: taskId)
+        _ = TaskStore.shared.deleteTask(taskId: taskId)
         if let dir = taskDirectoryUrl(for: taskId) {
             try? FileManager.default.removeItem(at: dir)
         }

@@ -350,29 +350,27 @@ class NotificationReceiver : BroadcastReceiver() {
                 val notificationConfigJsonString = bundle.getString(keyNotificationConfig)
                 if (taskJsonString != null) {
                     val task = bdJson.decodeFromString<Task>(taskJsonString)
-                    if (task.isLogicalTask() || LogicalTaskManager.hasTask(context, task.taskId)) {
-                        LogicalTaskManager.cancel(context, task.taskId)
-                    } else {
-                        val resumeData = TaskCoordinator.getResumeData(context, task.taskId)
+                    val resumeData = TaskCoordinator.getResumeData(context, task.taskId)
+                    val canceled = TaskCoordinator.cancel(context, listOf(task.taskId))
+                    if (!task.isLogicalTask()) {
                         TaskCoordinator.deleteTempFilesForResumeData(context, task, resumeData)
                         TaskCoordinator.deletePausedAndResumeData(context, task.taskId)
-                        val canceled = TaskCoordinator.cancel(context, listOf(task.taskId))
-                        if (!canceled) {
-                            if (notificationConfigJsonString != null) {
-                                NotificationService.createUpdateNotificationWorker(
-                                    context,
-                                    bdJson.encodeToString(task),
-                                    notificationConfigJsonString,
-                                    TaskStatus.canceled.ordinal
-                                )
-                            }
-                            TaskCoordinator.emitStatusUpdate(
-                                task,
-                                TaskStatus.canceled,
-                                androidx.preference.PreferenceManager.getDefaultSharedPreferences(context),
-                                context = context
+                    }
+                    if (!canceled) {
+                        if (notificationConfigJsonString != null) {
+                            NotificationService.createUpdateNotificationWorker(
+                                context,
+                                bdJson.encodeToString(task),
+                                notificationConfigJsonString,
+                                TaskStatus.canceled.ordinal
                             )
                         }
+                        TaskCoordinator.emitStatusUpdate(
+                            task,
+                            TaskStatus.canceled,
+                            androidx.preference.PreferenceManager.getDefaultSharedPreferences(context),
+                            context = context
+                        )
                     }
                     with(NotificationManagerCompat.from(context)) {
                         cancel(task.taskId.hashCode())
@@ -383,11 +381,7 @@ class NotificationReceiver : BroadcastReceiver() {
             }
 
             actionPause -> {
-                if (LogicalTaskManager.hasTask(context, taskId)) {
-                    LogicalTaskManager.pause(context, taskId)
-                } else {
-                    TaskCoordinator.pause(context, taskId)
-                }
+                TaskCoordinator.pause(context, taskId)
             }
 
             actionResume -> {
@@ -402,8 +396,8 @@ class NotificationReceiver : BroadcastReceiver() {
                 } else {
                     null
                 }
-                if (parsedTask != null && (parsedTask.isLogicalTask() || LogicalTaskManager.hasTask(context, taskId))) {
-                    LogicalTaskManager.resume(context, parsedTask, notificationConfigJsonString)
+                if (parsedTask != null && parsedTask.isLogicalTask()) {
+                    TaskCoordinator.resume(context, parsedTask, notificationConfigJsonString)
                     return
                 }
                 resumeMutex.withLock {

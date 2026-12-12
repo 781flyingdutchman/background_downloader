@@ -213,8 +213,9 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             task = chunkTask,
             notificationConfigJsonString = null,
             resumeData = resumeData,
-            bypassHoldingQueue = false,
-            bypassGates = true
+            bypassHoldingQueue = true,
+            bypassGates = true,
+            skipEnqueuedStatusUpdate = true
         )
 
         internal fun deleteTempFilesForResumeData(
@@ -510,11 +511,13 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
     private suspend fun methodRemoveResumeData(call: MethodCall): Any? =
         withContext(defaultScope.coroutineContext) {
             val taskId = call.arguments as String?
-            val store = NativeStore.getInstance(applicationContext)
+            val legacyStore = NativeStore.getInstance(applicationContext)
             if (taskId == null) {
-                store.clearResumeData()
+                TaskCoordinator.clearAllResumeData(applicationContext)
+                legacyStore.clearResumeData()
             } else {
-                store.deleteResumeData(taskId)
+                TaskCoordinator.deleteResumeData(applicationContext, taskId)
+                legacyStore.deleteResumeData(taskId)
             }
             null
         }

@@ -122,6 +122,7 @@ internal interface TaskStore {
         states: Set<TaskState>? = null,
         includeChildren: Boolean = false
     ): List<StoredTaskRow>
+    fun clearAllResumeData(): Int
 
     fun allocateUidtJobId(): Int
 
@@ -181,6 +182,10 @@ internal object TaskStoreProvider {
                     taskStore = store,
                     includeLogicalTasks = false
                 )
+                TaskStoreMigrator.migrateLogicalTasksIfNeeded(
+                    kvStore = nativeStore,
+                    taskStore = store
+                )
                 instance = store
                 store
             }
@@ -192,6 +197,7 @@ internal object TaskStoreConstants {
     const val EVENT_TYPE_STATUS = "status"
     const val EVENT_TYPE_PROGRESS = "progress"
     const val SETTING_MIGRATED_V1_TO_V2 = "migrated_v1_to_v2"
+    const val SETTING_MIGRATED_LOGICAL_TASKS_V2 = "migrated_logical_tasks_v2"
     const val SETTING_NEXT_UIDT_JOB_ID = "next_uidt_job_id"
     const val SQLITE_IN_CHUNK_SIZE = 500
     val activeStates: Set<TaskState> = setOf(
@@ -417,6 +423,27 @@ internal class SqliteTaskStore(
             }
             removed
         }
+    }
+
+    override fun clearAllResumeData(): Int = inTransaction {
+        val db = nativeStore.writableDatabase
+        var affected = db.delete(
+            "tasks",
+            "state = ?",
+            arrayOf(TaskState.failedResumable.wireValue)
+        )
+        val values = ContentValues().apply {
+            putNull("resume_data_json")
+            put("can_resume", 0)
+            put("updated_at_ms", System.currentTimeMillis())
+        }
+        affected += db.update(
+            "tasks",
+            values,
+            "resume_data_json IS NOT NULL",
+            null
+        )
+        affected
     }
 
     override fun allocateUidtJobId(): Int = inTransaction {
@@ -1073,6 +1100,24 @@ internal class InMemoryTaskStore : TaskStore {
         matching
     }
 
+    override fun clearAllResumeData(): Int = inTransaction {
+        val now = System.currentTimeMillis()
+        var affected = 0
+        val toRemove = tasks.values.filter { it.state == TaskState.failedResumable }.map { it.taskId }
+        for (id in toRemove) {
+            tasks.remove(id)
+            dependencies.remove(id)
+            affected++
+        }
+        for ((id, row) in tasks.entries.toList()) {
+            if (row.resumeDataJson != null) {
+                tasks[id] = row.copy(resumeDataJson = null, canResume = false, updatedAtMs = now)
+                affected++
+            }
+        }
+        affected
+    }
+
     override fun allocateUidtJobId(): Int = inTransaction {
         val current = settings[TaskStoreConstants.SETTING_NEXT_UIDT_JOB_ID]?.toIntOrNull() ?: 100_000
         val allocated = if (current < 100_000 || current >= Int.MAX_VALUE - 1) 100_000 else current
@@ -1349,7 +1394,7 @@ internal object TaskStoreMigrator {
                             group = record.task.group,
                             host = record.task.host(),
                             taskType = record.task.taskType,
-                            parentTaskId = record.task.logicalParentId(),
+                            parentTaskId = record.task.compositeParentId(),
                             priority = record.task.priority,
                             creationTime = record.task.creationTime,
                             state = state,
@@ -1381,7 +1426,7 @@ internal object TaskStoreMigrator {
                             group = item.task.group,
                             host = item.task.host(),
                             taskType = item.task.taskType,
-                            parentTaskId = item.task.logicalParentId(),
+                            parentTaskId = item.task.compositeParentId(),
                             priority = item.task.priority,
                             creationTime = item.task.creationTime,
                             state = TaskState.dependent,
@@ -1413,7 +1458,7 @@ internal object TaskStoreMigrator {
                             group = item.task.group,
                             host = item.task.host(),
                             taskType = item.task.taskType,
-                            parentTaskId = item.task.logicalParentId(),
+                            parentTaskId = item.task.compositeParentId(),
                             priority = item.task.priority,
                             creationTime = item.task.creationTime,
                             state = TaskState.scheduled,
@@ -1445,7 +1490,7 @@ internal object TaskStoreMigrator {
                             group = item.task.group,
                             host = item.task.host(),
                             taskType = item.task.taskType,
-                            parentTaskId = item.task.logicalParentId(),
+                            parentTaskId = item.task.compositeParentId(),
                             priority = item.task.priority,
                             creationTime = item.task.creationTime,
                             state = TaskState.retrying,
@@ -1477,7 +1522,7 @@ internal object TaskStoreMigrator {
                             group = item.group,
                             host = item.host,
                             taskType = decodedTask.taskType,
-                            parentTaskId = decodedTask.logicalParentId(),
+                            parentTaskId = decodedTask.compositeParentId(),
                             priority = item.priority,
                             creationTime = item.creationTime,
                             state = TaskState.queued,
@@ -1508,7 +1553,7 @@ internal object TaskStoreMigrator {
                             group = task.group,
                             host = task.host(),
                             taskType = task.taskType,
-                            parentTaskId = task.logicalParentId(),
+                            parentTaskId = task.compositeParentId(),
                             priority = task.priority,
                             creationTime = task.creationTime,
                             state = TaskState.paused,
@@ -1539,7 +1584,7 @@ internal object TaskStoreMigrator {
                             group = task.group,
                             host = task.host(),
                             taskType = task.taskType,
-                            parentTaskId = task.logicalParentId(),
+                            parentTaskId = task.compositeParentId(),
                             priority = task.priority,
                             creationTime = task.creationTime,
                             state = TaskState.running,
@@ -1568,7 +1613,7 @@ internal object TaskStoreMigrator {
                             group = resumeData.task.group,
                             host = resumeData.task.host(),
                             taskType = resumeData.task.taskType,
-                            parentTaskId = resumeData.task.logicalParentId(),
+                            parentTaskId = resumeData.task.compositeParentId(),
                             priority = resumeData.task.priority,
                             creationTime = resumeData.task.creationTime,
                             state = TaskState.failedResumable,
@@ -1633,6 +1678,117 @@ internal object TaskStoreMigrator {
             }
 
             taskStore.putSetting(TaskStoreConstants.SETTING_MIGRATED_V1_TO_V2, "1", nowMs)
+            true
+        }
+    }
+
+    /**
+     * Phase 3 idempotent migration: moves legacy [NativeStoreNamespaces.LOGICAL_TASKS] and any
+     * skipped logical paused/resumable entries into `tasks.composite_state_json`.
+     * Uses its own [TaskStoreConstants.SETTING_MIGRATED_LOGICAL_TASKS_V2] key so Phase 2
+     * installations where `migrated_v1_to_v2` is already "1" are still migrated cleanly.
+     */
+    fun migrateLogicalTasksIfNeeded(
+        kvStore: KeyValueStore,
+        taskStore: TaskStore,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (taskStore.getSetting(TaskStoreConstants.SETTING_MIGRATED_LOGICAL_TASKS_V2) == "1") {
+            return false
+        }
+        return taskStore.inTransaction {
+            if (taskStore.getSetting(TaskStoreConstants.SETTING_MIGRATED_LOGICAL_TASKS_V2) == "1") {
+                return@inTransaction false
+            }
+
+            val retryStates = HashMap<String, RetryProgressState>()
+            for ((taskId, raw) in kvStore.getAll(NativeStoreNamespaces.RETRY_STATE)) {
+                runCatching { bdJson.decodeFromString<RetryProgressState>(raw) }
+                    .onSuccess { retryStates[taskId] = it }
+            }
+
+            val resumeDataMap = HashMap<String, Pair<ResumeData, String>>()
+            for ((taskId, raw) in kvStore.getAll(NativeStoreNamespaces.RESUME_DATA)) {
+                runCatching { bdJson.decodeFromString<ResumeData>(raw) }
+                    .onSuccess { resumeDataMap[taskId] = it to raw }
+            }
+
+            val storedLogical = kvStore.getAll(NativeStoreNamespaces.LOGICAL_TASKS)
+            for ((taskId, raw) in storedLogical) {
+                val record = runCatching { bdJson.decodeFromString<LogicalTaskRecord>(raw) }
+                    .onFailure {
+                        Log.w(BDPlugin.TAG, "TaskStoreMigrator: skipping corrupt logical_task $taskId: $it")
+                    }
+                    .getOrNull()
+                if (record != null) {
+                    val existing = taskStore.getTask(record.task.taskId)
+                    if (existing == null || existing.compositeStateJson == null) {
+                        val state = if (record.status == TaskStatus.paused) TaskState.paused else TaskState.running
+                        val retryState = retryStates[record.task.taskId]
+                        val canResume = existing?.canResume
+                            ?: (resumeDataMap[record.task.taskId] != null || record.task.allowPause)
+                        val resumeJson = existing?.resumeDataJson
+                            ?: resumeDataMap[record.task.taskId]?.second
+                            ?: if (state == TaskState.paused && canResume) {
+                                bdJson.encodeToString(ResumeData(record.task, "", 0L, null))
+                            } else {
+                                null
+                            }
+                        taskStore.upsertTask(
+                            StoredTaskRow(
+                                taskId = record.task.taskId,
+                                group = record.task.group,
+                                host = record.task.host(),
+                                taskType = record.task.taskType,
+                                parentTaskId = record.task.compositeParentId(),
+                                priority = record.task.priority,
+                                creationTime = record.task.creationTime,
+                                state = state,
+                                generation = (existing?.generation ?: 0L) + 1L,
+                                taskJson = bdJson.encodeToString(record.task),
+                                notificationConfigJson = record.notificationConfigJsonString ?: existing?.notificationConfigJson,
+                                resumeDataJson = resumeJson,
+                                canResume = if (state == TaskState.paused) canResume else existing?.canResume,
+                                retryHighWaterBytes = retryState?.highWaterMarkBytes ?: existing?.retryHighWaterBytes ?: 0L,
+                                retryTotalUsed = retryState?.totalRetriesUsed ?: existing?.retryTotalUsed ?: 0,
+                                compositeStateJson = raw,
+                                createdAtMs = existing?.createdAtMs ?: record.task.creationTime,
+                                updatedAtMs = nowMs
+                            )
+                        )
+                    }
+                }
+                kvStore.delete(NativeStoreNamespaces.LOGICAL_TASKS, taskId)
+            }
+
+            for ((taskId, raw) in kvStore.getAll(NativeStoreNamespaces.PAUSED_TASKS)) {
+                val task = runCatching { bdJson.decodeFromString<Task>(raw) }.getOrNull() ?: continue
+                if (!task.isLogicalTask()) continue
+                if (!taskStore.hasTask(task.taskId)) {
+                    val resumeJson = resumeDataMap[task.taskId]?.second
+                    taskStore.upsertTask(
+                        StoredTaskRow(
+                            taskId = task.taskId,
+                            group = task.group,
+                            host = task.host(),
+                            taskType = task.taskType,
+                            parentTaskId = task.compositeParentId(),
+                            priority = task.priority,
+                            creationTime = task.creationTime,
+                            state = TaskState.paused,
+                            generation = 1L,
+                            taskJson = bdJson.encodeToString(task),
+                            resumeDataJson = resumeJson,
+                            canResume = resumeJson != null || task.allowPause,
+                            createdAtMs = task.creationTime,
+                            updatedAtMs = nowMs
+                        )
+                    )
+                }
+                kvStore.delete(NativeStoreNamespaces.PAUSED_TASKS, taskId)
+            }
+
+            taskStore.putSetting(TaskStoreConstants.SETTING_MIGRATED_LOGICAL_TASKS_V2, "1", nowMs)
             true
         }
     }

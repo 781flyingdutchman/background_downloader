@@ -85,6 +85,7 @@ enum TaskStoreConstants {
     static let eventTypeStatus = "status"
     static let eventTypeProgress = "progress"
     static let settingMigratedV1ToV2 = "migrated_v1_to_v2"
+    static let settingMigratedLogicalTasksV2 = "migrated_logical_tasks_v2"
     static let sqliteInChunkSize = 500
     static let activeStates: Set<TaskState> = [.dependent, .scheduled, .queued, .running, .retrying]
     static let activeStatesWithoutRetry: Set<TaskState> = [.dependent, .scheduled, .queued, .running]
@@ -96,11 +97,14 @@ enum TaskStoreConstants {
 final class TaskStore {
     static let shared: TaskStore = {
         let store = TaskStore(nativeStore: NativeStore.shared)
-        // LogicalTaskManager remains on NativeStore(.logicalTasks) until Phase 3.
         TaskStoreMigrator.migrateV1ToV2(
             nativeStore: NativeStore.shared,
             taskStore: store,
             includeLogicalTasks: false
+        )
+        TaskStoreMigrator.migrateLogicalTasksIfNeeded(
+            nativeStore: NativeStore.shared,
+            taskStore: store
         )
         return store
     }()
@@ -1475,7 +1479,7 @@ enum TaskStoreMigrator {
                                 group: task.group,
                                 host: getHost(task),
                                 taskType: task.taskType,
-                                parentTaskId: logicalParentId(task: task),
+                                parentTaskId: compositeParentId(task: task),
                                 priority: task.priority,
                                 creationTime: task.creationTime,
                                 state: state,
@@ -1667,7 +1671,7 @@ enum TaskStoreMigrator {
                                 group: task.group,
                                 host: getHost(task),
                                 taskType: task.taskType,
-                                parentTaskId: logicalParentId(task: task),
+                                parentTaskId: compositeParentId(task: task),
                                 priority: task.priority,
                                 creationTime: task.creationTime,
                                 state: .paused,
@@ -1716,7 +1720,7 @@ enum TaskStoreMigrator {
                                 group: task.group,
                                 host: getHost(task),
                                 taskType: task.taskType,
-                                parentTaskId: logicalParentId(task: task),
+                                parentTaskId: compositeParentId(task: task),
                                 priority: task.priority,
                                 creationTime: task.creationTime,
                                 state: .failedResumable,
@@ -1757,6 +1761,126 @@ enum TaskStoreMigrator {
             }
         } catch {
             os_log("TaskStoreMigrator failed: %@", log: log, type: .error, error.localizedDescription)
+            return false
+        }
+    }
+
+    /// Phase 3 idempotent migration: moves legacy [NativeStoreNamespace.logicalTasks] and any
+    /// skipped logical paused entries into `tasks.composite_state_json`. Uses its own
+    /// [TaskStoreConstants.settingMigratedLogicalTasksV2] flag so Phase 2B installs where
+    /// `migrated_v1_to_v2` is already "1" are migrated cleanly.
+    @discardableResult
+    static func migrateLogicalTasksIfNeeded(
+        nativeStore: NativeStore,
+        taskStore: TaskStore,
+        nowMs: Int64 = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+    ) -> Bool {
+        if taskStore.getSetting(key: TaskStoreConstants.settingMigratedLogicalTasksV2) == "1" {
+            return false
+        }
+        do {
+            return try taskStore.inTransaction {
+                if taskStore.getSetting(key: TaskStoreConstants.settingMigratedLogicalTasksV2) == "1" {
+                    return false
+                }
+                let decoder = JSONDecoder()
+
+                var retryStates = [String: RetryProgressState]()
+                for (taskId, raw) in nativeStore.getAll(namespace: .retryState) {
+                    if let data = raw.data(using: .utf8),
+                       let decoded = try? decoder.decode(RetryProgressState.self, from: data) {
+                        retryStates[taskId] = decoded
+                    }
+                }
+
+                var resumeDataMap = [String: (ResumeData, String)]()
+                for (taskId, raw) in nativeStore.getAll(namespace: .resumeData) {
+                    if let data = raw.data(using: .utf8),
+                       let decoded = try? decoder.decode(ResumeData.self, from: data) {
+                        resumeDataMap[taskId] = (decoded, raw)
+                    }
+                }
+
+                let tempUploadFiles = nativeStore.getAll(namespace: .tempUploadFiles)
+
+                for (taskId, raw) in nativeStore.getAll(namespace: .logicalTasks) {
+                    if let data = raw.data(using: .utf8),
+                       let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                       let logicalTaskJson = dict["logicalTaskJsonString"] as? String,
+                       let task = taskFrom(jsonString: logicalTaskJson) {
+                        let existing = taskStore.getTask(taskId: task.taskId)
+                        if existing == nil || existing?.compositeStateJson == nil {
+                            let statusRaw = (dict["status"] as? NSNumber)?.intValue ?? TaskStatus.enqueued.rawValue
+                            let state: TaskState = statusRaw == TaskStatus.paused.rawValue ? .paused : .running
+                            let retryState = retryStates[task.taskId]
+                            let resumeJson = existing?.resumeDataJson ?? resumeDataMap[task.taskId]?.1
+                            let canResume: Bool? = state == .paused
+                                ? (existing?.canResume ?? (resumeJson != nil || task.allowPause))
+                                : existing?.canResume
+                            taskStore.upsertTask(
+                                StoredTaskRow(
+                                    taskId: task.taskId,
+                                    group: task.group,
+                                    host: getHost(task),
+                                    taskType: task.taskType,
+                                    parentTaskId: compositeParentId(task: task),
+                                    priority: task.priority,
+                                    creationTime: task.creationTime,
+                                    state: state,
+                                    generation: (existing?.generation ?? 0) + 1,
+                                    taskJson: logicalTaskJson,
+                                    notificationConfigJson: (dict["notificationConfigJsonString"] as? String)
+                                        ?? existing?.notificationConfigJson,
+                                    resumeDataJson: resumeJson,
+                                    canResume: canResume,
+                                    retryHighWaterBytes: retryState?.highWaterMarkBytes ?? existing?.retryHighWaterBytes ?? 0,
+                                    retryTotalUsed: retryState?.totalRetriesUsed ?? existing?.retryTotalUsed ?? 0,
+                                    compositeStateJson: raw,
+                                    tempFilePath: tempUploadFiles[task.taskId] ?? existing?.tempFilePath,
+                                    createdAtMs: existing?.createdAtMs ?? task.creationTime,
+                                    updatedAtMs: nowMs
+                                )
+                            )
+                        }
+                    } else {
+                        os_log("TaskStoreMigrator: skipping corrupt logical_task %@", log: log, type: .info, taskId)
+                    }
+                    nativeStore.delete(namespace: .logicalTasks, key: taskId)
+                }
+
+                for (taskId, raw) in nativeStore.getAll(namespace: .pausedTasks) {
+                    guard let task = taskFrom(jsonString: raw), isLogicalTask(task: task) else {
+                        continue
+                    }
+                    if !taskStore.hasTask(taskId: task.taskId) {
+                        let resumeJson = resumeDataMap[task.taskId]?.1
+                        taskStore.upsertTask(
+                            StoredTaskRow(
+                                taskId: task.taskId,
+                                group: task.group,
+                                host: getHost(task),
+                                taskType: task.taskType,
+                                parentTaskId: compositeParentId(task: task),
+                                priority: task.priority,
+                                creationTime: task.creationTime,
+                                state: .paused,
+                                generation: 1,
+                                taskJson: raw,
+                                resumeDataJson: resumeJson,
+                                canResume: resumeJson != nil || task.allowPause,
+                                createdAtMs: task.creationTime,
+                                updatedAtMs: nowMs
+                            )
+                        )
+                    }
+                    nativeStore.delete(namespace: .pausedTasks, key: taskId)
+                }
+
+                taskStore.putSetting(key: TaskStoreConstants.settingMigratedLogicalTasksV2, value: "1", updatedAtMs: nowMs)
+                return true
+            }
+        } catch {
+            os_log("TaskStoreMigrator.migrateLogicalTasksIfNeeded failed: %@", log: log, type: .error, error.localizedDescription)
             return false
         }
     }

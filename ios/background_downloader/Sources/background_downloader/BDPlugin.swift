@@ -37,19 +37,6 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     static var haveregisteredNotificationCategories = false
     static var requireWiFi = RequireWiFi.asSetByTask // global setting
 
-    func enqueueChunkTask(chunkTask: Task, resumeDataAsBase64String: String) async -> Bool {
-        guard let chunkTaskJson = jsonStringFor(task: chunkTask) else {
-            return false
-        }
-        return await TaskCoordinator.shared.enqueue(
-            taskJsonString: chunkTaskJson,
-            decodedTask: chunkTask,
-            notificationConfigJsonString: nil,
-            resumeDataAsBase64String: resumeDataAsBase64String,
-            isResume: !resumeDataAsBase64String.isEmpty
-        )
-    }
-
     func deleteChunkFilesIfParallel(task: Task, resumeData: ResumeData?) {
         guard isParallelDownloadTask(task: task),
               let data = resumeData?.data.data(using: .utf8),
@@ -398,24 +385,6 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         }
     }
     
-    
-    /// Direct enqueue entry point used by `LogicalTaskManager` sub-tasks until Phase 3.
-    public func doEnqueue(taskJsonString: String, notificationConfigJsonString: String?, resumeDataAsBase64String: String, earliestBeginDate: Date? = nil, skipEnqueuedStatusUpdate: Bool = false) async -> Bool {
-        guard let task = taskFrom(jsonString: taskJsonString) else {
-            os_log("Could not decode %@ to Task", log: log, taskJsonString)
-            return false
-        }
-        return await TaskCoordinator.shared.enqueue(
-            taskJsonString: taskJsonString,
-            decodedTask: task,
-            notificationConfigJsonString: notificationConfigJsonString,
-            resumeDataAsBase64String: resumeDataAsBase64String,
-            isResume: !resumeDataAsBase64String.isEmpty,
-            bypassHoldingQueue: logicalParentId(task: task) != nil,
-            earliestBeginDateOverride: earliestBeginDate,
-            skipEnqueuedStatusUpdate: skipEnqueuedStatusUpdate
-        )
-    }
     
     /// Resets the downloadworker by cancelling all ongoing download tasks
     ///
@@ -841,12 +810,14 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     /// Resume a paused LogicalTask
     private func methodResumeLogicalTask(call: FlutterMethodCall, result: @escaping FlutterResult) async {
         guard let args = call.arguments as? [Any],
-              let taskJsonString = args.first as? String else {
+              let taskJsonString = args.first as? String,
+              let task = taskFrom(jsonString: taskJsonString) else {
             postResult(result: result, value: false)
             return
         }
         let notificationConfigJsonString = args.count > 1 ? args[1] as? String : nil
-        let ok = await LogicalTaskManager.shared.resume(
+        let ok = await TaskCoordinator.shared.resume(
+            task: task,
             taskJsonString: taskJsonString,
             notificationConfigJsonString: notificationConfigJsonString
         )
@@ -927,14 +898,13 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 _ = await TaskCoordinator.shared.cancel(taskIds: [task.taskId])
                 
             case "cancel_inactive_action":
-                if isLogicalTask(task: task) {
-                    _ = await TaskCoordinator.shared.cancel(taskIds: [task.taskId])
-                    break
+                let wasTracked = await TaskCoordinator.shared.taskJsonString(forId: task.taskId) != nil
+                _ = await TaskCoordinator.shared.cancel(taskIds: [task.taskId])
+                if !wasTracked && !isLogicalTask(task: task) {
+                    TaskCoordinator.shared.deleteResumeDataSync(taskId: task.taskId)
+                    NativeStore.shared.deletePausedTask(taskId: task.taskId)
+                    processStatusUpdate(task: task, status: .canceled)
                 }
-                _ = TaskStore.shared.deleteTask(taskId: task.taskId)
-                TaskCoordinator.shared.deleteResumeDataSync(taskId: task.taskId)
-                NativeStore.shared.deletePausedTask(taskId: task.taskId)
-                processStatusUpdate(task: task, status: .canceled)
                 
             case "resume_action":
                 let notificationConfigString = userInfo["notificationConfig"] as? String

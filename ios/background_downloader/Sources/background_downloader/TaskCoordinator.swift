@@ -197,7 +197,7 @@ enum SlotScheduler {
         var byHost = [String: Int]()
         var byGroup = [String: Int]()
         var runningIds = Set<String>()
-        for row in running where row.parentTaskId == nil {
+        for row in running where row.parentTaskId == nil && row.taskType != "LogicalTask" {
             runningIds.insert(row.taskId)
             total += 1
             byHost[row.host, default: 0] += 1
@@ -238,7 +238,7 @@ enum SlotScheduler {
         var total = 0
         var hostCount = 0
         var groupCount = 0
-        for row in running where row.parentTaskId == nil {
+        for row in running where row.parentTaskId == nil && row.taskType != "LogicalTask" {
             total += 1
             if row.host == host {
                 hostCount += 1
@@ -1292,7 +1292,6 @@ final class URLSessionTransferDispatcher: TransferDispatching {
     }
 
     func externalActiveCheck(taskId: String) async -> Bool {
-        if LogicalTaskManager.shared.hasTask(taskId: taskId) { return true }
         if ParallelDownloader.getDownload(for: taskId) != nil { return true }
         let tasks = await allSessionTasks()
         return tasks.contains { urlTask in
@@ -1390,7 +1389,7 @@ actor TaskCoordinator {
                     group: decodedTask.group,
                     host: getHost(decodedTask),
                     taskType: decodedTask.taskType,
-                    parentTaskId: logicalParentId(task: decodedTask),
+                    parentTaskId: compositeParentId(task: decodedTask),
                     priority: decodedTask.priority,
                     creationTime: decodedTask.creationTime,
                     state: .dependent,
@@ -1446,13 +1445,8 @@ actor TaskCoordinator {
             )
         }
 
-        // LogicalTasks are still executed by LogicalTaskManager in Phase 2B
         if isLogicalTask(task: decodedTask) {
             if isResume {
-                _ = taskStore.deleteTask(taskId: decodedTask.taskId)
-                NativeStore.shared.deletePausedTask(taskId: decodedTask.taskId)
-                NativeStore.shared.deleteResumeData(taskId: decodedTask.taskId)
-                registry.clearCanResume(taskId: decodedTask.taskId, completeWaitersWith: false)
                 return await LogicalTaskManager.shared.resume(
                     taskJsonString: taskJsonString,
                     notificationConfigJsonString: notificationConfigJsonString
@@ -1468,18 +1462,7 @@ actor TaskCoordinator {
         }
 
         // Skip-existing-files optimization (downloads only, known filename, not resume)
-        if !isResume && isDownloadTask(task: decodedTask) && !isParallelDownloadTask(task: decodedTask) {
-            if shouldSkipExistingFile(task: decodedTask) {
-                emitStatus(
-                    task: decodedTask,
-                    status: .complete,
-                    responseStatusCode: 304,
-                    notificationConfigJson: notificationConfigJsonString
-                )
-                return true
-            }
-        }
-        if !isResume && isParallelDownloadTask(task: decodedTask) {
+        if !isResume && isDownloadTask(task: decodedTask) {
             if shouldSkipExistingFile(task: decodedTask) {
                 emitStatus(
                     task: decodedTask,
@@ -1511,7 +1494,7 @@ actor TaskCoordinator {
                 group: decodedTask.group,
                 host: getHost(decodedTask),
                 taskType: decodedTask.taskType,
-                parentTaskId: logicalParentId(task: decodedTask),
+                parentTaskId: compositeParentId(task: decodedTask),
                 priority: decodedTask.priority,
                 creationTime: decodedTask.creationTime,
                 state: .queued,
@@ -1549,9 +1532,7 @@ actor TaskCoordinator {
 
     func resume(task: Task, taskJsonString: String, notificationConfigJsonString: String?) async -> Bool {
         if isLogicalTask(task: task) || LogicalTaskManager.shared.hasTask(taskId: task.taskId) {
-            _ = taskStore.deleteTask(taskId: task.taskId)
-            NativeStore.shared.deletePausedTask(taskId: task.taskId)
-            NativeStore.shared.deleteResumeData(taskId: task.taskId)
+            registry.clearCanResume(taskId: task.taskId, completeWaitersWith: false)
             return await LogicalTaskManager.shared.resume(
                 taskJsonString: taskJsonString,
                 notificationConfigJsonString: notificationConfigJsonString
@@ -1848,7 +1829,7 @@ actor TaskCoordinator {
                 copy.updatedAtMs = Self.nowMs()
                 return copy
             }
-            if transitioned != nil && wasRetrying {
+            if transitioned != nil && wasRetrying && chunkParentId(task: task) == nil {
                 if providesStatusUpdates(downloadTask: task) {
                     let enqueuedUpdate = TaskStatusUpdate(task: task, taskStatus: .enqueued)
                     if let nativeChange = BDPlugin.onNativeTaskStatusChange {
@@ -1954,7 +1935,7 @@ actor TaskCoordinator {
 
         let effectiveNotifConfig = notificationConfigJson
             ?? currentRow?.notificationConfigJson
-            ?? registry.readState(taskId: task.taskId, generation: generation) { $0?.notificationConfigJson }
+            ?? registry.readState(taskId: task.taskId, generation: generation ?? currentRow?.generation) { $0?.notificationConfigJson }
 
         // 2. Logical sub-task routing (migrated in Phase 3)
         if logicalParentId(task: task) != nil {
@@ -2009,6 +1990,61 @@ actor TaskCoordinator {
             }
         }
 
+        // 3b. Parallel chunk routing (native child interception after RetryPolicy)
+        if let chunkParent = chunkParentId(task: task) {
+            let nowMs = Self.nowMs()
+            if status == .paused {
+                let resolvedResumeJson: String? = {
+                    if let resumeData {
+                        return encodeResumeDataJson(
+                            task: task,
+                            base64: resumeData.base64EncodedString(),
+                            allowEmpty: true
+                        )
+                    }
+                    return currentRow?.resumeDataJson
+                }()
+                let newGen = (currentRow?.generation ?? 0) + 1
+                let pausedRow = StoredTaskRow(
+                    taskId: task.taskId,
+                    group: task.group,
+                    host: getHost(task),
+                    taskType: task.taskType,
+                    parentTaskId: chunkParent,
+                    priority: task.priority,
+                    creationTime: task.creationTime,
+                    state: .paused,
+                    generation: newGen,
+                    taskJson: jsonStringFor(task: task) ?? currentRow?.taskJson ?? "{}",
+                    notificationConfigJson: nil,
+                    resumeDataJson: resolvedResumeJson,
+                    canResume: resolvedResumeJson != nil,
+                    retryHighWaterBytes: currentRow?.retryHighWaterBytes ?? 0,
+                    retryTotalUsed: currentRow?.retryTotalUsed ?? 0,
+                    createdAtMs: currentRow?.createdAtMs ?? nowMs,
+                    updatedAtMs: nowMs
+                )
+                taskStore.upsertTask(pausedRow)
+            } else if isFinalState(status: status) {
+                if let gen = generation {
+                    _ = deleteTaskIfGenerationMatches(taskId: task.taskId, expectedGeneration: gen)
+                } else {
+                    _ = taskStore.deleteTask(taskId: task.taskId)
+                }
+                deleteResumeDataSync(taskId: task.taskId)
+            }
+            cleanTempUploadFile(taskId: task.taskId, storedPath: currentRow?.tempFilePath)
+            registry.removeState(taskId: task.taskId, expectedGeneration: generation)
+            ParallelDownloader.getDownload(for: chunkParent)?.chunkStatusUpdate(
+                chunkTaskId: task.taskId,
+                status: status,
+                taskException: taskException,
+                responseBody: responseBody
+            )
+            scheduleAdvanceQueue()
+            return
+        }
+
         // 4. Handle unexpected `.paused` with resumeData from URLSession cancellation
         let nowMs = Self.nowMs()
         if status == .paused {
@@ -2049,6 +2085,7 @@ actor TaskCoordinator {
                     canResume: canResume,
                     retryHighWaterBytes: currentRow?.retryHighWaterBytes ?? 0,
                     retryTotalUsed: currentRow?.retryTotalUsed ?? 0,
+                    compositeStateJson: currentRow?.compositeStateJson,
                     createdAtMs: currentRow?.createdAtMs ?? nowMs,
                     updatedAtMs: nowMs
                 )
@@ -2184,7 +2221,7 @@ actor TaskCoordinator {
             group: retryTask.group,
             host: getHost(retryTask),
             taskType: retryTask.taskType,
-            parentTaskId: logicalParentId(task: retryTask),
+            parentTaskId: compositeParentId(task: retryTask),
             priority: retryTask.priority,
             creationTime: retryTask.creationTime,
             state: .retrying,
@@ -2212,15 +2249,17 @@ actor TaskCoordinator {
             decision.nextRetriesRemaining
         )
 
-        emitStatus(task: retryTask, status: .waitingToRetry, notificationConfigJson: notificationConfigJson)
-        if providesProgressUpdates(task: retryTask) {
-            outbox.enqueueProgressUpdate(
-                task: retryTask,
-                progress: -4.0,
-                expectedFileSize: -1,
-                networkSpeed: -1.0,
-                timeRemainingMillis: -1000
-            )
+        if chunkParentId(task: retryTask) == nil {
+            emitStatus(task: retryTask, status: .waitingToRetry, notificationConfigJson: notificationConfigJson)
+            if providesProgressUpdates(task: retryTask) {
+                outbox.enqueueProgressUpdate(
+                    task: retryTask,
+                    progress: -4.0,
+                    expectedFileSize: -1,
+                    networkSpeed: -1.0,
+                    timeRemainingMillis: -1000
+                )
+            }
         }
 
         UrlSessionDelegate.enterPendingBackgroundCallback()
@@ -2328,6 +2367,16 @@ actor TaskCoordinator {
                 }
                 registry.clearCanResume(taskId: taskId, completeWaitersWith: true)
                 registry.removeState(taskId: taskId)
+                if let chunkParent = chunkParentId(task: task) {
+                    ParallelDownloader.getDownload(for: chunkParent)?.chunkStatusUpdate(
+                        chunkTaskId: taskId,
+                        status: .paused,
+                        taskException: nil,
+                        responseBody: nil
+                    )
+                    await advanceQueue()
+                    return true
+                }
                 emitFinalProgress(task: task, status: .paused)
                 emitStatus(task: task, status: .paused, notificationConfigJson: row.notificationConfigJson)
                 os_log("Paused inactive task with id %@", log: log, type: .info, taskId)
@@ -2374,7 +2423,15 @@ actor TaskCoordinator {
                         cleanTempUploadFile(taskId: taskId, storedPath: deleted.tempFilePath)
                         registry.removeState(taskId: taskId)
                         registry.setCanResume(taskId: taskId, canResume: false)
-                        if logicalParentId(task: task) == nil {
+                        if let chunkParent = chunkParentId(task: task) {
+                            ParallelDownloader.getDownload(for: chunkParent)?.chunkStatusUpdate(
+                                chunkTaskId: taskId,
+                                status: .failed,
+                                taskException: TaskException(type: .resume, description: "Task was paused but cannot resume"),
+                                responseBody: nil
+                            )
+                            await advanceQueue()
+                        } else if logicalParentId(task: task) == nil {
                             let exception = TaskException(type: .resume, description: "Task was paused but cannot resume")
                             emitFinalProgress(task: task, status: .failed)
                             let statusUpdate = emitStatus(task: task, status: .failed, taskException: exception, notificationConfigJson: row.notificationConfigJson)
@@ -2435,6 +2492,16 @@ actor TaskCoordinator {
 
                 registry.clearCanResume(taskId: taskId, completeWaitersWith: true)
                 registry.removeState(taskId: taskId)
+                if let chunkParent = chunkParentId(task: task) {
+                    ParallelDownloader.getDownload(for: chunkParent)?.chunkStatusUpdate(
+                        chunkTaskId: taskId,
+                        status: .paused,
+                        taskException: nil,
+                        responseBody: nil
+                    )
+                    await advanceQueue()
+                    return true
+                }
                 emitFinalProgress(task: task, status: .paused)
                 emitStatus(task: task, status: .paused, notificationConfigJson: row.notificationConfigJson)
                 os_log("Paused task with taskId %@", log: log, type: .info, taskId)
@@ -2497,6 +2564,32 @@ actor TaskCoordinator {
         let removedRows = taskStore.deleteTasksByIds(remainingIds, states: TaskStoreConstants.taskForIdStates)
         let removedById = Dictionary(uniqueKeysWithValues: removedRows.map { ($0.taskId, $0) })
 
+        var removedChildRows = [StoredTaskRow]()
+        for row in removedRows where row.parentTaskId == nil && row.taskType == "ParallelDownloadTask" {
+            let children = taskStore.queryTasks(includeChildren: true, parentTaskId: row.taskId)
+            if !children.isEmpty {
+                removedChildRows.append(contentsOf: taskStore.deleteTasksByIds(children.map { $0.taskId }))
+            }
+        }
+        var childTaskIdsToCancel = Set<String>()
+        for childRow in removedChildRows {
+            cleanTempUploadFile(taskId: childRow.taskId, storedPath: childRow.tempFilePath)
+            registry.removeState(taskId: childRow.taskId)
+            registry.clearCanResume(taskId: childRow.taskId, completeWaitersWith: false)
+            childTaskIdsToCancel.insert(childRow.taskId)
+            if let childTask = taskFrom(jsonString: childRow.taskJson) {
+                let storedResume: ResumeData? = childRow.resumeDataJson
+                    .flatMap { $0.data(using: .utf8) }
+                    .flatMap { try? JSONDecoder().decode(ResumeData.self, from: $0) }
+                if let dataStr = storedResume?.data, !dataStr.isEmpty {
+                    try? FileManager.default.removeItem(atPath: dataStr)
+                }
+                if childTask.group == chunkGroup, let path = getFilePath(for: childTask) {
+                    try? FileManager.default.removeItem(atPath: path)
+                }
+            }
+        }
+
         for row in removedRows {
             let task = taskFrom(jsonString: row.taskJson)
             cleanTempUploadFile(taskId: row.taskId, storedPath: row.tempFilePath)
@@ -2510,34 +2603,42 @@ actor TaskCoordinator {
                     .flatMap { $0.data(using: .utf8) }
                     .flatMap { try? JSONDecoder().decode(ResumeData.self, from: $0) }
                 BDPlugin.instance.deleteChunkFilesIfParallel(task: task, resumeData: storedResume)
-                if row.state == .paused {
-                    UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [task.taskId])
-                } else if let notifJson = row.notificationConfigJson,
-                          let notifConfig = notificationConfigFrom(jsonString: notifJson) {
-                    updateNotification(task: task, notificationType: .canceled, notificationConfig: notifConfig)
+                if row.parentTaskId == nil {
+                    if row.state == .paused {
+                        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [task.taskId])
+                    } else if let notifJson = row.notificationConfigJson,
+                              let notifConfig = notificationConfigFrom(jsonString: notifJson) {
+                        updateNotification(task: task, notificationType: .canceled, notificationConfig: notifConfig)
+                    }
+                    emitFinalProgress(task: task, status: .canceled)
+                    let statusUpdate = emitStatus(task: task, status: .canceled, notificationConfigJson: row.notificationConfigJson)
+                    let depResult = dependencyEvaluator.onTaskFinalStatus(taskId: task.taskId, status: .canceled, nowMs: nowMs)
+                    schedulePostCompletionFollowups(
+                        taskId: task.taskId,
+                        finalStatus: .canceled,
+                        statusUpdateForCallback: statusUpdate,
+                        launchDependents: depResult.toLaunch,
+                        cancelDependents: depResult.toCancel,
+                        expiredDependents: depResult.expired,
+                        triggerQueueAdvance: false
+                    )
+                } else if task.group == chunkGroup, let path = getFilePath(for: task) {
+                    try? FileManager.default.removeItem(atPath: path)
                 }
-                emitFinalProgress(task: task, status: .canceled)
-                let statusUpdate = emitStatus(task: task, status: .canceled, notificationConfigJson: row.notificationConfigJson)
-                let depResult = dependencyEvaluator.onTaskFinalStatus(taskId: task.taskId, status: .canceled, nowMs: nowMs)
-                schedulePostCompletionFollowups(
-                    taskId: task.taskId,
-                    finalStatus: .canceled,
-                    statusUpdateForCallback: statusUpdate,
-                    launchDependents: depResult.toLaunch,
-                    cancelDependents: depResult.toCancel,
-                    expiredDependents: depResult.expired,
-                    triggerQueueAdvance: false
-                )
             }
         }
 
         // Cancel underlying ParallelDownloaders and URLSessionTasks (whose generations are now deleted)
         for id in remainingIds {
             if let pd = ParallelDownloader.getDownload(for: id) {
-                pd.cancelTask()
+                if removedById[id] != nil {
+                    pd.cancelChunksOnly()
+                } else {
+                    pd.cancelTask()
+                }
             }
         }
-        await cancelMatchingSessionTasks(taskIds: Set(remainingIds))
+        await cancelMatchingSessionTasks(taskIds: Set(remainingIds).union(childTaskIdsToCancel))
 
         // Handle any pre-upgrade legacy running tasks that had no TaskStore row
         for id in remainingIds where removedById[id] == nil {
@@ -2554,12 +2655,31 @@ actor TaskCoordinator {
         var counter = await LogicalTaskManager.shared.reset(group: group)
         let nowMs = Self.nowMs()
 
-        // Delete active + paused rows in group (top-level + chunk children wait: v1 didn't count logical sub-tasks in counter!)
+        // Delete active + paused rows in group (logical & chunk children cascade cleanly by parent_task_id)
         let deletedRows = taskStore.deleteTasksByGroup(
             group,
             states: TaskStoreConstants.taskForIdStates.union([.failedResumable]),
             includeChildren: true
         )
+        var deletedChildRows = [StoredTaskRow]()
+        for row in deletedRows where row.parentTaskId == nil && row.taskType == "ParallelDownloadTask" {
+            let children = taskStore.queryTasks(includeChildren: true, parentTaskId: row.taskId)
+            if !children.isEmpty {
+                deletedChildRows.append(contentsOf: taskStore.deleteTasksByIds(children.map { $0.taskId }))
+            }
+        }
+        var childDeletedIds = Set<String>()
+        for childRow in deletedChildRows {
+            childDeletedIds.insert(childRow.taskId)
+            cleanTempUploadFile(taskId: childRow.taskId, storedPath: childRow.tempFilePath)
+            registry.removeState(taskId: childRow.taskId)
+            registry.clearCanResume(taskId: childRow.taskId, completeWaitersWith: false)
+            if let childTask = taskFrom(jsonString: childRow.taskJson),
+               childTask.group == chunkGroup,
+               let path = getFilePath(for: childTask) {
+                try? FileManager.default.removeItem(atPath: path)
+            }
+        }
         for row in deletedRows {
             let task = taskFrom(jsonString: row.taskJson)
             cleanTempUploadFile(taskId: row.taskId, storedPath: row.tempFilePath)
@@ -2583,23 +2703,27 @@ actor TaskCoordinator {
                 counter += 1
             }
             if let task {
-                if row.state == .paused {
-                    UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [task.taskId])
-                } else if let notifJson = row.notificationConfigJson,
-                          let notifConfig = notificationConfigFrom(jsonString: notifJson) {
-                    updateNotification(task: task, notificationType: .canceled, notificationConfig: notifConfig)
+                if row.parentTaskId == nil {
+                    if row.state == .paused {
+                        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [task.taskId])
+                    } else if let notifJson = row.notificationConfigJson,
+                              let notifConfig = notificationConfigFrom(jsonString: notifJson) {
+                        updateNotification(task: task, notificationType: .canceled, notificationConfig: notifConfig)
+                    }
+                    emitFinalProgress(task: task, status: .canceled)
+                    _ = emitStatus(task: task, status: .canceled, notificationConfigJson: row.notificationConfigJson)
+                    let depResult = dependencyEvaluator.onTaskFinalStatus(taskId: task.taskId, status: .canceled, nowMs: nowMs)
+                    schedulePostCompletionFollowups(
+                        taskId: task.taskId,
+                        finalStatus: .canceled,
+                        launchDependents: depResult.toLaunch,
+                        cancelDependents: depResult.toCancel,
+                        expiredDependents: depResult.expired,
+                        triggerQueueAdvance: false
+                    )
+                } else if task.group == chunkGroup, let path = getFilePath(for: task) {
+                    try? FileManager.default.removeItem(atPath: path)
                 }
-                emitFinalProgress(task: task, status: .canceled)
-                _ = emitStatus(task: task, status: .canceled, notificationConfigJson: row.notificationConfigJson)
-                let depResult = dependencyEvaluator.onTaskFinalStatus(taskId: task.taskId, status: .canceled, nowMs: nowMs)
-                schedulePostCompletionFollowups(
-                    taskId: task.taskId,
-                    finalStatus: .canceled,
-                    launchDependents: depResult.toLaunch,
-                    cancelDependents: depResult.toCancel,
-                    expiredDependents: depResult.expired,
-                    triggerQueueAdvance: false
-                )
             }
         }
 
@@ -2610,13 +2734,13 @@ actor TaskCoordinator {
         NativeStore.shared.deletePausedTasksForGroup(group)
 
         // Cancel matching URLSessionTasks in group (and count any legacy pre-upgrade ones without TaskStore rows)
-        let deletedIds = Set(deletedRows.map { $0.taskId })
+        let deletedIds = Set(deletedRows.map { $0.taskId }).union(childDeletedIds)
         for urlTask in await dispatcher.allSessionTasks() {
             if case .legacyTask(let legacyTask, _) = TaskDescriptionCodec.parse(urlTask.taskDescription),
                legacyTask.group == group,
                !deletedIds.contains(legacyTask.taskId) {
                 cleanTempUploadFile(taskId: legacyTask.taskId, storedPath: nil)
-                if logicalParentId(task: legacyTask) == nil {
+                if compositeParentId(task: legacyTask) == nil {
                     counter += 1
                 }
                 urlTask.cancel()
@@ -2633,9 +2757,13 @@ actor TaskCoordinator {
         }
 
         for download in ParallelDownloader.allDownloads(group: group) {
-            download.cancelTask()
-            if !deletedIds.contains(download.parentTask.taskId) && logicalParentId(task: download.parentTask) == nil {
-                counter += 1
+            if deletedIds.contains(download.parentTask.taskId) {
+                download.cancelChunksOnly()
+            } else {
+                download.cancelTask()
+                if compositeParentId(task: download.parentTask) == nil {
+                    counter += 1
+                }
             }
         }
 
@@ -2650,13 +2778,6 @@ actor TaskCoordinator {
         var seenTaskIds = Set<String>()
         var result = [String]()
 
-        for logicalJson in LogicalTaskManager.shared.allTasksJsonStrings(group: group) {
-            if let task = taskFrom(jsonString: logicalJson),
-               seenTaskIds.insert(task.taskId).inserted {
-                result.append(logicalJson)
-            }
-        }
-
         let targetStates = includeWaitingToRetry
             ? TaskStoreConstants.activeStates
             : TaskStoreConstants.activeStatesWithoutRetry
@@ -2670,7 +2791,7 @@ actor TaskCoordinator {
         for urlTask in await dispatcher.allSessionTasks() where urlTask.state == .running || urlTask.state == .suspended {
             if let resolved = TaskDescriptionCodec.resolve(urlSessionTask: urlTask, taskStore: taskStore, registry: registry),
                resolved.isLegacy,
-               logicalParentId(task: resolved.task) == nil,
+               compositeParentId(task: resolved.task) == nil,
                group == nil || resolved.task.group == group,
                seenTaskIds.insert(resolved.task.taskId).inserted,
                let json = jsonStringFor(task: resolved.task) {
@@ -2678,7 +2799,7 @@ actor TaskCoordinator {
             }
         }
 
-        for task in ParallelDownloader.allTasks(group: group) where logicalParentId(task: task) == nil {
+        for task in ParallelDownloader.allTasks(group: group) where compositeParentId(task: task) == nil {
             if seenTaskIds.insert(task.taskId).inserted, let json = jsonStringFor(task: task) {
                 result.append(json)
             }
@@ -2689,23 +2810,20 @@ actor TaskCoordinator {
     }
 
     func taskJsonString(forId taskId: String) async -> String? {
-        if let logicalJson = LogicalTaskManager.shared.taskJsonString(forId: taskId) {
-            return logicalJson
-        }
         if let row = taskStore.getTask(taskId: taskId),
            row.parentTaskId == nil,
            TaskStoreConstants.taskForIdStates.contains(row.state) {
             return row.taskJson
         }
         if let pd = ParallelDownloader.getDownload(for: taskId),
-           logicalParentId(task: pd.parentTask) == nil,
+           compositeParentId(task: pd.parentTask) == nil,
            let json = jsonStringFor(task: pd.parentTask) {
             return json
         }
         for urlTask in await dispatcher.allSessionTasks() where urlTask.state != .canceling {
             if let resolved = TaskDescriptionCodec.resolve(urlSessionTask: urlTask, taskStore: taskStore, registry: registry),
                resolved.task.taskId == taskId,
-               logicalParentId(task: resolved.task) == nil {
+               compositeParentId(task: resolved.task) == nil {
                 return jsonStringFor(task: resolved.task)
             }
         }
@@ -2715,7 +2833,7 @@ actor TaskCoordinator {
     nonisolated func pausedTasksJsonStrings(group: String?) -> [String] {
         var seenIds = Set<String>()
         var result = [String]()
-        for row in taskStore.queryTasks(group: group, states: [.paused], includeChildren: false) where row.group != chunkGroup {
+        for row in taskStore.queryTasks(group: group, states: [.paused], includeChildren: false) {
             if seenIds.insert(row.taskId).inserted {
                 result.append(row.taskJson)
             }
@@ -2787,7 +2905,7 @@ actor TaskCoordinator {
                     group: task.group,
                     host: getHost(task),
                     taskType: task.taskType,
-                    parentTaskId: logicalParentId(task: task),
+                    parentTaskId: compositeParentId(task: task),
                     priority: task.priority,
                     creationTime: task.creationTime,
                     state: .failedResumable,
@@ -2901,7 +3019,6 @@ actor TaskCoordinator {
            TaskStoreConstants.activeStates.contains(row.state) {
             return true
         }
-        if LogicalTaskManager.shared.hasTask(taskId: taskId) { return true }
         if ParallelDownloader.getDownload(for: taskId) != nil { return true }
         for urlTask in await dispatcher.allSessionTasks() where urlTask.state == .running || urlTask.state == .suspended {
             if TaskDescriptionCodec.resolve(urlSessionTask: urlTask, taskStore: taskStore, registry: registry)?.task.taskId == taskId {
@@ -3028,7 +3145,7 @@ actor TaskCoordinator {
                     group: task.group,
                     host: getHost(task),
                     taskType: task.taskType,
-                    parentTaskId: logicalParentId(task: task),
+                    parentTaskId: compositeParentId(task: task),
                     priority: task.priority,
                     creationTime: task.creationTime,
                     state: .queued,
@@ -3052,7 +3169,7 @@ actor TaskCoordinator {
                     group: task.group,
                     host: getHost(task),
                     taskType: task.taskType,
-                    parentTaskId: logicalParentId(task: task),
+                    parentTaskId: compositeParentId(task: task),
                     priority: task.priority,
                     creationTime: task.creationTime,
                     state: .running,
@@ -3328,7 +3445,7 @@ actor TaskCoordinator {
             group: task.group,
             host: getHost(task),
             taskType: task.taskType,
-            parentTaskId: logicalParentId(task: task),
+            parentTaskId: compositeParentId(task: task),
             priority: task.priority,
             creationTime: task.creationTime,
             state: .scheduled,
@@ -3402,7 +3519,7 @@ actor TaskCoordinator {
             group: task.group,
             host: getHost(task),
             taskType: task.taskType,
-            parentTaskId: logicalParentId(task: task),
+            parentTaskId: compositeParentId(task: task),
             priority: task.priority,
             creationTime: task.creationTime,
             state: .running,
@@ -3481,7 +3598,8 @@ actor TaskCoordinator {
         var active = Set<String>()
         for depId in rawDeps where !depId.isEmpty {
             if let existing = taskStore.getTask(taskId: depId),
-               TaskStoreConstants.activeStates.contains(existing.state) {
+               (TaskStoreConstants.activeStates.contains(existing.state) ||
+                (existing.state == .paused && existing.taskType == "LogicalTask")) {
                 active.insert(depId)
             } else if await dispatcher.externalActiveCheck(taskId: depId) {
                 active.insert(depId)
@@ -3600,6 +3718,9 @@ actor TaskCoordinator {
         notificationConfigJsonString: String?,
         notifyGroup: Bool
     ) {
+        if chunkParentId(task: task) != nil {
+            return
+        }
         _ = notifyGroup
         emitStatus(task: task, status: .enqueued, notificationConfigJson: notificationConfigJsonString)
     }
@@ -3608,6 +3729,15 @@ actor TaskCoordinator {
         task: Task,
         notificationConfigJson: String?
     ) {
+        if let chunkParent = chunkParentId(task: task) {
+            ParallelDownloader.getDownload(for: chunkParent)?.chunkStatusUpdate(
+                chunkTaskId: task.taskId,
+                status: .running,
+                taskException: nil,
+                responseBody: nil
+            )
+            return
+        }
         emitStatus(task: task, status: .running, notificationConfigJson: notificationConfigJson)
         if providesProgressUpdates(task: task) {
             if let nativeProgress = BDPlugin.onNativeTaskProgressChange {

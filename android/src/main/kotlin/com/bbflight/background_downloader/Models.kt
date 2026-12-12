@@ -286,6 +286,19 @@ class Task(
         return options?.subTaskOptions?.parentTaskId
     }
 
+    /** Returns the parent ParallelDownloadTask ID if this is a chunk task, else null */
+    fun chunkParentId(): String? {
+        if (group != TaskRunner.chunkGroup || metaData.isEmpty()) return null
+        return runCatching {
+            bdJson.decodeFromString<ChunkTaskMetaData>(metaData).parentTaskId
+        }.getOrNull()?.takeIf { it.isNotEmpty() }
+    }
+
+    /** Returns the composite parent ID for either a logical sub-task or a parallel chunk task */
+    fun compositeParentId(): String? {
+        return logicalParentId() ?: chunkParentId()
+    }
+
 
     /**
      * Returns full path (String) to the file,

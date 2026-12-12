@@ -114,7 +114,8 @@ class TaskStoreTest {
         creationTime: Long = 1000L,
         parentTaskId: String? = null,
         taskType: String = "DownloadTask",
-        protocol: String? = null
+        protocol: String? = null,
+        allowPause: Boolean = false
     ): Task = Task(
         taskId = id,
         url = "https://example.com/$id",
@@ -123,6 +124,7 @@ class TaskStoreTest {
         baseDirectory = BaseDirectory.applicationDocuments,
         group = group,
         updates = Updates.statusAndProgress,
+        allowPause = allowPause,
         priority = priority,
         creationTime = creationTime,
         options = if (parentTaskId != null) {
@@ -531,5 +533,74 @@ class TaskStoreTest {
         assertEquals(TaskState.failedResumable, mOrphan?.state)
         assertEquals(true, mOrphan?.canResume)
         assertTrue(mOrphan?.resumeDataJson?.contains("orphan.part") == true)
+    }
+
+    @Test
+    fun phase3MigrateLogicalTasksIfNeededAndClearAllResumeData() {
+        val kv = FakeKeyValueStore()
+        val hq = SimpleHoldingQueueStore()
+        val store = InMemoryTaskStore()
+        val now = 9000L
+
+        val runningLogicalJson = bdJson.encodeToString(
+            LogicalTaskRecord(
+                task = makeTask("log-run", group = "hls", taskType = "LogicalTask", protocol = "hls"),
+                workingDirectoryRelativePath = "w/run",
+                notificationConfigJsonString = """{"running":{"title":"Run"}}""",
+                status = TaskStatus.running
+            )
+        )
+        val pausedLogicalJson = bdJson.encodeToString(
+            LogicalTaskRecord(
+                task = makeTask("log-pause", group = "s3", allowPause = true, taskType = "LogicalTask", protocol = "s3"),
+                workingDirectoryRelativePath = "w/pause",
+                status = TaskStatus.paused
+            )
+        )
+        val pausedLegacyLogical = makeTask("log-paused-legacy", taskType = "LogicalTask", protocol = "tus")
+
+        kv.put(NativeStoreNamespaces.LOGICAL_TASKS, "log-run", runningLogicalJson)
+        kv.put(NativeStoreNamespaces.LOGICAL_TASKS, "log-pause", pausedLogicalJson)
+        kv.put(NativeStoreNamespaces.PAUSED_TASKS, "log-paused-legacy", bdJson.encodeToString(pausedLegacyLogical))
+
+        // Simulate Phase 2 upgrade where migrated_v1_to_v2 is already "1"
+        assertTrue(TaskStoreMigrator.migrateV1ToV2(kv, hq, store, nowMs = now, includeLogicalTasks = false))
+        assertEquals("1", store.getSetting(TaskStoreConstants.SETTING_MIGRATED_V1_TO_V2))
+        assertNull(store.getTask("log-run"))
+        assertNull(store.getTask("log-pause"))
+
+        // Phase 3 migration still runs cleanly via SETTING_MIGRATED_LOGICAL_TASKS_V2
+        assertTrue(TaskStoreMigrator.migrateLogicalTasksIfNeeded(kv, store, nowMs = now + 100L))
+        assertFalse(TaskStoreMigrator.migrateLogicalTasksIfNeeded(kv, store, nowMs = now + 200L))
+
+        val rRun = store.getTask("log-run")
+        assertNotNull(rRun)
+        assertEquals(TaskState.running, rRun?.state)
+        assertEquals(runningLogicalJson, rRun?.compositeStateJson)
+        assertTrue(rRun?.notificationConfigJson?.contains("Run") == true)
+
+        val rPause = store.getTask("log-pause")
+        assertNotNull(rPause)
+        assertEquals(TaskState.paused, rPause?.state)
+        assertEquals(true, rPause?.canResume)
+        assertNotNull(rPause?.resumeDataJson)
+        assertEquals(pausedLogicalJson, rPause?.compositeStateJson)
+
+        val rLegacyPause = store.getTask("log-paused-legacy")
+        assertNotNull(rLegacyPause)
+        assertEquals(TaskState.paused, rLegacyPause?.state)
+
+        // Legacy logical entries were removed from kv_store
+        assertTrue(kv.getAll(NativeStoreNamespaces.LOGICAL_TASKS).isEmpty())
+        assertNull(kv.get(NativeStoreNamespaces.PAUSED_TASKS, "log-paused-legacy"))
+
+        // clearAllResumeData clears paused/retrying resume_data and deletes failed_resumable rows
+        store.upsertTask(makeRow("p-res", state = TaskState.paused).copy(resumeDataJson = """{"data":"abc"}""", canResume = true))
+        store.upsertTask(makeRow("f-res", state = TaskState.failedResumable).copy(resumeDataJson = """{"data":"def"}""", canResume = true))
+        val cleared = store.clearAllResumeData()
+        assertEquals(3, cleared) // log-pause + p-res + f-res
+        assertNull(store.getTask("f-res"))
+        assertNull(store.getTask("p-res")?.resumeDataJson)
+        assertEquals(false, store.getTask("p-res")?.canResume)
     }
 }
