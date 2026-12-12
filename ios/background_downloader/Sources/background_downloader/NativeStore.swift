@@ -32,6 +32,39 @@ struct HoldingQueueItemMeta {
     let host: String
 }
 
+struct EnqueueItem: Comparable {
+    let task: Task
+    let notificationConfigJsonString: String?
+    let resumeDataAsBase64String: String
+    let created: Date
+
+    init(
+        task: Task,
+        notificationConfigJsonString: String?,
+        resumeDataAsBase64String: String,
+        created: Date = Date()
+    ) {
+        self.task = task
+        self.notificationConfigJsonString = notificationConfigJsonString
+        self.resumeDataAsBase64String = resumeDataAsBase64String
+        self.created = created
+    }
+
+    static func < (lhs: EnqueueItem, rhs: EnqueueItem) -> Bool {
+        if lhs.task.priority != rhs.task.priority {
+            return lhs.task.priority < rhs.task.priority
+        }
+        if lhs.created != rhs.created {
+            return lhs.created < rhs.created
+        }
+        return lhs.task.taskId < rhs.task.taskId
+    }
+
+    static func == (lhs: EnqueueItem, rhs: EnqueueItem) -> Bool {
+        return lhs.task.taskId == rhs.task.taskId
+    }
+}
+
 private struct StoredEnqueuePayload: Codable {
     let createdAtMs: Int64
     let task: Task
@@ -49,14 +82,14 @@ final class NativeStore {
     private static let deleteChunkSize = 500
     private static let migrationFlagKey = "migrated_legacy_prefs_v1"
 
-    private static let queueSpecificKey = DispatchSpecificKey<Void>()
+    private let queueSpecificKey = DispatchSpecificKey<Void>()
 
     private let queue = DispatchQueue(label: "com.bbflight.background_downloader.nativeStore")
     private var db: OpaquePointer?
     private var transactionDepth = 0
 
     init() {
-        queue.setSpecific(key: Self.queueSpecificKey, value: ())
+        queue.setSpecific(key: queueSpecificKey, value: ())
         onQueue {
             openDefaultDatabaseLocked()
             migrateLegacyUserDefaultsLocked()
@@ -64,7 +97,7 @@ final class NativeStore {
     }
 
     init(databasePath: String) {
-        queue.setSpecific(key: Self.queueSpecificKey, value: ())
+        queue.setSpecific(key: queueSpecificKey, value: ())
         onQueue {
             openDatabaseLocked(at: URL(fileURLWithPath: databasePath), excludeFromBackup: false)
         }
@@ -77,7 +110,7 @@ final class NativeStore {
     }
 
     private func onQueue<T>(_ body: () throws -> T) rethrows -> T {
-        if DispatchQueue.getSpecific(key: Self.queueSpecificKey) != nil {
+        if DispatchQueue.getSpecific(key: queueSpecificKey) != nil {
             return try body()
         }
         return try queue.sync(execute: body)
@@ -330,38 +363,38 @@ final class NativeStore {
             (BDPlugin.keyResumeDataMap, .resumeData),
             (BDPlugin.keyTempUploadFilesMap, .tempUploadFiles),
         ]
-        guard execLocked(db, "BEGIN IMMEDIATE;") else { return }
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
-        for (defaultsKey, namespace) in legacyMaps {
-            if let dict = defaults.dictionary(forKey: defaultsKey) {
-                for (itemKey, rawVal) in dict {
-                    if let payload = rawVal as? String {
-                        upsertKvLocked(
-                            db: db,
-                            namespace: namespace.rawValue,
-                            key: itemKey,
-                            payload: payload,
-                            updatedAtMs: nowMs,
-                            ignoreExisting: true
-                        )
+        let migrated = (try? inTransaction { db in
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+            for (defaultsKey, namespace) in legacyMaps {
+                if let dict = defaults.dictionary(forKey: defaultsKey) {
+                    for (itemKey, rawVal) in dict {
+                        if let payload = rawVal as? String {
+                            upsertKvLocked(
+                                db: db,
+                                namespace: namespace.rawValue,
+                                key: itemKey,
+                                payload: payload,
+                                updatedAtMs: nowMs,
+                                ignoreExisting: true
+                            )
+                        }
                     }
                 }
             }
-        }
-        upsertKvLocked(
-            db: db,
-            namespace: NativeStoreNamespace.meta.rawValue,
-            key: Self.migrationFlagKey,
-            payload: "1",
-            updatedAtMs: nowMs,
-            ignoreExisting: false
-        )
-        if execLocked(db, "COMMIT;") {
+            upsertKvLocked(
+                db: db,
+                namespace: NativeStoreNamespace.meta.rawValue,
+                key: Self.migrationFlagKey,
+                payload: "1",
+                updatedAtMs: nowMs,
+                ignoreExisting: false
+            )
+            return true
+        }) ?? false
+        if migrated {
             for (defaultsKey, _) in legacyMaps {
                 defaults.removeObject(forKey: defaultsKey)
             }
-        } else {
-            _ = execLocked(db, "ROLLBACK;")
         }
     }
 
@@ -415,9 +448,7 @@ final class NativeStore {
     }
 
     func pop(namespace: NativeStoreNamespace, key: String) -> String? {
-        onQueue {
-            guard let db else { return nil }
-            guard execLocked(db, "BEGIN IMMEDIATE;") else { return nil }
+        (try? inTransaction { db in
             let existing = getKvLocked(db: db, namespace: namespace.rawValue, key: key)
             if existing != nil {
                 var stmt: OpaquePointer?
@@ -430,9 +461,8 @@ final class NativeStore {
                     sqlite3_finalize(stmt)
                 }
             }
-            _ = execLocked(db, "COMMIT;")
             return existing
-        }
+        }) ?? nil
     }
 
     @discardableResult
@@ -468,9 +498,7 @@ final class NativeStore {
     }
 
     func popAll(namespace: NativeStoreNamespace) -> [String: String] {
-        onQueue {
-            guard let db else { return [:] }
-            guard execLocked(db, "BEGIN IMMEDIATE;") else { return [:] }
+        (try? inTransaction { db in
             let map = getAllKvLocked(db: db, namespace: namespace.rawValue)
             if !map.isEmpty {
                 var stmt: OpaquePointer?
@@ -482,9 +510,8 @@ final class NativeStore {
                     sqlite3_finalize(stmt)
                 }
             }
-            _ = execLocked(db, "COMMIT;")
             return map
-        }
+        }) ?? [:]
     }
 
     private func upsertKvLocked(
@@ -723,11 +750,8 @@ final class NativeStore {
 
     func deleteAll(_ taskIds: [String]) -> [EnqueueItem] {
         guard !taskIds.isEmpty else { return [] }
-        return onQueue {
-            guard let db else { return [] }
+        return (try? inTransaction { db in
             var removed = [EnqueueItem]()
-            _ = execLocked(db, "BEGIN IMMEDIATE;")
-            defer { _ = execLocked(db, "COMMIT;") }
             var index = 0
             while index < taskIds.count {
                 let end = min(index + Self.deleteChunkSize, taskIds.count)
@@ -759,14 +783,11 @@ final class NativeStore {
                 index = end
             }
             return removed
-        }
+        }) ?? []
     }
 
     func deleteByGroup(_ group: String) -> [EnqueueItem] {
-        onQueue {
-            guard let db else { return [] }
-            _ = execLocked(db, "BEGIN IMMEDIATE;")
-            defer { _ = execLocked(db, "COMMIT;") }
+        (try? inTransaction { db in
             var removed = [EnqueueItem]()
             var selectStmt: OpaquePointer?
             if sqlite3_prepare_v2(db, "SELECT payload FROM holding_queue WHERE group_name = ? ORDER BY priority ASC, created_at_ms ASC, task_id ASC;", -1, &selectStmt, nil) == SQLITE_OK {
@@ -788,7 +809,7 @@ final class NativeStore {
                 sqlite3_finalize(delStmt)
             }
             return removed
-        }
+        }) ?? []
     }
 
     // MARK: - Helpers

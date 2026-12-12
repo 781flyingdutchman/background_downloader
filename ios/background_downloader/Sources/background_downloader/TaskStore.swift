@@ -18,6 +18,7 @@ enum TaskState: String {
     case running
     case retrying
     case paused
+    case failedResumable = "failed_resumable"
 }
 
 struct StoredTaskRow {
@@ -85,11 +86,24 @@ enum TaskStoreConstants {
     static let eventTypeProgress = "progress"
     static let settingMigratedV1ToV2 = "migrated_v1_to_v2"
     static let sqliteInChunkSize = 500
+    static let activeStates: Set<TaskState> = [.dependent, .scheduled, .queued, .running, .retrying]
+    static let activeStatesWithoutRetry: Set<TaskState> = [.dependent, .scheduled, .queued, .running]
+    static let taskForIdStates: Set<TaskState> = [.dependent, .scheduled, .queued, .running, .retrying, .paused]
+    static let pausedAndFailedResumableStates: Set<TaskState> = [.paused, .failedResumable]
 }
 
 /// Normalized SQLite v2 task repository backed by [NativeStore].
 final class TaskStore {
-    static let shared = TaskStore(nativeStore: NativeStore.shared)
+    static let shared: TaskStore = {
+        let store = TaskStore(nativeStore: NativeStore.shared)
+        // LogicalTaskManager remains on NativeStore(.logicalTasks) until Phase 3.
+        TaskStoreMigrator.migrateV1ToV2(
+            nativeStore: NativeStore.shared,
+            taskStore: store,
+            includeLogicalTasks: false
+        )
+        return store
+    }()
 
     private static let taskColumns = """
         task_id, task_group, host, task_type, parent_task_id, priority, creation_time, state, \
@@ -114,6 +128,15 @@ final class TaskStore {
     func inTransaction<T>(_ body: () throws -> T) throws -> T {
         try nativeStore.inTransaction { _ in
             try body()
+        }
+    }
+
+    private func runTransactionOrLog<T>(context: String, defaultValue: T, _ body: () throws -> T) -> T {
+        do {
+            return try inTransaction(body)
+        } catch {
+            os_log("TaskStore transaction error (%@): %@", log: log, type: .error, context, error.localizedDescription)
+            return defaultValue
         }
     }
 
@@ -256,7 +279,7 @@ final class TaskStore {
         expectedGeneration: Int64? = nil,
         transform: (StoredTaskRow) -> StoredTaskRow
     ) -> StoredTaskRow? {
-        try? inTransaction {
+        runTransactionOrLog(context: "transitionTask", defaultValue: nil) {
             var transitioned: StoredTaskRow?
             nativeStore.withDatabase { db in
                 guard let db, let existing = getTaskLocked(db: db, taskId: taskId) else {
@@ -276,9 +299,44 @@ final class TaskStore {
         }
     }
 
+    func queryTasksByIds(_ taskIds: [String]) -> [StoredTaskRow] {
+        let uniqueIds = Array(Set(taskIds))
+        guard !uniqueIds.isEmpty else { return [] }
+        return nativeStore.withDatabase { db in
+            guard let db else { return [] }
+            var rows = [StoredTaskRow]()
+            var idx = 0
+            while idx < uniqueIds.count {
+                let end = min(idx + TaskStoreConstants.sqliteInChunkSize, uniqueIds.count)
+                let chunk = Array(uniqueIds[idx..<end])
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(
+                    db,
+                    "SELECT \(Self.taskColumns) FROM tasks WHERE task_id IN (\(placeholders)) ORDER BY priority ASC, creation_time ASC, task_id ASC;",
+                    -1,
+                    &stmt,
+                    nil
+                ) == SQLITE_OK {
+                    for (i, id) in chunk.enumerated() {
+                        bindText(stmt, index: Int32(i + 1), value: id)
+                    }
+                    while sqlite3_step(stmt) == SQLITE_ROW {
+                        if let row = readTaskRow(stmt) {
+                            rows.append(row)
+                        }
+                    }
+                    sqlite3_finalize(stmt)
+                }
+                idx = end
+            }
+            return rows
+        }
+    }
+
     @discardableResult
     func deleteTask(taskId: String) -> StoredTaskRow? {
-        (try? inTransaction {
+        runTransactionOrLog(context: "deleteTask", defaultValue: nil) {
             var existing: StoredTaskRow?
             nativeStore.withDatabase { db in
                 guard let db else { return }
@@ -292,16 +350,26 @@ final class TaskStore {
                         }
                         sqlite3_finalize(stmt)
                     }
+                    cascadeDeleteDependenciesLocked(db: db, taskIds: [taskId])
                 }
             }
             return existing
-        }) ?? nil
+        }
     }
 
-    func deleteTasksByIds(_ taskIds: [String]) -> [StoredTaskRow] {
+    func deleteTasksByIds(_ taskIds: [String], states: Set<TaskState>? = nil) -> [StoredTaskRow] {
         let uniqueIds = Array(Set(taskIds))
         guard !uniqueIds.isEmpty else { return [] }
-        return (try? inTransaction {
+        if let states, states.isEmpty {
+            return []
+        }
+        let sortedStates = states?.map { $0.rawValue }.sorted()
+        let stateClause: String = {
+            guard let sortedStates else { return "" }
+            let placeholders = Array(repeating: "?", count: sortedStates.count).joined(separator: ",")
+            return " AND state IN (\(placeholders))"
+        }()
+        return runTransactionOrLog(context: "deleteTasksByIds", defaultValue: []) {
             var removed = [StoredTaskRow]()
             nativeStore.withDatabase { db in
                 guard let db else { return }
@@ -311,9 +379,17 @@ final class TaskStore {
                     let chunk = Array(uniqueIds[idx..<end])
                     let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
                     var selectStmt: OpaquePointer?
-                    if sqlite3_prepare_v2(db, "SELECT \(Self.taskColumns) FROM tasks WHERE task_id IN (\(placeholders));", -1, &selectStmt, nil) == SQLITE_OK {
-                        for (i, id) in chunk.enumerated() {
-                            bindText(selectStmt, index: Int32(i + 1), value: id)
+                    if sqlite3_prepare_v2(db, "SELECT \(Self.taskColumns) FROM tasks WHERE task_id IN (\(placeholders))\(stateClause);", -1, &selectStmt, nil) == SQLITE_OK {
+                        var bindIdx: Int32 = 1
+                        for id in chunk {
+                            bindText(selectStmt, index: bindIdx, value: id)
+                            bindIdx += 1
+                        }
+                        if let sortedStates {
+                            for stateVal in sortedStates {
+                                bindText(selectStmt, index: bindIdx, value: stateVal)
+                                bindIdx += 1
+                            }
                         }
                         while sqlite3_step(selectStmt) == SQLITE_ROW {
                             if let row = readTaskRow(selectStmt) {
@@ -323,9 +399,17 @@ final class TaskStore {
                         sqlite3_finalize(selectStmt)
                     }
                     var delStmt: OpaquePointer?
-                    if sqlite3_prepare_v2(db, "DELETE FROM tasks WHERE task_id IN (\(placeholders));", -1, &delStmt, nil) == SQLITE_OK {
-                        for (i, id) in chunk.enumerated() {
-                            bindText(delStmt, index: Int32(i + 1), value: id)
+                    if sqlite3_prepare_v2(db, "DELETE FROM tasks WHERE task_id IN (\(placeholders))\(stateClause);", -1, &delStmt, nil) == SQLITE_OK {
+                        var bindIdx: Int32 = 1
+                        for id in chunk {
+                            bindText(delStmt, index: bindIdx, value: id)
+                            bindIdx += 1
+                        }
+                        if let sortedStates {
+                            for stateVal in sortedStates {
+                                bindText(delStmt, index: bindIdx, value: stateVal)
+                                bindIdx += 1
+                            }
                         }
                         if sqlite3_step(delStmt) != SQLITE_DONE {
                             nativeStore.logError(db, context: "step deleteTasksByIds")
@@ -334,9 +418,12 @@ final class TaskStore {
                     }
                     idx = end
                 }
+                if !removed.isEmpty {
+                    cascadeDeleteDependenciesLocked(db: db, taskIds: removed.map { $0.taskId })
+                }
             }
             return removed
-        }) ?? []
+        }
     }
 
     func deleteTasksByGroup(
@@ -347,7 +434,7 @@ final class TaskStore {
         if let states, states.isEmpty {
             return []
         }
-        return (try? inTransaction {
+        return runTransactionOrLog(context: "deleteTasksByGroup", defaultValue: []) {
             var removed = [StoredTaskRow]()
             nativeStore.withDatabase { db in
                 guard let db else { return }
@@ -391,9 +478,33 @@ final class TaskStore {
                     }
                     sqlite3_finalize(delStmt)
                 }
+                if !removed.isEmpty {
+                    cascadeDeleteDependenciesLocked(db: db, taskIds: removed.map { $0.taskId })
+                }
             }
             return removed
-        }) ?? []
+        }
+    }
+
+    private func cascadeDeleteDependenciesLocked(db: OpaquePointer, taskIds: [String]) {
+        let uniqueIds = Array(Set(taskIds))
+        var idx = 0
+        while idx < uniqueIds.count {
+            let end = min(idx + TaskStoreConstants.sqliteInChunkSize, uniqueIds.count)
+            let chunk = Array(uniqueIds[idx..<end])
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "DELETE FROM task_dependencies WHERE task_id IN (\(placeholders));", -1, &stmt, nil) == SQLITE_OK {
+                for (i, id) in chunk.enumerated() {
+                    bindText(stmt, index: Int32(i + 1), value: id)
+                }
+                if sqlite3_step(stmt) != SQLITE_DONE {
+                    nativeStore.logError(db, context: "step cascadeDeleteDependencies")
+                }
+                sqlite3_finalize(stmt)
+            }
+            idx = end
+        }
     }
 
     private func upsertTaskLocked(db: OpaquePointer, row: StoredTaskRow) {
@@ -513,7 +624,7 @@ final class TaskStore {
     // MARK: - Dependencies
 
     func setDependencies(taskId: String, dependsOnIds: [String]) {
-        try? inTransaction {
+        _ = runTransactionOrLog(context: "setDependencies", defaultValue: ()) {
             nativeStore.withDatabase { db in
                 guard let db else { return }
                 var delStmt: OpaquePointer?
@@ -732,7 +843,7 @@ final class TaskStore {
     }
 
     func popAllUndeliveredEvents(eventType: String) -> [String: String] {
-        (try? inTransaction {
+        runTransactionOrLog(context: "popAllUndeliveredEvents", defaultValue: [:]) {
             var map = [String: String]()
             nativeStore.withDatabase { db in
                 guard let db else { return }
@@ -756,7 +867,7 @@ final class TaskStore {
                 }
             }
             return map
-        }) ?? [:]
+        }
     }
 
     @discardableResult
@@ -1041,7 +1152,7 @@ final class TaskStore {
     func deleteTaskRecordsByIds(_ taskIds: [String]) -> Int {
         let uniqueIds = Array(Set(taskIds))
         guard !uniqueIds.isEmpty else { return 0 }
-        return (try? inTransaction {
+        return runTransactionOrLog(context: "deleteTaskRecordsByIds", defaultValue: 0) {
             var totalDeleted = 0
             nativeStore.withDatabase { db in
                 guard let db else { return }
@@ -1063,7 +1174,7 @@ final class TaskStore {
                 }
             }
             return totalDeleted
-        }) ?? 0
+        }
     }
 
     @discardableResult
@@ -1091,7 +1202,7 @@ final class TaskStore {
         if maxAgeBeforeMs == nil && maxCount == nil {
             return 0
         }
-        return (try? inTransaction {
+        return runTransactionOrLog(context: "pruneTaskRecords", defaultValue: 0) {
             var deleted = 0
             nativeStore.withDatabase { db in
                 guard let db else { return }
@@ -1128,7 +1239,7 @@ final class TaskStore {
                 }
             }
             return deleted
-        }) ?? 0
+        }
     }
 
     private func readTaskRecordRow(_ stmt: OpaquePointer?) -> StoredTaskRecordRow? {
@@ -1172,165 +1283,339 @@ final class TaskStore {
     }
 }
 
+// MARK: - Legacy v1 DTOs (used by TaskStoreMigrator & unit tests)
+
+/// Persisted v1 payload describing a task waiting for its next native retry attempt on iOS.
+struct RetryItem: Encodable {
+    let task: Task
+    let notificationConfigJsonString: String?
+    let resumeDataAsBase64String: String
+    let scheduledAtMs: Int64
+    let retryAtMs: Int64
+    let scheduleToken: Int64
+}
+
+extension RetryItem: Decodable {
+    private enum CodingKeys: String, CodingKey {
+        case task
+        case notificationConfigJsonString
+        case resumeDataAsBase64String
+        case scheduledAtMs
+        case retryAtMs
+        case scheduleToken
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        task = try container.decode(Task.self, forKey: .task)
+        notificationConfigJsonString = try container.decodeIfPresent(String.self, forKey: .notificationConfigJsonString)
+        resumeDataAsBase64String = try container.decodeIfPresent(String.self, forKey: .resumeDataAsBase64String) ?? ""
+        scheduledAtMs = try container.decodeIfPresent(Int64.self, forKey: .scheduledAtMs) ?? 0
+        retryAtMs = try container.decodeIfPresent(Int64.self, forKey: .retryAtMs) ?? 0
+        scheduleToken = try container.decodeIfPresent(Int64.self, forKey: .scheduleToken) ?? 0
+    }
+}
+
+/// Persisted v1 progress-aware retry state for a task on iOS.
+struct RetryProgressState: Codable {
+    var highWaterMarkBytes: Int64 = 0
+    var totalRetriesUsed: Int = 0
+}
+
+/// Persisted v1 payload describing a task scheduled to start at/after `earliestStartTimeMs`.
+struct ScheduledItem: Encodable {
+    let task: Task
+    let rawTaskJsonString: String
+    let notificationConfigJsonString: String?
+    let scheduledAtMs: Int64
+    let earliestStartTimeMs: Int64
+    let isLogicalTask: Bool
+    let scheduleToken: Int64
+}
+
+extension ScheduledItem: Decodable {
+    private enum CodingKeys: String, CodingKey {
+        case task
+        case rawTaskJsonString
+        case notificationConfigJsonString
+        case scheduledAtMs
+        case earliestStartTimeMs
+        case isLogicalTask
+        case scheduleToken
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        task = try container.decode(Task.self, forKey: .task)
+        rawTaskJsonString = try container.decodeIfPresent(String.self, forKey: .rawTaskJsonString) ?? ""
+        notificationConfigJsonString = try container.decodeIfPresent(String.self, forKey: .notificationConfigJsonString)
+        scheduledAtMs = try container.decodeIfPresent(Int64.self, forKey: .scheduledAtMs) ?? 0
+        earliestStartTimeMs = try container.decodeIfPresent(Int64.self, forKey: .earliestStartTimeMs) ?? 0
+        isLogicalTask = try container.decodeIfPresent(Bool.self, forKey: .isLogicalTask) ?? false
+        scheduleToken = try container.decodeIfPresent(Int64.self, forKey: .scheduleToken) ?? 0
+    }
+}
+
+/// Persisted v1 payload describing a task waiting for prerequisite task IDs to finish.
+struct DependentItem: Codable {
+    let task: Task
+    let rawTaskJsonString: String
+    let notificationConfigJsonString: String?
+    var remainingDependencyIds: [String]
+    let startAfterRequires: Int?
+    let createdAtMs: Int64
+    var matchedAny: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case task
+        case rawTaskJsonString
+        case notificationConfigJsonString
+        case remainingDependencyIds
+        case startAfterRequires
+        case createdAtMs
+        case matchedAny
+    }
+
+    init(
+        task: Task,
+        rawTaskJsonString: String,
+        notificationConfigJsonString: String?,
+        remainingDependencyIds: [String],
+        startAfterRequires: Int?,
+        createdAtMs: Int64,
+        matchedAny: Bool = false
+    ) {
+        self.task = task
+        self.rawTaskJsonString = rawTaskJsonString
+        self.notificationConfigJsonString = notificationConfigJsonString
+        self.remainingDependencyIds = remainingDependencyIds
+        self.startAfterRequires = startAfterRequires
+        self.createdAtMs = createdAtMs
+        self.matchedAny = matchedAny
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        task = try container.decode(Task.self, forKey: .task)
+        rawTaskJsonString = try container.decode(String.self, forKey: .rawTaskJsonString)
+        notificationConfigJsonString = try container.decodeIfPresent(String.self, forKey: .notificationConfigJsonString)
+        remainingDependencyIds = try container.decode([String].self, forKey: .remainingDependencyIds)
+        startAfterRequires = try container.decodeIfPresent(Int.self, forKey: .startAfterRequires)
+        createdAtMs = try container.decode(Int64.self, forKey: .createdAtMs)
+        matchedAny = try container.decodeIfPresent(Bool.self, forKey: .matchedAny) ?? false
+    }
+}
+
+/// Persisted v1 record of a recently finished task's final status (within 10s window).
+struct RecentCompletion: Codable {
+    let taskId: String
+    let statusRawValue: Int
+    let finishedAtMs: Int64
+}
+
 /// Idempotent one-time migrator from v1 `kv_store` + `holding_queue` tables to v2 normalized
-/// `TaskStore` tables on iOS. Not auto-invoked until Phase 2 coordinator activation.
+/// `TaskStore` tables on iOS.
 enum TaskStoreMigrator {
     @discardableResult
     static func migrateV1ToV2(
         nativeStore: NativeStore,
         taskStore: TaskStore,
-        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000.0)
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000.0),
+        includeLogicalTasks: Bool = true
     ) -> Bool {
         if taskStore.getSetting(key: TaskStoreConstants.settingMigratedV1ToV2) == "1" {
             return false
         }
-        return (try? taskStore.inTransaction {
-            if taskStore.getSetting(key: TaskStoreConstants.settingMigratedV1ToV2) == "1" {
-                return false
-            }
-            let decoder = JSONDecoder()
-
-            var retryStates = [String: RetryProgressState]()
-            for (taskId, raw) in nativeStore.getAll(namespace: .retryState) {
-                if let data = raw.data(using: .utf8),
-                   let decoded = try? decoder.decode(RetryProgressState.self, from: data) {
-                    retryStates[taskId] = decoded
-                } else {
-                    os_log("TaskStoreMigrator: skipping corrupt retry_state %@", log: log, type: .info, taskId)
+        do {
+            return try taskStore.inTransaction {
+                if taskStore.getSetting(key: TaskStoreConstants.settingMigratedV1ToV2) == "1" {
+                    return false
                 }
-            }
+                let decoder = JSONDecoder()
 
-            var resumeDataMap = [String: (ResumeData, String)]()
-            for (taskId, raw) in nativeStore.getAll(namespace: .resumeData) {
-                if let data = raw.data(using: .utf8),
-                   let decoded = try? decoder.decode(ResumeData.self, from: data) {
-                    resumeDataMap[taskId] = (decoded, raw)
-                } else {
-                    os_log("TaskStoreMigrator: skipping corrupt resume_data %@", log: log, type: .info, taskId)
+                var retryStates = [String: RetryProgressState]()
+                for (taskId, raw) in nativeStore.getAll(namespace: .retryState) {
+                    if let data = raw.data(using: .utf8),
+                       let decoded = try? decoder.decode(RetryProgressState.self, from: data) {
+                        retryStates[taskId] = decoded
+                    } else {
+                        os_log("TaskStoreMigrator: skipping corrupt retry_state %@", log: log, type: .info, taskId)
+                    }
                 }
-            }
 
-            let tempUploadFiles = nativeStore.getAll(namespace: .tempUploadFiles)
-
-            // 1. logical_tasks (highest precedence for LogicalTasks)
-            for (taskId, raw) in nativeStore.getAll(namespace: .logicalTasks) {
-                guard let data = raw.data(using: .utf8),
-                      let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                      let logicalTaskJson = dict["logicalTaskJsonString"] as? String,
-                      let task = taskFrom(jsonString: logicalTaskJson) else {
-                    os_log("TaskStoreMigrator: skipping corrupt logical_task %@", log: log, type: .info, taskId)
-                    continue
+                var resumeDataMap = [String: (ResumeData, String)]()
+                for (taskId, raw) in nativeStore.getAll(namespace: .resumeData) {
+                    if let data = raw.data(using: .utf8),
+                       let decoded = try? decoder.decode(ResumeData.self, from: data) {
+                        resumeDataMap[taskId] = (decoded, raw)
+                    } else {
+                        os_log("TaskStoreMigrator: skipping corrupt resume_data %@", log: log, type: .info, taskId)
+                    }
                 }
-                let statusRaw = (dict["status"] as? NSNumber)?.intValue ?? TaskStatus.enqueued.rawValue
-                let state: TaskState = statusRaw == TaskStatus.paused.rawValue ? .paused : .running
-                let retryState = retryStates[task.taskId]
-                let resumeJson = resumeDataMap[task.taskId]?.1
-                taskStore.upsertTask(
-                    StoredTaskRow(
-                        taskId: task.taskId,
-                        group: task.group,
-                        host: getHost(task),
-                        taskType: task.taskType,
-                        parentTaskId: logicalParentId(task: task),
-                        priority: task.priority,
-                        creationTime: task.creationTime,
-                        state: state,
-                        generation: 1,
-                        taskJson: logicalTaskJson,
-                        notificationConfigJson: dict["notificationConfigJsonString"] as? String,
-                        resumeDataJson: resumeJson,
-                        canResume: state == .paused ? (resumeJson != nil || task.allowPause) : nil,
-                        retryHighWaterBytes: retryState?.highWaterMarkBytes ?? 0,
-                        retryTotalUsed: retryState?.totalRetriesUsed ?? 0,
-                        compositeStateJson: raw,
-                        tempFilePath: tempUploadFiles[task.taskId],
-                        createdAtMs: task.creationTime,
-                        updatedAtMs: nowMs
-                    )
-                )
-            }
 
-            // 2. dependent_tasks
-            for (taskId, raw) in nativeStore.getAll(namespace: .dependentTasks) {
-                guard let data = raw.data(using: .utf8),
-                      let item = try? decoder.decode(DependentItem.self, from: data) else {
-                    os_log("TaskStoreMigrator: skipping corrupt dependent_task %@", log: log, type: .info, taskId)
-                    continue
-                }
-                if !taskStore.hasTask(taskId: item.task.taskId) {
-                    let retryState = retryStates[item.task.taskId]
-                    let taskJson = item.rawTaskJsonString.isEmpty ? (jsonStringFor(task: item.task) ?? "") : item.rawTaskJsonString
-                    guard !taskJson.isEmpty else { continue }
-                    taskStore.upsertTask(
-                        StoredTaskRow(
-                            taskId: item.task.taskId,
-                            group: item.task.group,
-                            host: getHost(item.task),
-                            taskType: item.task.taskType,
-                            parentTaskId: logicalParentId(task: item.task),
-                            priority: item.task.priority,
-                            creationTime: item.task.creationTime,
-                            state: .dependent,
-                            generation: 1,
-                            taskJson: taskJson,
-                            notificationConfigJson: item.notificationConfigJsonString,
-                            retryHighWaterBytes: retryState?.highWaterMarkBytes ?? 0,
-                            retryTotalUsed: retryState?.totalRetriesUsed ?? 0,
-                            depRequiresStatus: item.startAfterRequires,
-                            depMatchedAny: item.matchedAny,
-                            tempFilePath: tempUploadFiles[item.task.taskId],
-                            createdAtMs: item.createdAtMs > 0 ? item.createdAtMs : item.task.creationTime,
-                            updatedAtMs: nowMs
+                let tempUploadFiles = nativeStore.getAll(namespace: .tempUploadFiles)
+
+                // 1. logical_tasks (highest precedence for LogicalTasks when enabled)
+                if includeLogicalTasks {
+                    for (taskId, raw) in nativeStore.getAll(namespace: .logicalTasks) {
+                        guard let data = raw.data(using: .utf8),
+                              let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                              let logicalTaskJson = dict["logicalTaskJsonString"] as? String,
+                              let task = taskFrom(jsonString: logicalTaskJson) else {
+                            os_log("TaskStoreMigrator: skipping corrupt logical_task %@", log: log, type: .info, taskId)
+                            continue
+                        }
+                        let statusRaw = (dict["status"] as? NSNumber)?.intValue ?? TaskStatus.enqueued.rawValue
+                        let state: TaskState = statusRaw == TaskStatus.paused.rawValue ? .paused : .running
+                        let retryState = retryStates[task.taskId]
+                        let resumeJson = resumeDataMap[task.taskId]?.1
+                        taskStore.upsertTask(
+                            StoredTaskRow(
+                                taskId: task.taskId,
+                                group: task.group,
+                                host: getHost(task),
+                                taskType: task.taskType,
+                                parentTaskId: logicalParentId(task: task),
+                                priority: task.priority,
+                                creationTime: task.creationTime,
+                                state: state,
+                                generation: 1,
+                                taskJson: logicalTaskJson,
+                                notificationConfigJson: dict["notificationConfigJsonString"] as? String,
+                                resumeDataJson: resumeJson,
+                                canResume: state == .paused ? (resumeJson != nil || task.allowPause) : nil,
+                                retryHighWaterBytes: retryState?.highWaterMarkBytes ?? 0,
+                                retryTotalUsed: retryState?.totalRetriesUsed ?? 0,
+                                compositeStateJson: raw,
+                                tempFilePath: tempUploadFiles[task.taskId],
+                                createdAtMs: task.creationTime,
+                                updatedAtMs: nowMs
+                            )
                         )
-                    )
-                    taskStore.setDependencies(taskId: item.task.taskId, dependsOnIds: item.remainingDependencyIds)
+                    }
                 }
-            }
 
-            // 3. scheduled_tasks
-            for (taskId, raw) in nativeStore.getAll(namespace: .scheduledTasks) {
-                guard let data = raw.data(using: .utf8),
-                      let item = try? decoder.decode(ScheduledItem.self, from: data) else {
-                    os_log("TaskStoreMigrator: skipping corrupt scheduled_task %@", log: log, type: .info, taskId)
-                    continue
-                }
-                if !taskStore.hasTask(taskId: item.task.taskId) {
-                    let retryState = retryStates[item.task.taskId]
-                    let taskJson = item.rawTaskJsonString.isEmpty ? (jsonStringFor(task: item.task) ?? "") : item.rawTaskJsonString
-                    guard !taskJson.isEmpty else { continue }
-                    taskStore.upsertTask(
-                        StoredTaskRow(
-                            taskId: item.task.taskId,
-                            group: item.task.group,
-                            host: getHost(item.task),
-                            taskType: item.task.taskType,
-                            parentTaskId: logicalParentId(task: item.task),
-                            priority: item.task.priority,
-                            creationTime: item.task.creationTime,
-                            state: .scheduled,
-                            generation: 1,
-                            taskJson: taskJson,
-                            notificationConfigJson: item.notificationConfigJsonString,
-                            nextRunAtMs: item.earliestStartTimeMs,
-                            retryHighWaterBytes: retryState?.highWaterMarkBytes ?? 0,
-                            retryTotalUsed: retryState?.totalRetriesUsed ?? 0,
-                            tempFilePath: tempUploadFiles[item.task.taskId],
-                            createdAtMs: item.scheduledAtMs > 0 ? item.scheduledAtMs : item.task.creationTime,
-                            updatedAtMs: nowMs
+                // 2. dependent_tasks
+                for (taskId, raw) in nativeStore.getAll(namespace: .dependentTasks) {
+                    guard let data = raw.data(using: .utf8),
+                          let item = try? decoder.decode(DependentItem.self, from: data) else {
+                        os_log("TaskStoreMigrator: skipping corrupt dependent_task %@", log: log, type: .info, taskId)
+                        continue
+                    }
+                    if !taskStore.hasTask(taskId: item.task.taskId) {
+                        let retryState = retryStates[item.task.taskId]
+                        let taskJson = item.rawTaskJsonString.isEmpty ? (jsonStringFor(task: item.task) ?? "") : item.rawTaskJsonString
+                        guard !taskJson.isEmpty else { continue }
+                        taskStore.upsertTask(
+                            StoredTaskRow(
+                                taskId: item.task.taskId,
+                                group: item.task.group,
+                                host: getHost(item.task),
+                                taskType: item.task.taskType,
+                                parentTaskId: logicalParentId(task: item.task),
+                                priority: item.task.priority,
+                                creationTime: item.task.creationTime,
+                                state: .dependent,
+                                generation: 1,
+                                taskJson: taskJson,
+                                notificationConfigJson: item.notificationConfigJsonString,
+                                retryHighWaterBytes: retryState?.highWaterMarkBytes ?? 0,
+                                retryTotalUsed: retryState?.totalRetriesUsed ?? 0,
+                                depRequiresStatus: item.startAfterRequires,
+                                depMatchedAny: item.matchedAny,
+                                tempFilePath: tempUploadFiles[item.task.taskId],
+                                createdAtMs: item.createdAtMs > 0 ? item.createdAtMs : item.task.creationTime,
+                                updatedAtMs: nowMs
+                            )
                         )
-                    )
+                        taskStore.setDependencies(taskId: item.task.taskId, dependsOnIds: item.remainingDependencyIds)
+                    }
                 }
-            }
 
-            // 4. retry_tasks
-            for (taskId, raw) in nativeStore.getAll(namespace: .retryTasks) {
-                guard let data = raw.data(using: .utf8),
-                      let item = try? decoder.decode(RetryItem.self, from: data),
-                      let taskJson = jsonStringFor(task: item.task) else {
-                    os_log("TaskStoreMigrator: skipping corrupt retry_task %@", log: log, type: .info, taskId)
-                    continue
+                // 3. scheduled_tasks
+                for (taskId, raw) in nativeStore.getAll(namespace: .scheduledTasks) {
+                    guard let data = raw.data(using: .utf8),
+                          let item = try? decoder.decode(ScheduledItem.self, from: data) else {
+                        os_log("TaskStoreMigrator: skipping corrupt scheduled_task %@", log: log, type: .info, taskId)
+                        continue
+                    }
+                    if !taskStore.hasTask(taskId: item.task.taskId) {
+                        let retryState = retryStates[item.task.taskId]
+                        let taskJson = item.rawTaskJsonString.isEmpty ? (jsonStringFor(task: item.task) ?? "") : item.rawTaskJsonString
+                        guard !taskJson.isEmpty else { continue }
+                        taskStore.upsertTask(
+                            StoredTaskRow(
+                                taskId: item.task.taskId,
+                                group: item.task.group,
+                                host: getHost(item.task),
+                                taskType: item.task.taskType,
+                                parentTaskId: logicalParentId(task: item.task),
+                                priority: item.task.priority,
+                                creationTime: item.task.creationTime,
+                                state: .scheduled,
+                                generation: 1,
+                                taskJson: taskJson,
+                                notificationConfigJson: item.notificationConfigJsonString,
+                                nextRunAtMs: item.earliestStartTimeMs,
+                                retryHighWaterBytes: retryState?.highWaterMarkBytes ?? 0,
+                                retryTotalUsed: retryState?.totalRetriesUsed ?? 0,
+                                tempFilePath: tempUploadFiles[item.task.taskId],
+                                createdAtMs: item.scheduledAtMs > 0 ? item.scheduledAtMs : item.task.creationTime,
+                                updatedAtMs: nowMs
+                            )
+                        )
+                    }
                 }
-                if !taskStore.hasTask(taskId: item.task.taskId) {
+
+                // 4. retry_tasks
+                for (taskId, raw) in nativeStore.getAll(namespace: .retryTasks) {
+                    guard let data = raw.data(using: .utf8),
+                          let item = try? decoder.decode(RetryItem.self, from: data),
+                          let taskJson = jsonStringFor(task: item.task) else {
+                        os_log("TaskStoreMigrator: skipping corrupt retry_task %@", log: log, type: .info, taskId)
+                        continue
+                    }
+                    if !taskStore.hasTask(taskId: item.task.taskId) {
+                        let retryState = retryStates[item.task.taskId]
+                        let resumeJson: String?
+                        if !item.resumeDataAsBase64String.isEmpty,
+                           let rdData = try? JSONEncoder().encode(ResumeData(task: item.task, data: item.resumeDataAsBase64String)),
+                           let encodedRd = String(data: rdData, encoding: .utf8) {
+                            resumeJson = encodedRd
+                        } else {
+                            resumeJson = resumeDataMap[item.task.taskId]?.1
+                        }
+                        taskStore.upsertTask(
+                            StoredTaskRow(
+                                taskId: item.task.taskId,
+                                group: item.task.group,
+                                host: getHost(item.task),
+                                taskType: item.task.taskType,
+                                parentTaskId: logicalParentId(task: item.task),
+                                priority: item.task.priority,
+                                creationTime: item.task.creationTime,
+                                state: .retrying,
+                                generation: 1,
+                                taskJson: taskJson,
+                                notificationConfigJson: item.notificationConfigJsonString,
+                                resumeDataJson: resumeJson,
+                                nextRunAtMs: item.retryAtMs,
+                                retryHighWaterBytes: retryState?.highWaterMarkBytes ?? 0,
+                                retryTotalUsed: retryState?.totalRetriesUsed ?? 0,
+                                tempFilePath: tempUploadFiles[item.task.taskId],
+                                createdAtMs: item.scheduledAtMs > 0 ? item.scheduledAtMs : item.task.creationTime,
+                                updatedAtMs: nowMs
+                            )
+                        )
+                    }
+                }
+
+                // 5. holding_queue
+                for item in nativeStore.allOrdered() {
+                    guard !taskStore.hasTask(taskId: item.task.taskId),
+                          let taskJson = jsonStringFor(task: item.task) else {
+                        continue
+                    }
                     let retryState = retryStates[item.task.taskId]
                     let resumeJson: String?
                     if !item.resumeDataAsBase64String.isEmpty,
@@ -1340,6 +1625,7 @@ enum TaskStoreMigrator {
                     } else {
                         resumeJson = resumeDataMap[item.task.taskId]?.1
                     }
+                    let createdAtMs = Int64(item.created.timeIntervalSince1970 * 1000.0)
                     taskStore.upsertTask(
                         StoredTaskRow(
                             taskId: item.task.taskId,
@@ -1349,130 +1635,129 @@ enum TaskStoreMigrator {
                             parentTaskId: logicalParentId(task: item.task),
                             priority: item.task.priority,
                             creationTime: item.task.creationTime,
-                            state: .retrying,
+                            state: .queued,
                             generation: 1,
                             taskJson: taskJson,
                             notificationConfigJson: item.notificationConfigJsonString,
                             resumeDataJson: resumeJson,
-                            nextRunAtMs: item.retryAtMs,
                             retryHighWaterBytes: retryState?.highWaterMarkBytes ?? 0,
                             retryTotalUsed: retryState?.totalRetriesUsed ?? 0,
                             tempFilePath: tempUploadFiles[item.task.taskId],
-                            createdAtMs: item.scheduledAtMs > 0 ? item.scheduledAtMs : item.task.creationTime,
+                            createdAtMs: createdAtMs,
                             updatedAtMs: nowMs
                         )
                     )
                 }
-            }
 
-            // 5. holding_queue
-            for item in nativeStore.allOrdered() {
-                guard !taskStore.hasTask(taskId: item.task.taskId),
-                      let taskJson = jsonStringFor(task: item.task) else {
-                    continue
+                // 6. paused_tasks
+                for (taskId, raw) in nativeStore.getAll(namespace: .pausedTasks) {
+                    guard let task = taskFrom(jsonString: raw) else {
+                        os_log("TaskStoreMigrator: skipping corrupt paused_task %@", log: log, type: .info, taskId)
+                        continue
+                    }
+                    if !includeLogicalTasks && isLogicalTask(task: task) {
+                        continue
+                    }
+                    if !taskStore.hasTask(taskId: task.taskId) {
+                        let retryState = retryStates[task.taskId]
+                        let resumeJson = resumeDataMap[task.taskId]?.1
+                        taskStore.upsertTask(
+                            StoredTaskRow(
+                                taskId: task.taskId,
+                                group: task.group,
+                                host: getHost(task),
+                                taskType: task.taskType,
+                                parentTaskId: logicalParentId(task: task),
+                                priority: task.priority,
+                                creationTime: task.creationTime,
+                                state: .paused,
+                                generation: 1,
+                                taskJson: raw,
+                                resumeDataJson: resumeJson,
+                                canResume: resumeJson != nil,
+                                retryHighWaterBytes: retryState?.highWaterMarkBytes ?? 0,
+                                retryTotalUsed: retryState?.totalRetriesUsed ?? 0,
+                                tempFilePath: tempUploadFiles[task.taskId],
+                                createdAtMs: task.creationTime,
+                                updatedAtMs: nowMs
+                            )
+                        )
+                    }
                 }
-                let retryState = retryStates[item.task.taskId]
-                let resumeJson: String?
-                if !item.resumeDataAsBase64String.isEmpty,
-                   let rdData = try? JSONEncoder().encode(ResumeData(task: item.task, data: item.resumeDataAsBase64String)),
-                   let encodedRd = String(data: rdData, encoding: .utf8) {
-                    resumeJson = encodedRd
-                } else {
-                    resumeJson = resumeDataMap[item.task.taskId]?.1
+
+                // 7. recent_completions
+                for (taskId, raw) in nativeStore.getAll(namespace: .recentCompletions) {
+                    guard let data = raw.data(using: .utf8),
+                          let entry = try? decoder.decode(RecentCompletion.self, from: data) else {
+                        os_log("TaskStoreMigrator: skipping corrupt recent_completion %@", log: log, type: .info, taskId)
+                        continue
+                    }
+                    taskStore.putRecentCompletion(
+                        RecentCompletionRow(
+                            taskId: entry.taskId,
+                            statusOrdinal: entry.statusRawValue,
+                            finishedAtMs: entry.finishedAtMs
+                        )
+                    )
                 }
-                let createdAtMs = Int64(item.created.timeIntervalSince1970 * 1000.0)
-                taskStore.upsertTask(
-                    StoredTaskRow(
-                        taskId: item.task.taskId,
-                        group: item.task.group,
-                        host: getHost(item.task),
-                        taskType: item.task.taskType,
-                        parentTaskId: logicalParentId(task: item.task),
-                        priority: item.task.priority,
-                        creationTime: item.task.creationTime,
-                        state: .queued,
-                        generation: 1,
-                        taskJson: taskJson,
-                        notificationConfigJson: item.notificationConfigJsonString,
-                        resumeDataJson: resumeJson,
-                        retryHighWaterBytes: retryState?.highWaterMarkBytes ?? 0,
-                        retryTotalUsed: retryState?.totalRetriesUsed ?? 0,
-                        tempFilePath: tempUploadFiles[item.task.taskId],
-                        createdAtMs: createdAtMs,
+
+                // 7b. orphan resume_data -> failed_resumable (e.g. failed tasks with resume data, or chunk resume data)
+                for (_, (resumeData, raw)) in resumeDataMap {
+                    let task = resumeData.task
+                    if !includeLogicalTasks && isLogicalTask(task: task) {
+                        continue
+                    }
+                    if !taskStore.hasTask(taskId: task.taskId),
+                       let taskJson = jsonStringFor(task: task) {
+                        let retryState = retryStates[task.taskId]
+                        taskStore.upsertTask(
+                            StoredTaskRow(
+                                taskId: task.taskId,
+                                group: task.group,
+                                host: getHost(task),
+                                taskType: task.taskType,
+                                parentTaskId: logicalParentId(task: task),
+                                priority: task.priority,
+                                creationTime: task.creationTime,
+                                state: .failedResumable,
+                                generation: 1,
+                                taskJson: taskJson,
+                                resumeDataJson: raw,
+                                canResume: true,
+                                retryHighWaterBytes: retryState?.highWaterMarkBytes ?? 0,
+                                retryTotalUsed: retryState?.totalRetriesUsed ?? 0,
+                                tempFilePath: tempUploadFiles[task.taskId],
+                                createdAtMs: task.creationTime,
+                                updatedAtMs: nowMs
+                            )
+                        )
+                    }
+                }
+
+                // 8. status_updates & progress_updates -> undelivered_events
+                for (taskId, payload) in nativeStore.getAll(namespace: .statusUpdates) {
+                    taskStore.putUndeliveredEvent(
+                        eventType: TaskStoreConstants.eventTypeStatus,
+                        taskId: taskId,
+                        payload: payload,
                         updatedAtMs: nowMs
                     )
-                )
-            }
-
-            // 6. paused_tasks
-            for (taskId, raw) in nativeStore.getAll(namespace: .pausedTasks) {
-                guard let task = taskFrom(jsonString: raw) else {
-                    os_log("TaskStoreMigrator: skipping corrupt paused_task %@", log: log, type: .info, taskId)
-                    continue
                 }
-                if !taskStore.hasTask(taskId: task.taskId) {
-                    let retryState = retryStates[task.taskId]
-                    let resumeJson = resumeDataMap[task.taskId]?.1
-                    taskStore.upsertTask(
-                        StoredTaskRow(
-                            taskId: task.taskId,
-                            group: task.group,
-                            host: getHost(task),
-                            taskType: task.taskType,
-                            parentTaskId: logicalParentId(task: task),
-                            priority: task.priority,
-                            creationTime: task.creationTime,
-                            state: .paused,
-                            generation: 1,
-                            taskJson: raw,
-                            resumeDataJson: resumeJson,
-                            canResume: resumeJson != nil,
-                            retryHighWaterBytes: retryState?.highWaterMarkBytes ?? 0,
-                            retryTotalUsed: retryState?.totalRetriesUsed ?? 0,
-                            tempFilePath: tempUploadFiles[task.taskId],
-                            createdAtMs: task.creationTime,
-                            updatedAtMs: nowMs
-                        )
+                for (taskId, payload) in nativeStore.getAll(namespace: .progressUpdates) {
+                    taskStore.putUndeliveredEvent(
+                        eventType: TaskStoreConstants.eventTypeProgress,
+                        taskId: taskId,
+                        payload: payload,
+                        updatedAtMs: nowMs
                     )
                 }
-            }
 
-            // 7. recent_completions
-            for (taskId, raw) in nativeStore.getAll(namespace: .recentCompletions) {
-                guard let data = raw.data(using: .utf8),
-                      let entry = try? decoder.decode(RecentCompletion.self, from: data) else {
-                    os_log("TaskStoreMigrator: skipping corrupt recent_completion %@", log: log, type: .info, taskId)
-                    continue
-                }
-                taskStore.putRecentCompletion(
-                    RecentCompletionRow(
-                        taskId: entry.taskId,
-                        statusOrdinal: entry.statusRawValue,
-                        finishedAtMs: entry.finishedAtMs
-                    )
-                )
+                taskStore.putSetting(key: TaskStoreConstants.settingMigratedV1ToV2, value: "1", updatedAtMs: nowMs)
+                return true
             }
-
-            // 8. status_updates & progress_updates -> undelivered_events
-            for (taskId, payload) in nativeStore.getAll(namespace: .statusUpdates) {
-                taskStore.putUndeliveredEvent(
-                    eventType: TaskStoreConstants.eventTypeStatus,
-                    taskId: taskId,
-                    payload: payload,
-                    updatedAtMs: nowMs
-                )
-            }
-            for (taskId, payload) in nativeStore.getAll(namespace: .progressUpdates) {
-                taskStore.putUndeliveredEvent(
-                    eventType: TaskStoreConstants.eventTypeProgress,
-                    taskId: taskId,
-                    payload: payload,
-                    updatedAtMs: nowMs
-                )
-            }
-
-            taskStore.putSetting(key: TaskStoreConstants.settingMigratedV1ToV2, value: "1", updatedAtMs: nowMs)
-            return true
-        }) ?? false
+        } catch {
+            os_log("TaskStoreMigrator failed: %@", log: log, type: .error, error.localizedDescription)
+            return false
+        }
     }
 }

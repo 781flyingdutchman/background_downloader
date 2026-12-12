@@ -10,7 +10,13 @@ import os.log
 
 let chunkGroup = "chunk"
 
-func scheduleParallelDownload(task: Task, taskDescription: String, baseRequest: URLRequest, resumeData: String) async -> Bool
+func scheduleParallelDownload(
+    task: Task,
+    taskDescription: String,
+    baseRequest: URLRequest,
+    resumeData: String,
+    skipEnqueuedStatusUpdate: Bool = false
+) async -> Bool
 {
     let isResume = !resumeData.isEmpty
     if !isResume {
@@ -24,8 +30,8 @@ func scheduleParallelDownload(task: Task, taskDescription: String, baseRequest: 
                                     taskException: statusUpdate.exception,
                                     responseBody: statusUpdate.responseBody,
                                     responseHeaders: statusUpdate.responseHeaders,
-                                    responseStatusCode: statusUpdate.responseStatusCode)
-                await BDPlugin.currentHoldingQueue()?.taskFinished(effectiveTask)
+                                    responseStatusCode: statusUpdate.responseStatusCode,
+                                    suppressRetry: true)
                 return true
             }
         }
@@ -62,15 +68,10 @@ func scheduleParallelDownload(task: Task, taskDescription: String, baseRequest: 
                     else if !parallelDownload.start(responseStatusCode: httpResponse.statusCode, contentLengthFromHeader: Int64(httpResponse.value(forHTTPHeaderField: "Content-Length") ?? "-1") ?? -1, responseHeaders: httpResponse.allHeaderFields ) {
                         os_log("Cannot chunk or enqueue download", log: log, type: .info)
                     } else {
-                        _Concurrency.Task {
-                            let isHeld = await BDPlugin.currentHoldingQueue()?.isEnqueued(effectiveTask.taskId) ?? false
-                            if !isHeld {
-                                // only send .enqueued if we didn't already do that when
-                                // enqueueing with the holdingQueue
-                                processStatusUpdate(task: effectiveTask, status: TaskStatus.enqueued)
-                            }
-                            continuation.resume(returning: true)
+                        if !skipEnqueuedStatusUpdate {
+                            processStatusUpdate(task: effectiveTask, status: TaskStatus.enqueued)
                         }
+                        continuation.resume(returning: true)
                         return
                     }
                 } else {
@@ -223,7 +224,7 @@ public class ParallelDownloader: NSObject {
         processCanResume(task: parentTask, taskCanResume: parentTask.allowPause)
         var enqueuedChunkIds = [String]()
         for chunk in chunkList where chunk.status != .complete {
-            let chunkResumeData = NativeStore.shared.getResumeData(taskId: chunk.task.taskId)?.data ?? ""
+            let chunkResumeData = TaskCoordinator.shared.getResumeData(taskId: chunk.task.taskId)?.data ?? ""
             let ok = await BDPlugin.instance.enqueueChunkTask(
                 chunkTask: chunk.task,
                 resumeDataAsBase64String: chunkResumeData
@@ -572,7 +573,7 @@ public class ParallelDownloader: NSObject {
         else {
             return false
         }
-        NativeStore.shared.putResumeData(ResumeData(task: parentTask, data: chunksJsonString))
+        TaskCoordinator.shared.saveResumeDataSync(task: parentTask, base64: chunksJsonString)
         finishTask(status: .paused)
         return true
     }
@@ -584,7 +585,7 @@ public class ParallelDownloader: NSObject {
         _Concurrency.Task {
             await BDPlugin.instance.cancelTasksNatively(taskIds: chunkIds)
             for chunkTask in chunkTasks {
-                NativeStore.shared.deleteResumeData(taskId: chunkTask.taskId)
+                TaskCoordinator.shared.deleteResumeDataSync(taskId: chunkTask.taskId)
                 if let chunkPath = getFilePath(for: chunkTask) {
                     try? FileManager.default.removeItem(atPath: chunkPath)
                 }
@@ -610,9 +611,8 @@ public class ParallelDownloader: NSObject {
             removeChunkFiles()
         }
         let taskId = parentTask.taskId
-        let (mimeType, charSet) = BDPlugin.propertyLock.withLock({
-            (BDPlugin.mimeTypes[taskId], BDPlugin.charSets[taskId])
-        })
+        let gen = TaskStore.shared.getTask(taskId: taskId)?.generation
+        let (mimeType, charSet) = ActiveTransferRegistry.shared.mimeAndCharSet(taskId: taskId, generation: gen)
         var responseStatusCode: Int? = nil
         switch status {
             case .complete:
@@ -626,19 +626,10 @@ public class ParallelDownloader: NSObject {
         }
         processStatusUpdate(task: parentTask, status: status, taskException: capturedException, responseBody: capturedBody, responseHeaders: capturedHeaders, responseStatusCode: responseStatusCode, mimeType: mimeType, charSet: charSet)
         if status != .paused {
-            BDPlugin.propertyLock.withLock({
-                BDPlugin.mimeTypes.removeValue(forKey: taskId)
-                BDPlugin.charSets.removeValue(forKey: taskId)
-                BDPlugin.tasksWithModifications.removeValue(forKey: taskId)
-            })
+            ActiveTransferRegistry.shared.removeState(taskId: taskId, expectedGeneration: gen)
         }
         ParallelDownloader.removeDownload(for: taskId)
-        if let hq = BDPlugin.currentHoldingQueue() {
-            let task = self.parentTask
-            _Concurrency.Task {
-                await hq.taskFinished(task)
-            }
-        }
+        TaskCoordinator.shared.onParallelTaskFinished()
     }
 }
 

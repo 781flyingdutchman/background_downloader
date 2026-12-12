@@ -421,24 +421,22 @@ func getContentLength(responseHeaders: [AnyHashable: Any], task: Task) -> Int64 
 }
 
 /// Sets the mimeType and charSet extracted from the Content-Type header
-/// in [responseHeaders] and stores in static maps keyed by [task.taskId]
-func extractContentType(responseHeaders: [AnyHashable: Any], task: Task)  {
+/// in [responseHeaders] and stores in `ActiveTransferRegistry`.
+func extractContentType(responseHeaders: [AnyHashable: Any], task: Task, generation: Int64? = nil) {
     guard let contentType = responseHeaders.first(where: {
         ($0.key as? String)?.lowercased() == "content-type"
     })?.value as? String else { return }
+    let resolvedGen = generation ?? TaskStore.shared.getTask(taskId: task.taskId)?.generation
     let regEx = try! NSRegularExpression(pattern: #"(.*);\s*charset\s*=(.*)"#)
     let range = NSMakeRange(0, contentType.utf16.count)
     let match = regEx.firstMatch(in: contentType, options: [], range: range)
-    BDPlugin.propertyLock.withLock({
-        if let match = match {
-            let mimeType = String(contentType[Range(match.range(at: 1), in: contentType)!])
-            let charSet = String(contentType[Range(match.range(at: 2), in: contentType)!])
-            BDPlugin.mimeTypes[task.taskId] = mimeType
-            BDPlugin.charSets[task.taskId] = charSet
-        } else {
-            BDPlugin.mimeTypes[task.taskId] = contentType
-        }
-    })
+    if let match = match {
+        let mimeType = String(contentType[Range(match.range(at: 1), in: contentType)!])
+        let charSet = String(contentType[Range(match.range(at: 2), in: contentType)!])
+        ActiveTransferRegistry.shared.setMimeType(mimeType, charSet: charSet, taskId: task.taskId, generation: resolvedGen)
+    } else {
+        ActiveTransferRegistry.shared.setMimeType(contentType, charSet: nil, taskId: task.taskId, generation: resolvedGen)
+    }
 }
 
 
@@ -499,15 +497,19 @@ func getHost(_ task: Task) -> String  {
     
 /// Calculate progress, network speed and time remaining, and send this at an appropriate
 /// interval to the Dart side
-func updateProgress(task: Task, totalBytesExpected: Int64, totalBytesDone: Int64) {
-    let info = BDPlugin.propertyLock.withLock({
-        return BDPlugin.progressInfo[task.taskId] ?? (lastProgressUpdateTime: 0.0, lastProgressValue: 0.0, lastTotalBytesDone: 0, lastNetworkSpeed: -1.0)
-    })
+func updateProgress(task: Task, generation: Int64? = nil, totalBytesExpected: Int64, totalBytesDone: Int64) {
+    let info = ActiveTransferRegistry.shared.readState(taskId: task.taskId, generation: generation) { state in
+        (
+            lastProgressUpdateTime: state?.lastProgressUpdateTime ?? 0.0,
+            lastProgressValue: state?.lastProgressValue ?? 0.0,
+            lastTotalBytesDone: state?.lastTotalBytesDone ?? 0,
+            lastNetworkSpeed: state?.lastNetworkSpeed ?? -1.0
+        )
+    }
     let now = Date().timeIntervalSince1970
     if totalBytesExpected > 0 && now > info.lastProgressUpdateTime + 0.5 {
         let progress = min(Double(totalBytesDone) / Double(totalBytesExpected), 0.999)
         if (progress - info.lastProgressValue > 0.02) || (progress > info.lastProgressValue && now > info.lastProgressUpdateTime + 2.5) {
-            // calculate network speed and time remaining
             let now = Date().timeIntervalSince1970
             let timeSinceLastUpdate = now - info.lastProgressUpdateTime
             let bytesSinceLastUpdate = totalBytesDone - info.lastTotalBytesDone
@@ -521,20 +523,18 @@ func updateProgress(task: Task, totalBytesExpected: Int64, totalBytesDone: Int64
             let timeRemaining: TimeInterval = newNetworkSpeed > 0 && newNetworkSpeed.isFinite && remainingBytes >= 0
                 ? (remainingBytes / newNetworkSpeed / 1000000.0)
                 : -1.0
-            BDPlugin.propertyLock.withLock({
-                BDPlugin.progressInfo[task.taskId] = (lastProgressUpdateTime: now, lastProgressValue: progress, lastTotalBytesDone: totalBytesDone, lastNetworkSpeed: newNetworkSpeed)
-            })
+            ActiveTransferRegistry.shared.withState(taskId: task.taskId, generation: generation) { state in
+                state.lastProgressUpdateTime = now
+                state.lastProgressValue = progress
+                state.lastTotalBytesDone = totalBytesDone
+                state.lastNetworkSpeed = newNetworkSpeed
+            }
             processProgressUpdate(task: task, progress: progress, expectedFileSize: totalBytesExpected, networkSpeed: newNetworkSpeed, timeRemaining: timeRemaining)
         }
     }
 }
 
-
-/// Processes a change in status for the task
-///
-/// Sends status update via the background channel to Dart, if requested
-/// If the task is finished, processes a final progressUpdate update and removes
-/// task from persistent storage
+/// Processes a change in status for external callers (ParallelDownloader, LogicalTaskManager, notifications).
 func processStatusUpdate(
     task: Task,
     status: TaskStatus,
@@ -547,237 +547,24 @@ func processStatusUpdate(
     retryResumeDataBase64: String = "",
     suppressRetry: Bool = false
 ) {
-    // Intercept status updates resulting from re-enqueue requests, which
-    // themselves are triggered by a change in WiFi requirement
-    let interceptedResult: (intercepted: Bool, reEnqueue: Bool, isBatchEmpty: Bool, notificationConfig: String?) = BDPlugin.propertyLock.withLock {
-        if BDPlugin.tasksToReEnqueue.remove(task) != nil {
-            let isBatchEmpty = BDPlugin.tasksToReEnqueue.isEmpty
-            if [TaskStatus.paused, TaskStatus.canceled, TaskStatus.failed].contains(status) {
-                _ = BDPlugin.progressInfo.removeValue(forKey: task.taskId) // ensure .running update on re-enqueue
-                BDPlugin.initialResponseDataProcessed.remove(task.taskId)
-                let notifConfig = BDPlugin.notificationConfigJsonStrings[task.taskId]
-                return (true, true, isBatchEmpty, notifConfig)
-            }
-            return (true, false, isBatchEmpty, nil)
-        }
-        return (false, false, false, nil)
-    }
-    if interceptedResult.intercepted {
-        if interceptedResult.reEnqueue {
-            let resumeDataAsBase64String: String
-            if status == .paused {
-                resumeDataAsBase64String = NativeStore.shared.getResumeData(taskId: task.taskId)?.data ?? ""
-            } else {
-                NativeStore.shared.deleteResumeData(taskId: task.taskId)
-                resumeDataAsBase64String = ""
-            }
-            let reEnqueueData = EnqueueItem(
-                task: task,
-                notificationConfigJsonString: interceptedResult.notificationConfig,
-                resumeDataAsBase64String: resumeDataAsBase64String
-            )
-            WiFiQueue.shared.reEnqueue(reEnqueueData)
-        }
-        if interceptedResult.isBatchEmpty {
-            WiFiQueue.shared.reEnqueue(nil) // signal end of batch
-        }
-        if interceptedResult.reEnqueue {
-            if BDPlugin.currentHoldingQueue() != nil && providesStatusUpdates(downloadTask: task) {
-                let enqueuedUpdate = TaskStatusUpdate(task: task, taskStatus: .enqueued)
-                let storeStatusLocally = {
-                    guard let jsonData = try? JSONEncoder().encode(enqueuedUpdate) else {
-                        return
-                    }
-                    storeLocally(namespace: .statusUpdates, taskId: task.taskId, item: jsonData)
-                }
-                if !postOnBackgroundChannel(method: "statusUpdate", task: task, arg: enqueuedUpdate.argList(), onMainThreadFailure: storeStatusLocally) {
-                    storeStatusLocally()
-                }
-            }
-            return
-        }
-        return
-    }
-
-    if logicalParentId(task: task) != nil {
-        if isFinalState(status: status) {
-            BDPlugin.propertyLock.withLock {
-                BDPlugin.progressInfo.removeValue(forKey: task.taskId)
-                BDPlugin.remainingBytesToDownload.removeValue(forKey: task.taskId)
-                BDPlugin.tasksWithModifications.removeValue(forKey: task.taskId)
-                BDPlugin.tasksWithContentLengthOverride.removeValue(forKey: task.taskId)
-                BDPlugin.responseBodyData.removeValue(forKey: task.taskId)
-                BDPlugin.notificationConfigJsonStrings.removeValue(forKey: task.taskId)
-                BDPlugin.taskIdsThatCanResume.remove(task.taskId)
-                BDPlugin.taskIdsProgrammaticallyCanceledAfterStart.remove(task.taskId)
-                BDPlugin.initialResponseDataProcessed.remove(task.taskId)
-            }
-            // Keep resumeData when a failed sub-task still has retries remaining
-            // so LogicalTaskManager.onSubTaskStatusUpdate can consume it on auto-retry.
-            if status != .failed || task.retriesRemaining == 0 {
-                NativeStore.shared.deleteResumeData(taskId: task.taskId)
-            }
-        }
-        LogicalTaskManager.shared.onSubTaskStatusUpdate(
-            subTask: task,
-            status: status,
-            taskException: taskException,
-            responseBody: responseBody,
-            responseStatusCode: responseStatusCode,
-            responseHeaders: responseHeaders,
-            mimeType: mimeType,
-            charSet: charSet
-        )
-        return
-    }
-
-    // Normal status update
-
-    let retryNeeded: Bool = {
-        guard status == TaskStatus.failed && !suppressRetry else { return false }
-        if task.options?.retryConfig != nil {
-            let resumeBytes = NativeRetry.extractResumeBytes(from: Data(base64Encoded: retryResumeDataBase64)) ?? 0
-            return NativeRetry.willRetryAfterFailure(task: task, durableBytes: resumeBytes)
-        }
-        return task.retriesRemaining > 0
-    }()
-    if retryNeeded {
-        let effectiveNotifConfig = BDPlugin.propertyLock.withLock {
-            let notif = BDPlugin.notificationConfigJsonStrings.removeValue(forKey: task.taskId)
-            BDPlugin.progressInfo.removeValue(forKey: task.taskId)
-            BDPlugin.remainingBytesToDownload.removeValue(forKey: task.taskId)
-            BDPlugin.tasksWithModifications.removeValue(forKey: task.taskId)
-            BDPlugin.tasksWithContentLengthOverride.removeValue(forKey: task.taskId)
-            BDPlugin.responseBodyData.removeValue(forKey: task.taskId)
-            BDPlugin.taskIdsThatCanResume.remove(task.taskId)
-            BDPlugin.taskCanResumeById.removeValue(forKey: task.taskId)
-            BDPlugin.taskIdsProgrammaticallyCanceledAfterStart.remove(task.taskId)
-            return notif
-        }
-        let localResume = NativeStore.shared.popResumeData(taskId: task.taskId)?.data ?? ""
-        let fallbackResume = !retryResumeDataBase64.isEmpty ? retryResumeDataBase64 : localResume
-        NativeRetry.scheduleRetry(
-            task: task,
-            notificationConfigJsonString: effectiveNotifConfig,
-            resumeDataAsBase64String: fallbackResume
-        )
-        return
-    }
-    // if task is in final state, process a final progressUpdate
-    if isFinalState(status: status) {
-        NativeRetry.clearRetryState(taskId: task.taskId)
-    }
-    switch (status) {
-        case .complete:
-            processProgressUpdate(task: task, progress: 1.0)
-        case .failed:
-            processProgressUpdate(task: task, progress: -1.0)
-        case .canceled:
-            processProgressUpdate(task: task, progress: -2.0)
-        case .notFound:
-            processProgressUpdate(task: task, progress: -3.0)
-        case .paused:
-            processProgressUpdate(task: task, progress: -5.0)
-        default:
-            break
-    }
-    if status == .paused && logicalParentId(task: task) == nil {
-        if task.group != chunkGroup {
-            NativeStore.shared.putPausedTask(task)
-        }
-        let resolvedCanResume: Bool
-        if isLogicalTask(task: task) {
-            let logicalCanResume = BDPlugin.getTaskCanResume(taskId: task.taskId) ?? task.allowPause
-            if logicalCanResume {
-                NativeStore.shared.putResumeData(ResumeData(task: task, data: ""))
-            }
-            resolvedCanResume = logicalCanResume
-        } else {
-            resolvedCanResume = NativeStore.shared.hasResumeData(taskId: task.taskId)
-        }
-        if resolvedCanResume {
-            BDPlugin.clearTaskCanResume(taskId: task.taskId, completeWaitersWith: true)
-        } else {
-            BDPlugin.setTaskCanResume(taskId: task.taskId, canResume: false)
-        }
-    }
-    if isFinalState(status: status) && logicalParentId(task: task) == nil {
-        NativeStore.shared.deletePausedTask(taskId: task.taskId)
-        if status != .failed {
-            NativeStore.shared.deleteResumeData(taskId: task.taskId)
-        }
-        let finalCanResume = status == .failed
-            ? NativeStore.shared.hasResumeData(taskId: task.taskId)
-            : false
-        if finalCanResume {
-            BDPlugin.clearTaskCanResume(taskId: task.taskId, completeWaitersWith: true)
-        } else {
-            BDPlugin.setTaskCanResume(taskId: task.taskId, canResume: false)
-        }
-    }
-    // determine the TaskStatusUpdate
-    let finalResponseStatusCode = status == .complete || status == .notFound
-        ? responseStatusCode
-        : nil
-    let finalTaskException = taskException == nil
-        ? TaskException(type: .general, httpResponseCode: -1, description: "")
-        : taskException
-    let statusUpdate = isFinalState(status: status)
-        ? TaskStatusUpdate(task: task,
-                           taskStatus: status,
-                           exception: status == .failed ? finalTaskException : nil,
-                           responseBody: responseBody,
-                           responseStatusCode: (status == .complete || status == .notFound) ? finalResponseStatusCode : nil,
-                           responseHeaders: lowerCasedStringStringMap(responseHeaders),
-                           mimeType: mimeType,
-                           charSet: charSet)
-        : TaskStatusUpdate(task: task, taskStatus: status)
-    if let onNativeTaskStatusChange = BDPlugin.onNativeTaskStatusChange {
-        onNativeTaskStatusChange(task, statusUpdate)
-    }
-    if providesStatusUpdates(downloadTask: task) {
-        let arg = statusUpdate.argList()
-        let storeStatusLocally = {
-            // store update locally as a merged task/status JSON string, without error info
-            guard let jsonData = try? JSONEncoder().encode(statusUpdate) else {
-                os_log("Could not store status update locally", log: log, type: .debug)
-                return
-            }
-            storeLocally(namespace: .statusUpdates, taskId: task.taskId, item: jsonData)
-        }
-        if !postOnBackgroundChannel(method: "statusUpdate", task: task, arg: arg, onMainThreadFailure: storeStatusLocally) {
-            storeStatusLocally()
-        }
-    }
-    if isFinalState(status: status) {
-        // remove references to this task that are no longer needed
-        BDPlugin.propertyLock.withLock {
-            BDPlugin.progressInfo.removeValue(forKey: task.taskId)
-            BDPlugin.remainingBytesToDownload.removeValue(forKey: task.taskId)
-            BDPlugin.tasksWithModifications.removeValue(forKey: task.taskId)
-            BDPlugin.tasksWithContentLengthOverride.removeValue(forKey: task.taskId)
-            BDPlugin.responseBodyData.removeValue(forKey: task.taskId)
-            BDPlugin.notificationConfigJsonStrings.removeValue(forKey: task.taskId)
-            BDPlugin.taskIdsThatCanResume.remove(task.taskId)
-            BDPlugin.taskIdsProgrammaticallyCanceledAfterStart.remove(task.taskId)
-        }
-        if task.options?.hasOnFinishedCallback() == true {
-            UrlSessionDelegate.enterPendingBackgroundCallback()
-            _Concurrency.Task {
-                defer { UrlSessionDelegate.leavePendingBackgroundCallback() }
-                if !(await invokeOnTaskFinishedCallback(taskStatusUpdate: statusUpdate)) {
-                    os_log("Could not invoke onTaskFinishedCallback", log: log, type: .error)
-                }
-            }
-        }
-        NativeDependent.onTaskFinalStatus(taskId: task.taskId, status: status)
-    }
+    _ = retryResumeDataBase64
+    TaskCoordinator.shared.completeTransferSync(
+        task: task,
+        generation: nil,
+        status: status,
+        taskException: taskException,
+        responseBody: responseBody,
+        responseHeaders: responseHeaders,
+        responseStatusCode: responseStatusCode,
+        mimeType: mimeType,
+        charSet: charSet,
+        suppressRetry: suppressRetry
+    )
 }
-
 
 /// Processes a progress update for the task
 ///
-/// Sends progress update via the background channel to Dart, if requested
+/// Sends progress update via [EventOutbox] to Dart, if requested
 func processProgressUpdate(task: Task, progress: Double, expectedFileSize: Int64 = -1, networkSpeed: Double = -1.0, timeRemaining: TimeInterval = -1.0) {
     if logicalParentId(task: task) != nil {
         LogicalTaskManager.shared.onSubTaskProgressUpdate(
@@ -796,22 +583,13 @@ func processProgressUpdate(task: Task, progress: Double, expectedFileSize: Int64
         let millis = timeRemaining * 1000.0
         // Guard against NaN, infinity, and out-of-range finite values (Double(Int.max) rounds up to 2^63)
         let timeRemainingMillis = millis >= Double(Int.min) && millis < Double(Int.max) ? Int(millis) : -1000
-        let storeProgressLocally = {
-            // store update locally as a merged task/progress JSON string
-            guard let jsonData = try? JSONEncoder().encode(TaskProgressUpdate(task: task, progress: progress, expectedFileSize: expectedFileSize)) else {
-                os_log("Could not store progress update locally", log: log, type: .info)
-                return
-            }
-            storeLocally(namespace: .progressUpdates, taskId: task.taskId, item: jsonData)
-        }
-        if !postOnBackgroundChannel(
-            method: "progressUpdate",
+        EventOutbox.shared.enqueueProgressUpdate(
             task: task,
-            arg: [progress, expectedFileSize, networkSpeed, timeRemainingMillis] as [Any],
-            onMainThreadFailure: storeProgressLocally
-        ) {
-            storeProgressLocally()
-        }
+            progress: progress,
+            expectedFileSize: expectedFileSize,
+            networkSpeed: networkSpeed,
+            timeRemainingMillis: timeRemainingMillis
+        )
     }
 }
 
@@ -820,7 +598,7 @@ func processCanResume(task: Task, taskCanResume: Bool) {
     if logicalParentId(task: task) != nil {
         return
     }
-    BDPlugin.setTaskCanResume(taskId: task.taskId, canResume: taskCanResume)
+    ActiveTransferRegistry.shared.setCanResume(taskId: task.taskId, canResume: taskCanResume)
 }
 
 /// Store resume data natively for [task]
@@ -832,12 +610,11 @@ func processResumeData(task: Task, resumeData: Data) -> Bool {
         )
         return true
     }
-    let resumeDataAsBase64String = resumeData.base64EncodedString()
-    NativeStore.shared.putResumeData(ResumeData(task: task, data: resumeDataAsBase64String))
+    TaskCoordinator.shared.saveResumeDataSync(task: task, base64: resumeData.base64EncodedString())
     return true
 }
 
-/// Return the background channel for cummincation to Dart side, or nil
+/// Return the background channel for communication to Dart side, or nil
 func getBackgroundChannel() -> FlutterMethodChannel? {
     guard let channel = BDPlugin.backgroundChannel else {
         os_log("Could not find background channel", log: log, type: .error)
@@ -846,9 +623,7 @@ func getBackgroundChannel() -> FlutterMethodChannel? {
     return channel
 }
 
-/// Post method message on backgroundChannel with arguments and return true if this was successful
-///
-/// [arg] can be a list or a single variable
+/// Post synchronous method message on backgroundChannel (retained for `enqueueChild` & `notificationTap`)
 func postOnBackgroundChannel(
     method: String,
     task: Task,
@@ -900,17 +675,6 @@ func postOnBackgroundChannel(
     return resultLock.withLock { success }
 }
 
-/// Store the [item] locally in [NativeStore] under [namespace], keyed by [taskId]
-///
-/// [item] is a JsonEncoded Data object
-func storeLocally(namespace: NativeStoreNamespace, taskId: String,
-                  item: Data) {
-    guard let payload = String(data: item, encoding: .utf8) else {
-        return
-    }
-    NativeStore.shared.put(namespace: namespace, key: taskId, payload: payload)
-}
-
 /// Returns a JSON string for this Task, or nil
 func jsonStringFor(task: Task) -> String? {
     let jsonEncoder = JSONEncoder()
@@ -934,46 +698,18 @@ func jsonStringFor(taskStatusUpdate: TaskStatusUpdate) -> String? {
 /// Returns a Task from the supplied jsonString, or nil
 func taskFrom(jsonString: String) -> Task? {
     let decoder = JSONDecoder()
-    let task: Task? = try? decoder.decode(Task.self, from: (jsonString).data(using: .utf8)!)
-    return task
+    guard let data = jsonString.data(using: .utf8) else { return nil }
+    return try? decoder.decode(Task.self, from: data)
 }
 
 /// Return the task corresponding to the URLSessionTask, or nil if it cannot be matched
-///
-/// May return a modified version of the task instead of the original stored with the URLSessionTask, e.g.
-/// if the filename has changed
 func getTaskFrom(urlSessionTask: URLSessionTask) -> Task? {
-    guard let jsonData = getTaskJsonStringFrom(urlSessionTask: urlSessionTask)?.data(using: .utf8)
-    else {
-        return nil
-    }
-    let decoder = JSONDecoder()
-    if let task = try? decoder.decode(Task.self, from: jsonData) {
-        let modifiedTask = BDPlugin.propertyLock.withLock({
-            BDPlugin.tasksWithModifications[task.taskId]
-        })
-        return modifiedTask ?? task
-    }
-    return nil
+    return TaskDescriptionCodec.resolve(urlSessionTask: urlSessionTask)?.task
 }
 
-/// Marks the task as modified such that [getTaskFrom] a UrlSession wlll get the modified task, not the one'
-/// immutably stored with the urlSession
-func storeModifiedTask(task: Task) {
-    BDPlugin.propertyLock.withLock({
-        BDPlugin.tasksWithModifications[task.taskId] = task
-    })
-}
-
-/// Returns the taskJsonString contained in the urlSessionTask
-func getTaskJsonStringFrom(urlSessionTask: URLSessionTask) -> String? {
-    guard let taskDescription = urlSessionTask.taskDescription else {
-        return nil
-    }
-    if taskDescription.contains(separatorString) {
-        return taskDescription.components(separatedBy: separatorString)[0]
-    }
-    return taskDescription
+/// Marks the task as modified such that [getTaskFrom] returns the modified task
+func storeModifiedTask(task: Task, generation: Int64? = nil) {
+    TaskCoordinator.shared.updateModifiedTaskSync(task, generation: generation)
 }
 
 /// Return the notificationConfig corresponding to the URLSessionTask, or nil if it cannot be matched
@@ -986,16 +722,9 @@ func getNotificationConfigFrom(urlSessionTask: URLSessionTask) -> NotificationCo
     return try? decoder.decode(NotificationConfig.self, from: jsonData)
 }
 
-
-/// Returns the notificationConfigJsonString contained in the urlSessionTask
+/// Returns the notificationConfigJsonString contained in the urlSessionTask or stored row
 func getNotificationConfigJsonStringFrom(urlSessionTask: URLSessionTask) -> String? {
-    guard let taskDescription = urlSessionTask.taskDescription else {
-        return nil
-    }
-    if taskDescription.contains(separatorString) {
-        return taskDescription.components(separatedBy: separatorString)[1]
-    }
-    return nil
+    return TaskDescriptionCodec.resolve(urlSessionTask: urlSessionTask)?.notificationConfigJson
 }
 
 /// Returns the URL of the directory where the file for this task is stored
@@ -1082,9 +811,7 @@ func insufficientSpace(contentLength: Int64) -> Bool {
         return false
     }
     // Calculate the total remaining bytes to download
-    let remainingBytesToDownload = BDPlugin.propertyLock.withLock( {
-        BDPlugin.remainingBytesToDownload.values.reduce(0, +)
-    })
+    let remainingBytesToDownload = ActiveTransferRegistry.shared.totalRemainingBytesToDownload()
     // Return true if there is insufficient space to store the file
     return available - (remainingBytesToDownload + contentLength) < checkValue << 20
 }

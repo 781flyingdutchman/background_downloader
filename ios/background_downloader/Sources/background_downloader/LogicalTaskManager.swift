@@ -280,15 +280,8 @@ final class LogicalTaskManager: @unchecked Sendable {
             lastProgressEmitTime[task.taskId] = 0
             lastProgressEmitValue[task.taskId] = 0
         }
-        if let notifJson = notificationConfigJsonString {
-            BDPlugin.propertyLock.withLock {
-                BDPlugin.notificationConfigJsonStrings[task.taskId] = notifJson
-            }
-        }
         if task.allowPause {
-            BDPlugin.propertyLock.withLock {
-                _ = BDPlugin.taskIdsThatCanResume.insert(task.taskId)
-            }
+            ActiveTransferRegistry.shared.setCanResume(taskId: task.taskId, canResume: true)
             processCanResume(task: task, taskCanResume: true)
         }
         if !skipEnqueuedStatusUpdate {
@@ -353,17 +346,10 @@ final class LogicalTaskManager: @unchecked Sendable {
                   !isFinalState(status: current.status)
             else { return false }
             NativeStore.shared.deletePausedTask(taskId: task.taskId)
-            NativeStore.shared.deleteResumeData(taskId: task.taskId)
+            TaskCoordinator.shared.deleteResumeDataSync(taskId: task.taskId)
             current.logicalTaskJsonString = taskJsonString
             if let notifJson = notificationConfigJsonString {
                 current.notificationConfigJsonString = notifJson
-                BDPlugin.propertyLock.withLock {
-                    BDPlugin.notificationConfigJsonStrings[task.taskId] = notifJson
-                }
-            } else if let existingConfig = current.notificationConfigJsonString {
-                BDPlugin.propertyLock.withLock {
-                    BDPlugin.notificationConfigJsonStrings[task.taskId] = existingConfig
-                }
             }
             _ = self.persistRecord(current)
             await self.dispatchAndProcess(record: current, eventType: Self.eventResume)
@@ -513,7 +499,7 @@ final class LogicalTaskManager: @unchecked Sendable {
                     self.subTaskProgress[parentId]?[subId] = 0.0
                 }
                 let savedResume = record.savedSubTaskResumeData.removeValue(forKey: subId)
-                    ?? NativeStore.shared.popResumeData(taskId: subId)?.data
+                    ?? TaskCoordinator.shared.popResumeData(taskId: subId)?.data
                     ?? ""
                 _ = self.persistRecord(record)
                 os_log(
@@ -623,7 +609,7 @@ final class LogicalTaskManager: @unchecked Sendable {
     func onSubTaskResumeData(subTask: Task, resumeDataBase64: String) {
         guard let parentId = logicalParentId(task: subTask) else { return }
         let subId = subTask.taskId
-        NativeStore.shared.putResumeData(ResumeData(task: subTask, data: resumeDataBase64))
+        TaskCoordinator.shared.saveResumeDataSync(task: subTask, base64: resumeDataBase64)
         let wasSuppressed = stateLock.withLock { suppressedPauseSubTaskIds.contains(subId) }
         UrlSessionDelegate.enterPendingBackgroundCallback()
         submit(taskId: parentId) { [weak self] in
@@ -775,7 +761,7 @@ final class LogicalTaskManager: @unchecked Sendable {
             }
             let paused = await BDPlugin.instance.pauseSingleTask(taskId: subId)
             if paused {
-                if let resumeBase64 = NativeStore.shared.popResumeData(taskId: subId)?.data {
+                if let resumeBase64 = TaskCoordinator.shared.popResumeData(taskId: subId)?.data {
                     record.savedSubTaskResumeData[subId] = resumeBase64
                 }
                 record.activeSubTaskIds.remove(subId)
@@ -865,13 +851,6 @@ final class LogicalTaskManager: @unchecked Sendable {
 
         // 5. canResume
         if let canResume = response["canResume"] as? Bool {
-            BDPlugin.propertyLock.withLock {
-                if canResume {
-                    _ = BDPlugin.taskIdsThatCanResume.insert(record.taskId)
-                } else {
-                    _ = BDPlugin.taskIdsThatCanResume.remove(record.taskId)
-                }
-            }
             processCanResume(task: parentTask, taskCanResume: canResume)
         }
 
@@ -967,10 +946,6 @@ final class LogicalTaskManager: @unchecked Sendable {
             lastProgressEmitTime.removeValue(forKey: record.taskId)
             lastProgressEmitValue.removeValue(forKey: record.taskId)
         }
-        BDPlugin.propertyLock.withLock {
-            _ = BDPlugin.taskIdsThatCanResume.remove(record.taskId)
-            _ = BDPlugin.notificationConfigJsonStrings.removeValue(forKey: record.taskId)
-        }
         deleteRecordDirectory(for: record.taskId)
         let parentTask = statusUpdate.task
         processStatusUpdate(
@@ -995,23 +970,7 @@ final class LogicalTaskManager: @unchecked Sendable {
 
     private func cancelSubTasks(_ subTaskIds: [String]) async {
         guard !subTaskIds.isEmpty else { return }
-        let hq = BDPlugin.currentHoldingQueue()
-        let removedFromHq = await hq?.cancelTasksWithIds(subTaskIds) ?? []
-        let remaining = subTaskIds.filter { !removedFromHq.contains($0) }
-        if remaining.isEmpty { return }
-        let urlTasks = await UrlSessionDelegate.getAllUrlSessionTasks().filter {
-            guard let t = getTaskFrom(urlSessionTask: $0) else { return false }
-            return remaining.contains(t.taskId)
-        }
-        for t in urlTasks {
-            if let task = getTaskFrom(urlSessionTask: t) {
-                BDPlugin.removeTempUploadFile(taskId: task.taskId)
-            }
-            t.cancel()
-        }
-        for id in remaining {
-            ParallelDownloader.getDownload(for: id)?.cancelTask()
-        }
+        _ = await TaskCoordinator.shared.cancel(taskIds: subTaskIds)
     }
 
     private func updateLogicalNotification(task: Task, status: TaskStatus, notificationConfigJsonString: String?) {

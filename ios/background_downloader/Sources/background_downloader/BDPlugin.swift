@@ -33,174 +33,20 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     public static var keyCallbackDispatcherRawHandle = "com.bbflight.background_downloader.callbackDispatcherRawHandle"
     public static var keyLogicalTaskHandlers = "com.bbflight.background_downloader.logicalTaskHandlers"
     public static var forceFailPostOnBackgroundChannel = false
-    
-    static var progressInfo = [String: (lastProgressUpdateTime: TimeInterval,
-                                        lastProgressValue: Double,
-                                        lastTotalBytesDone: Int64,
-                                        lastNetworkSpeed: Double)]() // upadtetime, progress %, bytes, speed
-    static var initialResponseDataProcessed = Set<String>() // by taskId
-    static var uploaderForUrlSessionTaskIdentifier = [Int:Uploader]() // maps from UrlSessionTask TaskIdentifier
+
     static var haveregisteredNotificationCategories = false
     static var requireWiFi = RequireWiFi.asSetByTask // global setting
-    static var taskIdsThatCanResume = Set<String>() // taskIds that can resume
-    static var taskCanResumeById = [String: Bool]()
-    static var canResumeWaiters = [String: [CheckedContinuation<Bool, Never>]]()
-    static var taskIdsProgrammaticallyCanceledBeforeStart = Set<String>() // skips completion processing for these tasks
-    static var taskIdsProgrammaticallyCanceledAfterStart = Set<String>() // skips error handling for these tasks
-    static var suppressedUrlSessionTaskIdentifiers = Set<Int>() // skips completion & cleanup for superseded delayed URLSessionTasks
-    static var tasksToReEnqueue = Set<Task>() // for when WiFi requirement changes
-    static var notificationConfigJsonStrings = [String:String]() // by taskId
-    static var remainingBytesToDownload = [String : Int64]()  // keyed by taskId
-    static var responseBodyData = [String: [Data]]() // list of Data objects received for this UploadTask id
-    static var tasksWithModifications = [String : Task]() // [taskId : Task with suggested filename]
-    static var tasksWithContentLengthOverride = [String : Int64]() // [taskId : Content length]
-    static var tasksWithTempUploadFile = [String : URL]() // [taskId : file URL]
-    static var mimeTypes = [String : String]() // [taskId : mimeType]
-    static var charSets = [String : String]() // [taskId : charSet]
-    static var holdingQueue: HoldingQueue? = nil
-
-    static func setTaskCanResume(taskId: String, canResume: Bool) {
-        let waiters: [CheckedContinuation<Bool, Never>] = propertyLock.withLock {
-            taskCanResumeById[taskId] = canResume
-            return canResumeWaiters.removeValue(forKey: taskId) ?? []
-        }
-        for waiter in waiters {
-            waiter.resume(returning: canResume)
-        }
-    }
-
-    static func getTaskCanResume(taskId: String) -> Bool? {
-        propertyLock.withLock {
-            taskCanResumeById[taskId]
-        }
-    }
-
-    static func clearTaskCanResume(taskId: String, completeWaitersWith value: Bool) {
-        let waiters: [CheckedContinuation<Bool, Never>] = propertyLock.withLock {
-            taskCanResumeById.removeValue(forKey: taskId)
-            return canResumeWaiters.removeValue(forKey: taskId) ?? []
-        }
-        for waiter in waiters {
-            waiter.resume(returning: value)
-        }
-    }
-
-    private func isTaskKnownOrActive(taskId: String) async -> Bool {
-        if let hq = BDPlugin.currentHoldingQueue() {
-            if await hq.isEnqueued(taskId) {
-                return true
-            }
-        }
-        if NativeScheduled.has(taskId: taskId) {
-            return true
-        }
-        if NativeDependent.has(taskId: taskId) {
-            return true
-        }
-        if LogicalTaskManager.shared.hasTask(taskId: taskId) {
-            return true
-        }
-        if ParallelDownloader.getDownload(for: taskId) != nil {
-            return true
-        }
-        UrlSessionDelegate.createUrlSession()
-        let suppressedIds = BDPlugin.propertyLock.withLock { BDPlugin.suppressedUrlSessionTaskIdentifiers }
-        let urlSessionTasks = await UrlSessionDelegate.getAllUrlSessionTasks()
-        return urlSessionTasks.contains {
-            ($0.state == .running || $0.state == .suspended) &&
-                !suppressedIds.contains($0.taskIdentifier) &&
-                getTaskFrom(urlSessionTask: $0)?.taskId == taskId
-        }
-    }
-
-    func awaitTaskCanResume(task: Task) async -> Bool {
-        let taskId = task.taskId
-        if NativeStore.shared.hasResumeData(taskId: taskId) {
-            return true
-        }
-        if let cached = BDPlugin.getTaskCanResume(taskId: taskId) {
-            return cached
-        }
-        if !task.allowPause {
-            return false
-        }
-        UrlSessionDelegate.createUrlSession()
-        let suppressedIds = BDPlugin.propertyLock.withLock { BDPlugin.suppressedUrlSessionTaskIdentifiers }
-        if let downloadTask = await UrlSessionDelegate.getAllUrlSessionTasks().first(where: {
-            ($0.state == .running || $0.state == .suspended) &&
-                !suppressedIds.contains($0.taskIdentifier) &&
-                getTaskFrom(urlSessionTask: $0)?.taskId == taskId
-        }) as? URLSessionDownloadTask,
-           let httpResponse = downloadTask.response as? HTTPURLResponse {
-            let acceptRangesHeader = httpResponse.value(forHTTPHeaderField: "Accept-Ranges")
-            let canResume = acceptRangesHeader?.lowercased() == "bytes" || httpResponse.statusCode == 206
-            BDPlugin.setTaskCanResume(taskId: taskId, canResume: canResume)
-            return canResume
-        }
-        let activeBeforeWait = await isTaskKnownOrActive(taskId: taskId)
-        if !activeBeforeWait {
-            if let cached = BDPlugin.getTaskCanResume(taskId: taskId) {
-                return cached
-            }
-            return NativeStore.shared.hasResumeData(taskId: taskId)
-        }
-        return await withCheckedContinuation { continuation in
-            let immediateValue: Bool? = BDPlugin.propertyLock.withLock {
-                if let resolved = BDPlugin.taskCanResumeById[taskId] {
-                    return resolved
-                }
-                BDPlugin.canResumeWaiters[taskId, default: []].append(continuation)
-                return nil
-            }
-            if let immediateValue {
-                continuation.resume(returning: immediateValue)
-                return
-            }
-            if NativeStore.shared.hasResumeData(taskId: taskId) {
-                BDPlugin.clearTaskCanResume(taskId: taskId, completeWaitersWith: true)
-                return
-            }
-            _Concurrency.Task {
-                if NativeStore.shared.hasResumeData(taskId: taskId) {
-                    BDPlugin.clearTaskCanResume(taskId: taskId, completeWaitersWith: true)
-                    return
-                }
-                if let resolved = BDPlugin.getTaskCanResume(taskId: taskId) {
-                    BDPlugin.setTaskCanResume(taskId: taskId, canResume: resolved)
-                    return
-                }
-                let stillActive = await self.isTaskKnownOrActive(taskId: taskId)
-                if !stillActive && BDPlugin.getTaskCanResume(taskId: taskId) == nil {
-                    let finalCanResume = NativeStore.shared.hasResumeData(taskId: taskId)
-                    BDPlugin.clearTaskCanResume(taskId: taskId, completeWaitersWith: finalCanResume)
-                }
-            }
-        }
-    }
 
     func enqueueChunkTask(chunkTask: Task, resumeDataAsBase64String: String) async -> Bool {
         guard let chunkTaskJson = jsonStringFor(task: chunkTask) else {
             return false
         }
-        if let hq = BDPlugin.currentHoldingQueue() {
-            BDPlugin.clearTaskCanResume(taskId: chunkTask.taskId, completeWaitersWith: false)
-            NativeStore.shared.deleteResumeData(taskId: chunkTask.taskId)
-            await hq.add(
-                item: EnqueueItem(
-                    task: chunkTask,
-                    notificationConfigJsonString: nil,
-                    resumeDataAsBase64String: resumeDataAsBase64String
-                ),
-                beforeAdvance: {
-                    processStatusUpdate(task: chunkTask, status: .enqueued)
-                }
-            )
-            return true
-        }
-        return await doEnqueue(
+        return await TaskCoordinator.shared.enqueue(
             taskJsonString: chunkTaskJson,
+            decodedTask: chunkTask,
             notificationConfigJsonString: nil,
-            resumeDataAsBase64String: resumeDataAsBase64String
+            resumeDataAsBase64String: resumeDataAsBase64String,
+            isResume: !resumeDataAsBase64String.isEmpty
         )
     }
 
@@ -212,67 +58,21 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         }
         let fileManager = FileManager.default
         for chunk in chunks {
-            NativeStore.shared.deleteResumeData(taskId: chunk.task.taskId)
+            TaskCoordinator.shared.deleteResumeDataSync(taskId: chunk.task.taskId)
             if let chunkPath = getFilePath(for: chunk.task), fileManager.fileExists(atPath: chunkPath) {
                 try? fileManager.removeItem(atPath: chunkPath)
             }
         }
     }
 
-    static func currentHoldingQueue() -> HoldingQueue? {
-        var needsConfigure = false
-        let defaults = UserDefaults.standard
-        let maxConcurrent = defaults.object(forKey: keyConfigHoldingQueueMaxConcurrent) as? Int ?? 1_000_000
-        let maxConcurrentByHost = defaults.object(forKey: keyConfigHoldingQueueMaxConcurrentByHost) as? Int ?? 1_000_000
-        let maxConcurrentByGroup = defaults.object(forKey: keyConfigHoldingQueueMaxConcurrentByGroup) as? Int ?? 1_000_000
-        let hq = propertyLock.withLock { () -> HoldingQueue? in
-            if let existing = holdingQueue {
-                return existing
-            }
-            guard defaults.bool(forKey: keyConfigHoldingQueueActive) else {
-                return nil
-            }
-            let created = HoldingQueue(
-                maxConcurrent: maxConcurrent,
-                maxConcurrentByHost: maxConcurrentByHost,
-                maxConcurrentByGroup: maxConcurrentByGroup
-            )
-            holdingQueue = created
-            needsConfigure = true
-            return created
-        }
-        if let hq, needsConfigure {
-            _Concurrency.Task {
-                await hq.configure(
-                    maxConcurrent: maxConcurrent,
-                    maxConcurrentByHost: maxConcurrentByHost,
-                    maxConcurrentByGroup: maxConcurrentByGroup
-                )
-            }
-        }
-        return hq
-    }
-    
     static var propertyLock: NSLock = NSLock() // used to synchronize access to static properties
 
     static func registerTempUploadFile(taskId: String, url: URL) {
-        propertyLock.withLock {
-            tasksWithTempUploadFile[taskId] = url
-        }
-        NativeStore.shared.put(namespace: .tempUploadFiles, key: taskId, payload: url.path)
+        TaskCoordinator.shared.updateTempFilePath(taskId: taskId, path: url.path)
     }
 
     static func removeTempUploadFile(taskId: String) {
-        let inMemoryUrl = propertyLock.withLock {
-            tasksWithTempUploadFile.removeValue(forKey: taskId)
-        }
-        let persistedPath = NativeStore.shared.delete(namespace: .tempUploadFiles, key: taskId)
-        if let url = inMemoryUrl {
-            try? FileManager.default.removeItem(at: url)
-        }
-        if let path = persistedPath, path != inMemoryUrl?.path {
-            try? FileManager.default.removeItem(atPath: path)
-        }
+        TaskCoordinator.shared.removeTempUploadFile(taskId: taskId)
     }
     
     public static var backgroundChannel: FlutterMethodChannel? // for native <-> plugin comms
@@ -324,7 +124,8 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         }
         UriUtilsMethodCallHelper.register(with: registrar) // not a real plugin, but has a methodCallHandler
         requireWiFi = RequireWiFi(rawValue: UserDefaults.standard.integer(forKey: BDPlugin.keyRequireWiFi))!
-        _ = currentHoldingQueue()
+        _ = TaskStore.shared
+        _ = TaskCoordinator.shared
     }
 
     public func detachFromEngine(for registrar: FlutterPluginRegistrar) {
@@ -413,9 +214,9 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             case "popResumeData":
                 methodPopResumeData(result: result)
             case "popStatusUpdates":
-                methodPopStatusUpdates(result: result)
+                await methodPopStatusUpdates(result: result)
             case "popProgressUpdates":
-                methodPopProgressUpdates(result: result)
+                await methodPopProgressUpdates(result: result)
             case "registerCallbackDispatcher":
                 methodRegisterCallbackDispatcher(call: call, result: result)
             case "registerLogicalTaskHandler":
@@ -477,7 +278,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             postResult(result: result, value: false)
             return
         }
-        let ok = await enqueueValidatedTask(
+        let ok = await TaskCoordinator.shared.enqueue(
             taskJsonString: taskJsonString,
             decodedTask: decodedTask,
             notificationConfigJsonString: notificationConfigJsonString,
@@ -487,7 +288,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         postResult(result: result, value: ok)
     }
 
-    /// Resumes a paused or failed resumable task from native NativeStore
+    /// Resumes a paused or failed resumable task from native TaskStore
     private func methodResume(call: FlutterMethodCall, result: @escaping FlutterResult) async {
         guard let args = call.arguments as? [Any],
               let taskJsonString = args.first as? String,
@@ -496,118 +297,12 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             return
         }
         let notificationConfigJsonString = args.count > 1 ? args[1] as? String : nil
-        if isLogicalTask(task: task) || LogicalTaskManager.shared.hasTask(taskId: task.taskId) {
-            NativeStore.shared.deletePausedTask(taskId: task.taskId)
-            NativeStore.shared.deleteResumeData(taskId: task.taskId)
-            let ok = await LogicalTaskManager.shared.resume(
-                taskJsonString: taskJsonString,
-                notificationConfigJsonString: notificationConfigJsonString
-            )
-            postResult(result: result, value: ok)
-            return
-        }
-        guard let storedResume = NativeStore.shared.getResumeData(taskId: task.taskId) else {
-            postResult(result: result, value: false)
-            return
-        }
-        guard isDownloadTask(task: storedResume.task) || isDownloadTask(task: task) else {
-            postResult(result: result, value: false)
-            return
-        }
-        let ok = await enqueueValidatedTask(
+        let ok = await TaskCoordinator.shared.resume(
+            task: task,
             taskJsonString: taskJsonString,
-            decodedTask: task,
-            notificationConfigJsonString: notificationConfigJsonString,
-            resumeDataAsBase64String: storedResume.data,
-            isResume: true
+            notificationConfigJsonString: notificationConfigJsonString
         )
         postResult(result: result, value: ok)
-    }
-
-    private func enqueueValidatedTask(
-        taskJsonString: String,
-        decodedTask: Task,
-        notificationConfigJsonString: String?,
-        resumeDataAsBase64String: String,
-        isResume: Bool
-    ) async -> Bool {
-        _ = await NativeRetry.cancelRetry(taskId: decodedTask.taskId, emitCanceled: false)
-        _ = await NativeScheduled.cancelScheduled(taskId: decodedTask.taskId, emitCanceled: false)
-        _ = NativeDependent.cancelDependent(taskId: decodedTask.taskId, emitCanceled: false)
-        if !isResume {
-            switch await NativeDependent.evaluateDependencies(task: decodedTask) {
-            case .discard:
-                return false
-            case .wait(let remainingIds, let matchedAny):
-                return await NativeDependent.enqueueDependent(
-                    task: decodedTask,
-                    rawTaskJsonString: taskJsonString,
-                    notificationConfigJsonString: notificationConfigJsonString,
-                    remainingIds: remainingIds,
-                    initialMatchedAny: matchedAny
-                )
-            case .startImmediately:
-                break
-            }
-        }
-        if isLogicalTask(task: decodedTask) {
-            if !isResume, let earliestDate = NativeScheduled.shouldSchedule(task: decodedTask) {
-                return await NativeScheduled.schedule(
-                    task: decodedTask,
-                    rawTaskJsonString: taskJsonString,
-                    notificationConfigJsonString: notificationConfigJsonString,
-                    earliestStartDate: earliestDate
-                )
-            } else if isResume {
-                NativeStore.shared.deletePausedTask(taskId: decodedTask.taskId)
-                NativeStore.shared.deleteResumeData(taskId: decodedTask.taskId)
-                return await LogicalTaskManager.shared.resume(
-                    taskJsonString: taskJsonString,
-                    notificationConfigJsonString: notificationConfigJsonString
-                )
-            } else {
-                return await LogicalTaskManager.shared.enqueue(
-                    taskJsonString: taskJsonString,
-                    notificationConfigJsonString: notificationConfigJsonString
-                )
-            }
-        }
-        if !isResume, let earliestDate = NativeScheduled.shouldSchedule(task: decodedTask) {
-            return await NativeScheduled.schedule(
-                task: decodedTask,
-                rawTaskJsonString: taskJsonString,
-                notificationConfigJsonString: notificationConfigJsonString,
-                earliestStartDate: earliestDate
-            )
-        }
-        let hq = BDPlugin.currentHoldingQueue()
-        if hq == nil {
-            return await doEnqueue(
-                taskJsonString: taskJsonString,
-                notificationConfigJsonString: notificationConfigJsonString,
-                resumeDataAsBase64String: resumeDataAsBase64String
-            )
-        } else {
-            guard validateUrl(decodedTask) != nil else {
-                os_log("Invalid url: %@", log: log, type: .info, decodedTask.url)
-                return false
-            }
-            os_log("Enqueueing task with id %@ to the HoldingQueue", log: log, type: .info, decodedTask.taskId)
-            BDPlugin.clearTaskCanResume(taskId: decodedTask.taskId, completeWaitersWith: false)
-            NativeStore.shared.deletePausedTask(taskId: decodedTask.taskId)
-            NativeStore.shared.deleteResumeData(taskId: decodedTask.taskId)
-            await hq?.add(
-                item: EnqueueItem(
-                    task: decodedTask,
-                    notificationConfigJsonString: notificationConfigJsonString,
-                    resumeDataAsBase64String: resumeDataAsBase64String
-                ),
-                beforeAdvance: {
-                    processStatusUpdate(task: decodedTask, status: .enqueued)
-                }
-            )
-            return true
-        }
     }
 
     private func methodTaskCanResume(call: FlutterMethodCall, result: @escaping FlutterResult) async {
@@ -616,21 +311,19 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             postResult(result: result, value: false)
             return
         }
-        let canResume = await awaitTaskCanResume(task: task)
+        let canResume = await TaskCoordinator.shared.taskCanResume(task: task)
         postResult(result: result, value: canResume)
     }
 
     private func methodPausedTasks(call: FlutterMethodCall, result: @escaping FlutterResult) {
         let group = call.arguments as? String
-        let jsonStrings = NativeStore.shared.getAllPausedTasks(group: group).compactMap {
-            jsonStringFor(task: $0)
-        }
+        let jsonStrings = TaskCoordinator.shared.pausedTasksJsonStrings(group: group)
         result(jsonStrings)
     }
 
     private func methodGetResumeData(call: FlutterMethodCall, result: @escaping FlutterResult) {
         guard let taskId = call.arguments as? String,
-              let resumeData = NativeStore.shared.getResumeData(taskId: taskId),
+              let resumeData = TaskCoordinator.shared.getResumeData(taskId: taskId),
               let encoded = try? JSONEncoder().encode(resumeData),
               let jsonString = String(data: encoded, encoding: .utf8) else {
             result(nil)
@@ -646,16 +339,12 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             result(false)
             return
         }
-        NativeStore.shared.putResumeData(resumeData)
+        TaskCoordinator.shared.saveResumeData(resumeData)
         result(true)
     }
 
     private func methodRemoveResumeData(call: FlutterMethodCall, result: @escaping FlutterResult) {
-        if let taskId = call.arguments as? String {
-            NativeStore.shared.deleteResumeData(taskId: taskId)
-        } else {
-            NativeStore.shared.clearResumeData()
-        }
+        TaskCoordinator.shared.deleteResumeDataSync(taskId: call.arguments as? String)
         result(nil)
     }
     
@@ -693,7 +382,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                     results.append(false)
                     continue
                 }
-                let ok = await self.enqueueValidatedTask(
+                let ok = await TaskCoordinator.shared.enqueue(
                     taskJsonString: taskJsonString,
                     decodedTask: task,
                     notificationConfigJsonString: notificationConfigJsonString,
@@ -710,302 +399,22 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     }
     
     
-    /// Do the actual enqueue as a URLSessionTask
+    /// Direct enqueue entry point used by `LogicalTaskManager` sub-tasks until Phase 3.
     public func doEnqueue(taskJsonString: String, notificationConfigJsonString: String?, resumeDataAsBase64String: String, earliestBeginDate: Date? = nil, skipEnqueuedStatusUpdate: Bool = false) async -> Bool {
-        let taskDescription = notificationConfigJsonString == nil ? taskJsonString : taskJsonString + separatorString + notificationConfigJsonString!
-        var isResume = !resumeDataAsBase64String.isEmpty
-        let resumeData = isResume ? Data(base64Encoded: resumeDataAsBase64String) : nil
-        guard let task = taskFrom(jsonString: taskJsonString)
-        else {
+        guard let task = taskFrom(jsonString: taskJsonString) else {
             os_log("Could not decode %@ to Task", log: log, taskJsonString)
             return false
         }
-        if isLogicalTask(task: task) {
-            return await LogicalTaskManager.shared.enqueue(taskJsonString: taskJsonString, notificationConfigJsonString: notificationConfigJsonString)
-        }
-        // Check if the file should be skipped (only for downloads, as an
-        // upload's file always exists)
-        if !isResume && isDownloadTask(task: task) {
-            let skipThreshold = UserDefaults.standard.object(forKey: BDPlugin.keyConfigSkipExistingFiles) as? Int ?? -1
-            // (not possible if the filename will be suggested by the server)
-            if skipThreshold != -1 && task.filename != "?" {
-                let filePath = getFilePath(for: task)
-                if let path = filePath, FileManager.default.fileExists(atPath: path) {
-                    do {
-                        let attributes = try FileManager.default.attributesOfItem(atPath: path)
-                        if let fileSize = attributes[.size] as? Int64 {
-                            // threshold 0 skips any existing file, including an empty one
-                            if skipThreshold == 0 || fileSize > skipThreshold * 1024 * 1024 {
-                                processStatusUpdate(task: task, status: .complete, responseStatusCode: 304)
-                                return true
-                            }
-                        }
-                    } catch {
-                        // Ignore
-                    }
-                }
-            }
-        }
-
-        if notificationConfigJsonString != nil {
-            BDPlugin.propertyLock.withLock {
-                BDPlugin.notificationConfigJsonStrings[task.taskId] = notificationConfigJsonString
-            }
-        }
-        isResume = isParallelDownloadTask(task: task) ? isResume : isResume && resumeData != nil
-        let verb = isResume ? "Enqueueing (to resume)" : "Enqueueing"
-        os_log("%@ task with id %@", log: log, type: .info, verb, task.taskId)
-        UrlSessionDelegate.createUrlSession()
-        guard let url = validateUrl(task) else
-        {
-            os_log("Invalid url: %@", log: log, type: .info, task.url)
-            return false
-        }
-        BDPlugin.clearTaskCanResume(taskId: task.taskId, completeWaitersWith: false)
-        let wasPaused = NativeStore.shared.deletePausedTask(taskId: task.taskId)
-        NativeStore.shared.deleteResumeData(taskId: task.taskId)
-        var baseRequest = URLRequest(url: url)
-        baseRequest.httpMethod = task.httpRequestMethod
-        for (key, value) in task.headers {
-            // For UploadTask, copy headers
-            // unless it's "Range" or "Content-Disposition" (case-insensitive).
-            // For other task types, copy all headers.
-            if !isUploadTask(task: task) ||
-               (key.lowercased() != "range" && key.lowercased() != "content-disposition") {
-                baseRequest.setValue(value, forHTTPHeaderField: key)
-            }
-        }
-        let requiresWiFi = taskRequiresWiFi(task: task)
-        if requiresWiFi {
-            baseRequest.allowsCellularAccess = false
-        }
-        let success: Bool
-        if isParallelDownloadTask(task: task) {
-            // ParallelDownloadTask itself is not part of a urlSession, so handled separately
-            baseRequest.httpMethod = "HEAD" // override
-            success = await scheduleParallelDownload(task: task, taskDescription: taskDescription, baseRequest: baseRequest, resumeData: resumeDataAsBase64String)
-        } else if isDownloadTask(task: task) || isDataTask(task: task)
-        {
-            success = await scheduleDownload(task: task, taskDescription: taskDescription, baseRequest: baseRequest, resumeData: resumeData, notificationConfigJsonString: notificationConfigJsonString, earliestBeginDate: earliestBeginDate, skipEnqueuedStatusUpdate: skipEnqueuedStatusUpdate)
-        } else
-        {
-            success = await scheduleUpload(task: task, taskDescription: taskDescription, baseRequest: baseRequest, notificationConfigJsonString: notificationConfigJsonString, earliestBeginDate: earliestBeginDate, skipEnqueuedStatusUpdate: skipEnqueuedStatusUpdate)
-        }
-        if !success {
-            if (isResume && !resumeDataAsBase64String.isEmpty) || wasPaused {
-                NativeStore.shared.putResumeData(ResumeData(task: task, data: resumeDataAsBase64String))
-            }
-            if wasPaused {
-                NativeStore.shared.putPausedTask(task)
-            }
-        }
-        return success
-    }
-    
-    
-    /// Schedule a download task
-    private func scheduleDownload(task: Task, taskDescription: String, baseRequest: URLRequest, resumeData: Data?, notificationConfigJsonString: String?, earliestBeginDate: Date? = nil, skipEnqueuedStatusUpdate: Bool = false) async -> Bool {
-        var request = baseRequest
-        if task.post != nil {
-            // binary post holds one byte per character, so encode as Latin-1
-            request.httpBody = (task.post ?? "").data(using: task.postIsBinary == true ? .isoLatin1 : .utf8)
-        }
-        let urlSessionDownloadTask = resumeData == nil ? UrlSessionDelegate.urlSession!.downloadTask(with: request) : UrlSessionDelegate.urlSession!.downloadTask(withResumeData: resumeData!)
-        urlSessionDownloadTask.taskDescription = taskDescription
-        urlSessionDownloadTask.priority = 1 - Float(task.priority) / 10
-        if let earliestBeginDate {
-            urlSessionDownloadTask.earliestBeginDate = earliestBeginDate
-        } else if task.options?.hasBeforeStartCallback() == true ||
-            task.options?.hasOnStartCallback() == true ||
-            task.options?.auth != nil {
-            urlSessionDownloadTask.earliestBeginDate = Date()
-        }
-        urlSessionDownloadTask.resume()
-        await postEnqueuedStatusIfNotAlreadyDone(task: task, notificationConfigJsonString: notificationConfigJsonString, skipEnqueuedStatusUpdate: skipEnqueuedStatusUpdate)
-        return true
-    }
-    
-    /// Schedule an upload task
-    ///
-    /// For binary uploads, the mime-type will be set to [Task.mimeType] and the Content-Disposition header will be:
-    /// - set to 'attachment = "filename"' if the task.headers field does not contain
-    ///   an entry for 'Content-Disposition'
-    /// - not set at all (i.e. omitted) if the task.headers field contains an entry
-    ///   for 'Content-Disposition' with the value '' (an empty string)
-    /// - set to the value of task.headers['Content-Disposition'] in all other cases
-    private func scheduleUpload(task: Task, taskDescription: String, baseRequest: URLRequest, notificationConfigJsonString: String?, earliestBeginDate: Date? = nil, skipEnqueuedStatusUpdate: Bool = false) async -> Bool  {
-        var request = baseRequest
-        if isBinaryUploadTask(task: task) {
-            // binary post can use uploadTask fromFile method
-            os_log("Binary file upload", log: log, type: .debug)
-            let fileUrl: URL
-            // filename field can contain filename or a file url
-            let unpackedFilename = unpack(packedString: task.filename)
-            var maybeFileUrl = unpackedFilename.uri
-            var filename = unpackedFilename.filename
-            if (maybeFileUrl == nil) {
-                // filePath mode
-                guard let directory = try? directoryForTask(task: task) else {
-                    os_log("Could not find directory for taskId %@", log: log, type: .info, task.taskId)
-                    return false
-                }
-                fileUrl = directory.appendingPath(task.filename) // and filename is already unpacked
-            } else {
-                // URI mode
-                maybeFileUrl = decodeToFileUrl(uri: maybeFileUrl!)
-                if maybeFileUrl == nil {
-                    os_log("Could not convert uri to file url for taskId %@", log: log, type: .info, task.taskId)
-                    return false
-                }
-                if maybeFileUrl!.scheme != "file" {
-                    os_log("File uri must be file scheme %@", log: log, type: .info, task.taskId)
-                    return false
-                }
-                if filename == nil {
-                    // attemp to set a filename for the uploaded file in the task object
-                    let derivedFilename = URL(fileURLWithPath: maybeFileUrl!.path).lastPathComponent
-                    let newTask = task.copyWith(filename: pack(filename: derivedFilename, uri: maybeFileUrl!))
-                    storeModifiedTask(task: newTask)
-                    filename = derivedFilename
-                }
-                fileUrl = maybeFileUrl!
-            }
-            let startedBinaryUploadAccess = fileUrl.startAccessingSecurityScopedResource()
-            defer {
-                if startedBinaryUploadAccess {
-                    fileUrl.stopAccessingSecurityScopedResource()
-                }
-            }
-            if !FileManager.default.fileExists(atPath: fileUrl.path) {
-                os_log("Could not find file %@ for taskId %@", log: log, type: .info, fileUrl.path, task.taskId)
-                return false
-            }
-            let rawMimeType = task.mimeType?.isEmpty == true
-                ? getMimeType(fromFilename: fileUrl.path)
-                : task.mimeType ?? "application/octet-stream"
-            let sanitizedMimeType = sanitizeHeaderValue(rawMimeType)
-            let resolvedMimeType = sanitizedMimeType.isEmpty ? "application/octet-stream" : sanitizedMimeType
-            request.setValue(resolvedMimeType, forHTTPHeaderField: "Content-Type")
-            let taskContentDisposition = task.headers["Content-Disposition"] ?? task.headers["content-disposition"]
-            if (taskContentDisposition != "") {
-                if taskContentDisposition == nil {
-                    if let encodedFilename = filename?.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) {
-                        request.setValue("attachment; filename=\"\(encodedFilename)\"", forHTTPHeaderField: "Content-Disposition")
-                    } else {
-                        os_log("Could not encode task.fileName %@", log: log, type: .info, task.filename)
-                        return false
-                    }
-                } else {
-                    request.setValue(sanitizeHeaderValue(taskContentDisposition!), forHTTPHeaderField: "Content-Disposition")
-                }
-            }
-            var uploadFileUrl = fileUrl // if no range given
-            if let rangeHeader = task.headers["Range"] {
-                // determine the start and content length from the range header
-                let regex = try? NSRegularExpression(pattern: #"bytes=(\d+)-(\d*)"#)
-                let range = NSRange(rangeHeader.startIndex..<rangeHeader.endIndex, in: rangeHeader)
-                if let match = regex?.firstMatch(in: rangeHeader, options: [], range: range) {
-                    if let startRange = Range(match.range(at: 1), in: rangeHeader),
-                       let start = UInt64(rangeHeader[startRange]) {
-                        let fileSize: UInt64
-                        do {
-                            let attributes = try FileManager.default.attributesOfItem(atPath: fileUrl.path)
-                            guard let size = attributes[.size] as? UInt64 else {
-                                os_log("Could not get file size", log: log, type: .info)
-                                return false
-                            }
-                            fileSize = size
-                        } catch {
-                            os_log("Could not get file size", log: log, type: .info)
-                            return false
-                        }
-                        let contentLength: UInt64
-                        if let endRange = Range(match.range(at: 2), in: rangeHeader),
-                           let end = UInt64(rangeHeader[endRange]) {
-                            guard start <= end && end < fileSize else {
-                                os_log("Invalid Range header bounds %@ for file size %llu", log: log, type: .info, rangeHeader, fileSize)
-                                return false
-                            }
-                            contentLength = end - start + 1
-                        } else {
-                            guard start < fileSize else {
-                                os_log("Invalid Range start %@ for file size %llu", log: log, type: .info, rangeHeader, fileSize)
-                                return false
-                            }
-                            contentLength = fileSize - start
-                        }
-                        // create the partial file for upload
-                        if let tempFileUrl = createTempFileWithRange(from: fileUrl, start: start, contentLength: contentLength) {
-                            BDPlugin.registerTempUploadFile(taskId: task.taskId, url: tempFileUrl)
-                            uploadFileUrl = tempFileUrl
-                        }
-                        else {
-                            os_log("Could not create temp file for partial upload", log: log, type: .info)
-                            return false
-                        }
-                    } else {
-                        os_log("Invalid Range header %@", log: log, type: .info, rangeHeader)
-                        return false
-                    }
-                } else {
-                    os_log("Invalid Range header %@", log: log, type: .info, rangeHeader)
-                    return false
-                }
-            }
-            let urlSessionUploadTask = UrlSessionDelegate.urlSession!.uploadTask(with: request, fromFile: uploadFileUrl)
-            urlSessionUploadTask.taskDescription = taskDescription
-            urlSessionUploadTask.priority = 1 - Float(task.priority) / 10
-            if let earliestBeginDate {
-                urlSessionUploadTask.earliestBeginDate = earliestBeginDate
-            } else if task.options?.hasBeforeStartCallback() == true ||
-                task.options?.hasOnStartCallback() == true ||
-                task.options?.auth != nil {
-                urlSessionUploadTask.earliestBeginDate = Date()
-            }
-            urlSessionUploadTask.resume()
-        }
-        else {
-            // multi-part upload
-            os_log("Multipart file upload", log: log, type: .debug)
-            let uploader = Uploader(task: task)
-            if !uploader.createMultipartFile() {
-                return false
-            }
-            request.setValue("multipart/form-data; boundary=\(uploader.boundary)", forHTTPHeaderField: "Content-Type")
-            request.setValue("UTF-8", forHTTPHeaderField: "Accept-Charset")
-            request.setValue("Keep-Alive", forHTTPHeaderField: "Connection")
-            request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
-            let urlSessionUploadTask = UrlSessionDelegate.urlSession!.uploadTask(with: request, fromFile: uploader.outputFileUrl())
-            urlSessionUploadTask.taskDescription = taskDescription
-            urlSessionUploadTask.priority = 1 - Float(task.priority) / 10
-            if let earliestBeginDate {
-                urlSessionUploadTask.earliestBeginDate = earliestBeginDate
-            } else if task.options?.hasBeforeStartCallback() == true ||
-                task.options?.hasOnStartCallback() == true ||
-                task.options?.auth != nil {
-                urlSessionUploadTask.earliestBeginDate = Date()
-            }
-            BDPlugin.propertyLock.withLock {
-                BDPlugin.uploaderForUrlSessionTaskIdentifier[urlSessionUploadTask.taskIdentifier] = uploader
-            }
-            BDPlugin.registerTempUploadFile(taskId: task.taskId, url: uploader.outputFileUrl())
-            urlSessionUploadTask.resume()
-        }
-        await postEnqueuedStatusIfNotAlreadyDone(task: task, notificationConfigJsonString: notificationConfigJsonString, skipEnqueuedStatusUpdate: skipEnqueuedStatusUpdate)
-        return true
-    }
-    
-    /// Post [TaskStatus.enqueued] only if this was not already done when adding the task to the [holdingQueue]
-    func postEnqueuedStatusIfNotAlreadyDone(task: Task, notificationConfigJsonString: String?, skipEnqueuedStatusUpdate: Bool = false) async {
-        if skipEnqueuedStatusUpdate {
-            return
-        }
-        let isHeld = await BDPlugin.currentHoldingQueue()?.isEnqueued(task.taskId) ?? false
-        if !isHeld {
-            processStatusUpdate(task: task, status: TaskStatus.enqueued)
-        }
-        // register the enqueue with the notification service (for accurate groupnotification count)
-        await registerEnqueue(task: task, notificationConfigJsonString: notificationConfigJsonString, success: true)
+        return await TaskCoordinator.shared.enqueue(
+            taskJsonString: taskJsonString,
+            decodedTask: task,
+            notificationConfigJsonString: notificationConfigJsonString,
+            resumeDataAsBase64String: resumeDataAsBase64String,
+            isResume: !resumeDataAsBase64String.isEmpty,
+            bypassHoldingQueue: logicalParentId(task: task) != nil,
+            earliestBeginDateOverride: earliestBeginDate,
+            skipEnqueuedStatusUpdate: skipEnqueuedStatusUpdate
+        )
     }
     
     /// Resets the downloadworker by cancelling all ongoing download tasks
@@ -1013,54 +422,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     /// Returns the number of tasks canceled
     private func methodReset(call: FlutterMethodCall, result: @escaping FlutterResult) async {
         let group = call.arguments as! String
-        var counter = NativeDependent.resetGroup(group)
-        counter += await LogicalTaskManager.shared.reset(group: group)
-        counter += await NativeRetry.resetGroup(group)
-        counter += await NativeScheduled.resetGroup(group)
-        let hq = BDPlugin.currentHoldingQueue()
-        counter += await hq?.cancelAllTasks(group: group) ?? 0
-        let pausedTasksInGroup = NativeStore.shared.getAllPausedTasks(group: group)
-        for pausedTask in pausedTasksInGroup {
-            let storedResume = NativeStore.shared.getResumeData(taskId: pausedTask.taskId)
-            deleteChunkFilesIfParallel(task: pausedTask, resumeData: storedResume)
-            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [pausedTask.taskId])
-            processStatusUpdate(task: pausedTask, status: .canceled)
-            counter += 1
-        }
-        let deletedResumeData = NativeStore.shared.deleteResumeDataForGroup(group)
-        for rd in deletedResumeData {
-            deleteChunkFilesIfParallel(task: rd.task, resumeData: rd)
-        }
-        NativeStore.shared.deletePausedTasksForGroup(group)
-        let tasksToCancel = await UrlSessionDelegate.getAllUrlSessionTasks(group: group)
-        for urlSessionTask in tasksToCancel {
-            if NativeScheduled.logicalSentinelTaskId(from: urlSessionTask.taskDescription) != nil {
-                continue
-            }
-            let isSuppressed = BDPlugin.propertyLock.withLock {
-                BDPlugin.suppressedUrlSessionTaskIdentifiers.contains(urlSessionTask.taskIdentifier)
-            }
-            if isSuppressed {
-                continue
-            }
-            if let task = getTaskFrom(urlSessionTask: urlSessionTask) {
-                BDPlugin.removeTempUploadFile(taskId: task.taskId)
-                if logicalParentId(task: task) == nil {
-                    counter += 1
-                }
-            } else {
-                counter += 1
-            }
-            urlSessionTask.cancel()
-        }
-        let parallelDownloads = ParallelDownloader.allDownloads(group: group)
-        for download in parallelDownloads {
-            download.cancelTask()
-            if logicalParentId(task: download.parentTask) == nil {
-                counter += 1
-            }
-        }
-        os_log("reset removed %d unfinished tasks", log: log, type: .debug, counter)
+        let counter = await TaskCoordinator.shared.reset(group: group)
         result(counter)
     }
     
@@ -1075,66 +437,11 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             group = call.arguments as? String
             includeWaitingToRetry = true
         }
-        var seenTaskIds = Set<String>()
-        var tasksAsListOfJsonStrings = [String]()
-        for logicalJson in LogicalTaskManager.shared.allTasksJsonStrings(group: group) {
-            if let task = taskFrom(jsonString: logicalJson),
-               seenTaskIds.insert(task.taskId).inserted {
-                tasksAsListOfJsonStrings.append(logicalJson)
-            }
-        }
-        for scheduledJson in NativeScheduled.allTaskJsonStrings(group: group) {
-            if let task = taskFrom(jsonString: scheduledJson),
-               logicalParentId(task: task) == nil,
-               seenTaskIds.insert(task.taskId).inserted {
-                tasksAsListOfJsonStrings.append(scheduledJson)
-            }
-        }
-        for dependentJson in NativeDependent.allTaskJsonStrings(group: group) {
-            if let task = taskFrom(jsonString: dependentJson),
-               logicalParentId(task: task) == nil,
-               seenTaskIds.insert(task.taskId).inserted {
-                tasksAsListOfJsonStrings.append(dependentJson)
-            }
-        }
-        let retryTaskIds = NativeRetry.allTaskIds()
-        if includeWaitingToRetry {
-            for retryTask in NativeRetry.allTasks(group: group) where logicalParentId(task: retryTask) == nil {
-                if seenTaskIds.insert(retryTask.taskId).inserted, let json = jsonStringFor(task: retryTask) {
-                    tasksAsListOfJsonStrings.append(json)
-                }
-            }
-        }
-        let hq = BDPlugin.currentHoldingQueue()
-        if let heldTasks = await hq?.allTasks(group: group) {
-            for task in heldTasks where logicalParentId(task: task) == nil {
-                if seenTaskIds.insert(task.taskId).inserted, let json = jsonStringFor(task: task) {
-                    tasksAsListOfJsonStrings.append(json)
-                }
-            }
-        }
-        UrlSessionDelegate.createUrlSession()
-        if let urlSessionTasks = await UrlSessionDelegate.urlSession?.allTasks {
-            let suppressedIds = BDPlugin.propertyLock.withLock { BDPlugin.suppressedUrlSessionTaskIdentifiers }
-            for urlSessionTask in urlSessionTasks where (urlSessionTask.state == .running || urlSessionTask.state == .suspended) && !suppressedIds.contains(urlSessionTask.taskIdentifier) {
-                if let task = getTaskFrom(urlSessionTask: urlSessionTask),
-                   logicalParentId(task: task) == nil,
-                   (includeWaitingToRetry || !retryTaskIds.contains(task.taskId)),
-                   group == nil || task.group == group,
-                   seenTaskIds.insert(task.taskId).inserted,
-                   let json = jsonStringFor(task: task) {
-                    tasksAsListOfJsonStrings.append(json)
-                }
-            }
-        }
-        for task in ParallelDownloader.allTasks(group: group) where logicalParentId(task: task) == nil {
-            if seenTaskIds.insert(task.taskId).inserted, let json = jsonStringFor(task: task) {
-                tasksAsListOfJsonStrings.append(json)
-            }
-        }
-        os_log("Returning %d unfinished tasks", log: log, type: .debug, tasksAsListOfJsonStrings.count)
+        let tasksAsListOfJsonStrings = await TaskCoordinator.shared.allTasksJsonStrings(
+            group: group,
+            includeWaitingToRetry: includeWaitingToRetry
+        )
         result(tasksAsListOfJsonStrings)
-        
     }
     
     /// Cancels ongoing or paused tasks whose taskId is in the list provided with this call
@@ -1147,108 +454,15 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     }
 
     func cancelTasksNatively(taskIds: [String]) async -> Bool {
-        os_log("Canceling taskIds %@", log: log, type: .info, taskIds)
-        var nonLogicalIds = [String]()
-        for id in taskIds {
-            if NativeDependent.cancelDependent(taskId: id, emitCanceled: true) {
-                continue
-            }
-            if await NativeScheduled.cancelScheduled(taskId: id, emitCanceled: true) {
-                continue
-            }
-            if await LogicalTaskManager.shared.cancel(taskId: id) {
-                continue
-            }
-            nonLogicalIds.append(id)
-        }
-        if !nonLogicalIds.isEmpty {
-            var remainingIds = [String]()
-            for id in nonLogicalIds {
-                if !(await NativeRetry.cancelRetry(taskId: id, emitCanceled: true)) {
-                    remainingIds.append(id)
-                }
-            }
-            if !remainingIds.isEmpty {
-                let hq = BDPlugin.currentHoldingQueue()
-                let taskIdsRemovedFromHoldingQueue = await hq?.cancelTasksWithIds(remainingIds) ?? []
-                let taskIdsRemaining = remainingIds.filter({ !taskIdsRemovedFromHoldingQueue.contains($0) })
-                let tasksToCancel = await UrlSessionDelegate.getAllUrlSessionTasks().filter({
-                    guard let task = getTaskFrom(urlSessionTask: $0) else { return false }
-                    return taskIdsRemaining.contains(task.taskId)
-                })
-                var activeCanceledIds = Set<String>()
-                for urlSessionTask in tasksToCancel {
-                    if let task = getTaskFrom(urlSessionTask: urlSessionTask) {
-                        activeCanceledIds.insert(task.taskId)
-                    }
-                    urlSessionTask.cancel()
-                }
-                // cancel all ParallelDownloadTasks (they would not have shown up in tasksToCancel)
-                for id in taskIdsRemaining {
-                    if let pd = ParallelDownloader.getDownload(for: id) {
-                        activeCanceledIds.insert(id)
-                        pd.cancelTask()
-                    }
-                }
-                for id in taskIdsRemaining where !activeCanceledIds.contains(id) {
-                    if let pausedTask = NativeStore.shared.getPausedTask(taskId: id) {
-                        let storedResume = NativeStore.shared.getResumeData(taskId: id)
-                        deleteChunkFilesIfParallel(task: pausedTask, resumeData: storedResume)
-                        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [pausedTask.taskId])
-                        processStatusUpdate(task: pausedTask, status: .canceled)
-                    }
-                }
-            }
-        }
-        return true
+        return await TaskCoordinator.shared.cancel(taskIds: taskIds)
     }
-    
-    
     
     /// Returns Task for this taskId, or nil
     private func methodTaskForId(call: FlutterMethodCall, result: @escaping FlutterResult) async {
         let taskId = call.arguments as! String
-        if let logicalJson = LogicalTaskManager.shared.taskJsonString(forId: taskId) {
-            result(logicalJson)
-            return
-        }
-        if let scheduledJson = NativeScheduled.taskJsonString(forId: taskId),
-           let scheduledTask = taskFrom(jsonString: scheduledJson),
-           logicalParentId(task: scheduledTask) == nil {
-            result(scheduledJson)
-            return
-        }
-        if let dependentJson = NativeDependent.taskJsonString(forId: taskId),
-           let dependentTask = taskFrom(jsonString: dependentJson),
-           logicalParentId(task: dependentTask) == nil {
-            result(dependentJson)
-            return
-        }
-        if let retryTask = NativeRetry.taskForId(taskId),
-           logicalParentId(task: retryTask) == nil,
-           let json = jsonStringFor(task: retryTask) {
-            result(json)
-            return
-        }
-        let hq = BDPlugin.currentHoldingQueue()
-        var foundTask = await hq?.taskForId(taskId)
-        if foundTask == nil {
-            foundTask = await UrlSessionDelegate.getTaskWithId(taskId: taskId)
-        }
-        if foundTask == nil {
-            foundTask = ParallelDownloader.getDownload(for: taskId)?.parentTask
-        }
-        if foundTask == nil {
-            foundTask = NativeStore.shared.getPausedTask(taskId: taskId)
-        }
-        if let task = foundTask, logicalParentId(task: task) != nil {
-            result(nil)
-            return
-        }
-        result(foundTask == nil ? nil : jsonStringFor(task: foundTask!))
+        let json = await TaskCoordinator.shared.taskJsonString(forId: taskId)
+        result(json)
     }
-    
-    
     
     /// Pauses Task for this taskId. Returns true of pause likely successful, false otherwise
     ///
@@ -1258,7 +472,6 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         let pauseResult = await pauseSingleTask(taskId: taskId)
         result(pauseResult)
     }
-    
     
     /// Pauses a list of tasks.  Uses the same approach as methodEnqueueAll
     ///
@@ -1284,86 +497,9 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     }
     
     /// Attempts to pause a single task.
-    ///
-    /// - Parameter taskId: The ID of the task to pause.
-    /// - Returns: `true` if the pause was likely successful, `false` otherwise.
     func pauseSingleTask(taskId: String) async -> Bool {
-        if NativeDependent.has(taskId: taskId) {
-            return NativeDependent.pauseDependent(taskId: taskId)
-        }
-        if NativeScheduled.has(taskId: taskId) {
-            return await NativeScheduled.pauseScheduled(taskId: taskId)
-        }
-        if LogicalTaskManager.shared.hasTask(taskId: taskId) {
-            return await LogicalTaskManager.shared.pause(taskId: taskId)
-        }
-        if NativeRetry.has(taskId: taskId) {
-            return false
-        }
-        if await BDPlugin.currentHoldingQueue()?.pauseTask(taskId: taskId) == true {
-            return true
-        }
-        UrlSessionDelegate.createUrlSession()
-        BDPlugin.propertyLock.withLock({
-            _ = BDPlugin.taskIdsProgrammaticallyCanceledAfterStart.insert(taskId)
-        })
-        
-        guard let urlSessionTask = await UrlSessionDelegate.getUrlSessionTaskWithId(taskId: taskId) as? URLSessionDownloadTask,
-              let task = await UrlSessionDelegate.getTaskWithId(taskId: taskId)
-        else {
-            // no regular task found, return if there's no ParalleldownloadTask either
-            BDPlugin.propertyLock.withLock({
-                _ = BDPlugin.taskIdsProgrammaticallyCanceledAfterStart.remove(taskId)
-            })
-            if let parallelDownloadTask = ParallelDownloader.getDownload(for: taskId) {
-                if await parallelDownloadTask.pauseTask() {
-                    os_log("Paused task with taskId %@", log: log, type: .info, taskId)
-                    return true
-                } else {
-                    os_log("Could not pause taskId %@", log: log, type: .info, taskId)
-                    return false
-                }
-            } else {
-                os_log("Could not pause task %@, or task not found", log: log, type: .info, taskId)
-                return false
-            }
-        }
-        
-        guard let resumeData = await urlSessionTask.cancelByProducingResumeData() else {
-            os_log("Could not pause task %@ (cannot produce resume data)", log: log, type: .info, taskId)
-            if logicalParentId(task: task) == nil {
-                processStatusUpdate(task: task, status: .failed, taskException: TaskException(type: .resume, description: "Task was paused but cannot resume"))
-            }
-            return false
-        }
-        
-        if processResumeData(task: task, resumeData: resumeData) {
-            processStatusUpdate(task: task, status: .paused)
-            os_log("Paused task with taskId %@", log: log, type: .info, taskId)
-            // update 'paused' notification if needed
-            let notificationConfigJsonString = BDPlugin.propertyLock.withLock {
-                BDPlugin.notificationConfigJsonStrings[taskId]
-            }
-            if let notificationConfigJsonString = notificationConfigJsonString,
-               let notificationConfig = notificationConfigFrom(jsonString: notificationConfigJsonString)
-            {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                    updateNotification(task: task, notificationType: .paused, notificationConfig: notificationConfig)
-                }
-            }
-            BDPlugin.propertyLock.withLock({
-                _ = BDPlugin.progressInfo.removeValue(forKey: taskId) // ensure .running update on resume
-                BDPlugin.initialResponseDataProcessed.remove(taskId)
-            })
-            return true
-        } else {
-            os_log("Could not post resume data for taskId %@: task paused but cannot be resumed", log: log, type: .info, taskId)
-            processStatusUpdate(task: task, status: .failed, taskException: TaskException(type: .resume, description: "Task was paused but cannot resume"))
-            return false
-        }
+        return await TaskCoordinator.shared.pause(taskId: taskId)
     }
-    
-
     
     /// Update the notification for this task
     /// Args are:
@@ -1383,14 +519,16 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             return
         }
         if (taskStatusOrdinal == nil) {
+            _ = TaskStore.shared.deleteTask(taskId: task.taskId)
+            TaskCoordinator.shared.deleteResumeDataSync(taskId: task.taskId)
             NativeStore.shared.deletePausedTask(taskId: task.taskId)
-            NativeStore.shared.deleteResumeData(taskId: task.taskId)
             UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [task.taskId])
         } else {
             let status = TaskStatus(rawValue: taskStatusOrdinal!)!
             if isFinalState(status: status) {
+                _ = TaskStore.shared.deleteTask(taskId: task.taskId)
+                TaskCoordinator.shared.deleteResumeDataSync(taskId: task.taskId)
                 NativeStore.shared.deletePausedTask(taskId: task.taskId)
-                NativeStore.shared.deleteResumeData(taskId: task.taskId)
             }
             let notificationType = notificationTypeForTaskStatus(status: status)
             updateNotification(task: task, notificationType: notificationType, notificationConfig: notificationConfig)
@@ -1407,20 +545,21 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     /// Returns a JSON String of a map of status updates, keyed by taskId, that has been stored
     /// locally because they could not be delivered to the Dart side.
     /// Local storage of this map is then cleared
-    private func methodPopStatusUpdates(result: @escaping FlutterResult) {
-        popLocalStorage(namespace: .statusUpdates, result: result)
+    private func methodPopStatusUpdates(result: @escaping FlutterResult) async {
+        await popUndeliveredEvents(eventType: TaskStoreConstants.eventTypeStatus, result: result)
     }
     
     /// Returns a JSON String of a map of progress updates, keyed by taskId, that has been stored
     /// locally because they could not be delivered to the Dart side.
     /// Local storage of this map is then cleared
-    private func methodPopProgressUpdates(result: @escaping FlutterResult) {
-        popLocalStorage(namespace: .progressUpdates, result: result)
+    private func methodPopProgressUpdates(result: @escaping FlutterResult) async {
+        await popUndeliveredEvents(eventType: TaskStoreConstants.eventTypeProgress, result: result)
     }
     
-    /// Pops and returns locally stored map for [namespace] as a JSON String, via the FlutterResult
-    private func popLocalStorage(namespace: NativeStoreNamespace, result: @escaping FlutterResult) {
-        let map = NativeStore.shared.popAll(namespace: namespace)
+    /// Flushes `EventOutbox`, then pops and returns locally stored map for [eventType] as a JSON String.
+    private func popUndeliveredEvents(eventType: String, result: @escaping FlutterResult) async {
+        await EventOutbox.shared.flush()
+        let map = TaskStore.shared.popAllUndeliveredEvents(eventType: eventType)
         guard !map.isEmpty,
               let jsonData = try? JSONSerialization.data(withJSONObject: map),
               let jsonString = String(data: jsonData, encoding: .utf8)
@@ -1622,33 +761,13 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     /// Configure the HoldingQueue (and create if necessary)
     private func methodConfigHoldingQueue(call: FlutterMethodCall, result: @escaping FlutterResult) async {
         let args = call.arguments as! [Any]
-        let defaults = UserDefaults.standard
-        if args.isEmpty { // deactivate the holding queue and flush held items
-            _ = BDPlugin.currentHoldingQueue()
-            defaults.set(false, forKey: BDPlugin.keyConfigHoldingQueueActive)
-            defaults.removeObject(forKey: BDPlugin.keyConfigHoldingQueueMaxConcurrent)
-            defaults.removeObject(forKey: BDPlugin.keyConfigHoldingQueueMaxConcurrentByHost)
-            defaults.removeObject(forKey: BDPlugin.keyConfigHoldingQueueMaxConcurrentByGroup)
-            let oldQueue = BDPlugin.propertyLock.withLock {
-                let q = BDPlugin.holdingQueue
-                BDPlugin.holdingQueue = nil
-                return q
-            }
-            await oldQueue?.shutdownAndDrain()
+        if args.isEmpty {
+            await TaskCoordinator.shared.disableHoldingQueue()
         } else {
             let maxConcurrent = args[0] as! Int
             let maxConcurrentByHost = args[1] as! Int
             let maxConcurrentByGroup = args[2] as! Int
-            defaults.set(true, forKey: BDPlugin.keyConfigHoldingQueueActive)
-            defaults.set(maxConcurrent, forKey: BDPlugin.keyConfigHoldingQueueMaxConcurrent)
-            defaults.set(maxConcurrentByHost, forKey: BDPlugin.keyConfigHoldingQueueMaxConcurrentByHost)
-            defaults.set(maxConcurrentByGroup, forKey: BDPlugin.keyConfigHoldingQueueMaxConcurrentByGroup)
-            let hq = BDPlugin.propertyLock.withLock {
-                let q = BDPlugin.holdingQueue ?? HoldingQueue()
-                BDPlugin.holdingQueue = q
-                return q
-            }
-            await hq.configure(
+            await TaskCoordinator.shared.configureHoldingQueue(
                 maxConcurrent: maxConcurrent,
                 maxConcurrentByHost: maxConcurrentByHost,
                 maxConcurrentByGroup: maxConcurrentByGroup
@@ -1805,68 +924,46 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 }
                 
             case "cancel_action":
-                if isLogicalTask(task: task) {
-                    _ = await LogicalTaskManager.shared.cancel(taskId: task.taskId)
-                    break
-                }
-                let urlSessionTaskToCancel = await UrlSessionDelegate.getAllUrlSessionTasks().first(where: {
-                    guard let taskInUrlSessionTask = getTaskFrom(urlSessionTask: $0) else { return false }
-                    return taskInUrlSessionTask.taskId == task.taskId
-                })
-                urlSessionTaskToCancel?.cancel()
-                ParallelDownloader.getDownload(for: task.taskId)?.cancelTask()
+                _ = await TaskCoordinator.shared.cancel(taskIds: [task.taskId])
                 
             case "cancel_inactive_action":
                 if isLogicalTask(task: task) {
-                    _ = await LogicalTaskManager.shared.cancel(taskId: task.taskId)
+                    _ = await TaskCoordinator.shared.cancel(taskIds: [task.taskId])
                     break
                 }
+                _ = TaskStore.shared.deleteTask(taskId: task.taskId)
+                TaskCoordinator.shared.deleteResumeDataSync(taskId: task.taskId)
+                NativeStore.shared.deletePausedTask(taskId: task.taskId)
                 processStatusUpdate(task: task, status: .canceled)
                 
             case "resume_action":
+                let notificationConfigString = userInfo["notificationConfig"] as? String
                 if isLogicalTask(task: task) {
-                    _ = await LogicalTaskManager.shared.resume(
+                    _ = await TaskCoordinator.shared.resume(
+                        task: task,
                         taskJsonString: taskAsJsonString,
-                        notificationConfigJsonString: userInfo["notificationConfig"] as? String
+                        notificationConfigJsonString: notificationConfigString
                     )
                     break
                 }
-                UrlSessionDelegate.createUrlSession()
-                let hasActiveSessionTask = await UrlSessionDelegate.getUrlSessionTaskWithId(taskId: task.taskId) != nil
-                let isHeldInQueue = await BDPlugin.currentHoldingQueue()?.isEnqueued(task.taskId) ?? false
-                let isAlreadyActive = hasActiveSessionTask
-                    || ParallelDownloader.getDownload(for: task.taskId) != nil
-                    || isHeldInQueue
-                if isAlreadyActive {
+                if await TaskCoordinator.shared.isTaskKnownOrActive(taskId: task.taskId) {
                     os_log("TaskId %@ is already active; ignoring duplicate resume", log: log, type: .info, task.taskId)
                     break
                 }
-                let resumeDataAsBase64String = NativeStore.shared.getResumeData(taskId: task.taskId)?.data ?? ""
+                let resumeDataAsBase64String = TaskCoordinator.shared.getResumeData(taskId: task.taskId)?.data ?? ""
                 if resumeDataAsBase64String.isEmpty {
                     os_log("Resume data for taskId %@ no longer available: restarting", log: log, type: .info, task.taskId)
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                     _Concurrency.Task {
-                        let notificationConfigString = userInfo["notificationConfig"] as? String
-                        if let hq = BDPlugin.currentHoldingQueue() {
-                            BDPlugin.clearTaskCanResume(taskId: task.taskId, completeWaitersWith: false)
-                            NativeStore.shared.deletePausedTask(taskId: task.taskId)
-                            NativeStore.shared.deleteResumeData(taskId: task.taskId)
-                            await hq.add(
-                                item: EnqueueItem(
-                                    task: task,
-                                    notificationConfigJsonString: notificationConfigString,
-                                    resumeDataAsBase64String: resumeDataAsBase64String
-                                ),
-                                beforeAdvance: {
-                                    processStatusUpdate(task: task, status: .enqueued)
-                                }
-                            )
-                        } else if await BDPlugin.instance.doEnqueue(
+                        let ok = await TaskCoordinator.shared.enqueue(
                             taskJsonString: taskAsJsonString,
+                            decodedTask: task,
                             notificationConfigJsonString: notificationConfigString,
-                            resumeDataAsBase64String: resumeDataAsBase64String
-                        ) == false {
+                            resumeDataAsBase64String: resumeDataAsBase64String,
+                            isResume: true
+                        )
+                        if !ok {
                             os_log("Could not enqueue taskId %@ to resume", log: log, type: .info, task.taskId)
                         }
                     }

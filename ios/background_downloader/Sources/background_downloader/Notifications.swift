@@ -367,20 +367,19 @@ func registerEnqueue(task: Task, notificationConfigJsonString: String?, success:
 ///
 /// Which button(s) depends on the [notificationType]. Action buttons are defined when defining the notification categories
 func addNotificationActions(task: Task, notificationType: NotificationType, content: UNMutableNotificationContent, notificationConfig: NotificationConfig) {
-    BDPlugin.propertyLock.withLock( {
-        switch notificationType {
-        case .running:
-            content.categoryIdentifier = BDPlugin.taskIdsThatCanResume.contains(task.taskId) && notificationConfig.paused != nil ? NotificationCategory.runningWithPause.rawValue : NotificationCategory.runningWithoutPause.rawValue
-        case .paused:
-            content.categoryIdentifier = NotificationCategory.paused.rawValue
-        case .complete:
-            content.categoryIdentifier = NotificationCategory.complete.rawValue
-        case .error:
-            content.categoryIdentifier = NotificationCategory.error.rawValue
-        case .canceled:
-            content.categoryIdentifier = NotificationCategory.canceled.rawValue
-        }
-    })
+    switch notificationType {
+    case .running:
+        let canResume = ActiveTransferRegistry.shared.getCanResume(taskId: task.taskId) == true
+        content.categoryIdentifier = canResume && notificationConfig.paused != nil ? NotificationCategory.runningWithPause.rawValue : NotificationCategory.runningWithoutPause.rawValue
+    case .paused:
+        content.categoryIdentifier = NotificationCategory.paused.rawValue
+    case .complete:
+        content.categoryIdentifier = NotificationCategory.complete.rawValue
+    case .error:
+        content.categoryIdentifier = NotificationCategory.error.rawValue
+    case .canceled:
+        content.categoryIdentifier = NotificationCategory.canceled.rawValue
+    }
 }
 
 /// Returns the notificationType related to this [status]

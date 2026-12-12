@@ -37,78 +37,7 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
     
     /// Called before the task starts, and may continue, cancel or modify the original request, based on native callbacks in the [TaskOptions] of the task
     public func urlSession(_ session: URLSession, task: URLSessionTask, willBeginDelayedRequest request: URLRequest) async -> (URLSession.DelayedRequestDisposition, URLRequest?) {
-        if NativeScheduled.logicalSentinelTaskId(from: task.taskDescription) != nil {
-            await NativeScheduled.handleLogicalSentinelWake(urlSessionTask: task)
-            return (.cancel, nil)
-        }
-        guard let bgdTask = getTaskFrom(urlSessionTask: task)
-        else {
-            return (.continueLoading, nil)
-        }
-        if !(await NativeRetry.handleDelayedTaskStart(urlSessionTask: task, task: bgdTask)) {
-            return (.cancel, nil)
-        }
-        if !(await NativeScheduled.handleDelayedTaskStart(urlSessionTask: task, task: bgdTask)) {
-            return (.cancel, nil)
-        }
-        let expectedAllowsCellular = !taskRequiresWiFi(task: bgdTask)
-        let wifiChanged = request.allowsCellularAccess != expectedAllowsCellular
-        // check & process beforeTaskStartCallback and cancel the task if returned value is not nil
-        if bgdTask.options?.hasBeforeStartCallback() == true {
-            if let statusUpdate = await invokeBeforeTaskStartCallback(task: bgdTask) {
-                os_log("TaskId %@ interrupted by beforeTaskStart callback", log: log, type: .info, bgdTask.taskId)
-                BDPlugin.propertyLock.withLock( {
-                    BDPlugin.taskIdsProgrammaticallyCanceledBeforeStart.insert(bgdTask.taskId)
-                })
-                processStatusUpdate(task: bgdTask,
-                                    status: statusUpdate.taskStatus,
-                                    taskException: statusUpdate.exception,
-                                    responseBody: statusUpdate.responseBody,
-                                    responseHeaders: statusUpdate.responseHeaders,
-                                    responseStatusCode: statusUpdate.responseStatusCode)
-                return (.cancel, nil)
-            }
-        }
-        // check & process onStartCallback and Auth options
-        guard bgdTask.options?.hasOnStartCallback() == true || bgdTask.options?.auth != nil
-        else {
-            if wifiChanged {
-                var updatedRequest = request
-                updatedRequest.allowsCellularAccess = expectedAllowsCellular
-                return (.useNewRequest, updatedRequest)
-            }
-            return (.continueLoading, nil)
-        }
-        let (newTask, taskWasModified) = await getModifiedTask(task: bgdTask) // processes both onStart and onAuth
-        if !taskWasModified {
-            return (.continueLoading, nil)
-        }
-        storeModifiedTask(task: newTask)
-        // modify the request, copying the unmodified data from the original request
-        guard let url = validateUrl(newTask)
-        else {
-            os_log("Invalid url in modified task", log: log, type: .info)
-            return (.continueLoading, nil)
-        }
-        var newRequest = URLRequest(url: url)
-        // Copy system/upload headers that were not originally in bgdTask.headers,
-        // then apply all headers from newTask.headers (allowing updates and removals)
-        let originalTaskHeaderKeys = Set(bgdTask.headers.keys.map { $0.lowercased() })
-        if let existingHeaders = request.allHTTPHeaderFields {
-            for (key, value) in existingHeaders where !originalTaskHeaderKeys.contains(key.lowercased()) {
-                newRequest.setValue(value, forHTTPHeaderField: key)
-            }
-        }
-        for (key, value) in newTask.headers {
-            if !isUploadTask(task: newTask) ||
-                (key.lowercased() != "range" && key.lowercased() != "content-disposition") {
-                newRequest.setValue(value, forHTTPHeaderField: key)
-            }
-        }
-        newRequest.httpMethod = request.httpMethod
-        newRequest.httpBody = request.httpBody
-        newRequest.allowsCellularAccess = !taskRequiresWiFi(task: newTask)
-        return (URLSession.DelayedRequestDisposition.useNewRequest, newRequest)
+        return await TaskCoordinator.shared.onWillBeginDelayedRequest(urlSessionTask: task, request: request)
     }
 
     /// Intercepts HTTP redirects to block non-HTTP(S) schemes, refuse HTTPS -> HTTP downgrades,
@@ -158,176 +87,161 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         task: URLSessionTask,
         didCompleteWithError error: Error?
     ) {
-        if NativeScheduled.logicalSentinelTaskId(from: task.taskDescription) != nil {
-            NativeScheduled.handleLogicalSentinelCompleted(urlSessionTask: task, error: error)
-            return
-        }
-        guard let bgdTask = getTaskFrom(urlSessionTask: task) else { // refers to "our" task, not a URLSessionTask
-            os_log("Could not find task related to urlSessionTask %d", log: log, type: .error, task.taskIdentifier)
-            return
-        }
-        let multipartUploader = BDPlugin.propertyLock.withLock {
-            BDPlugin.uploaderForUrlSessionTaskIdentifier.removeValue(forKey: task.taskIdentifier)
-        }
-        if let uploader = multipartUploader {
+        if let uploader = ActiveTransferRegistry.shared.takeUploader(forSessionTaskId: task.taskIdentifier) {
             try? FileManager.default.removeItem(at: uploader.outputFileUrl())
         }
-        if BDPlugin.propertyLock.withLock({
-            BDPlugin.suppressedUrlSessionTaskIdentifiers.remove(task.taskIdentifier) != nil
-        }) {
+        ActiveTransferRegistry.shared.notifySessionTaskCompleted(taskIdentifier: task.taskIdentifier)
+
+        guard let resolved = TaskDescriptionCodec.resolve(urlSessionTask: task) else {
             return
         }
-        BDPlugin.removeTempUploadFile(taskId: bgdTask.taskId)
-        if let hq = BDPlugin.currentHoldingQueue() {
-            _Concurrency.Task {
-                await hq.taskFinished(bgdTask)
-            }
-        }
-        if BDPlugin.propertyLock.withLock({
-            BDPlugin.taskIdsProgrammaticallyCanceledBeforeStart.remove(bgdTask.taskId) != nil
-        }) {
-            // task was canceled before start and the
-            // status update already generated, so clean up remaining per-task state and return
-            BDPlugin.propertyLock.withLock {
-                BDPlugin.initialResponseDataProcessed.remove(bgdTask.taskId)
-                BDPlugin.responseBodyData.removeValue(forKey: bgdTask.taskId)
-                BDPlugin.remainingBytesToDownload.removeValue(forKey: bgdTask.taskId)
-                BDPlugin.tasksWithModifications.removeValue(forKey: bgdTask.taskId)
-            }
-            return
-        }
-        let responseStatusCode = (task.response as? HTTPURLResponse)?.statusCode ?? 0
-        let responseStatusDescription = HTTPURLResponse.localizedString(forStatusCode: responseStatusCode)
-        let responseHeaders = (task.response as? HTTPURLResponse)?.allHeaderFields
-        let notificationConfig = getNotificationConfigFrom(urlSessionTask: task)
-        let responseBody = getResponseBody(taskId: bgdTask.taskId)
-        let taskWasProgramaticallyCanceledAfterStart = BDPlugin.propertyLock.withLock( {
-            BDPlugin.taskIdsProgrammaticallyCanceledAfterStart.remove(bgdTask.taskId) != nil
-        })
-        guard error == nil else {
-            var notificationType = taskWasProgramaticallyCanceledAfterStart ? nil : NotificationType.error
-            // handle the error if this task wasn't programatically cancelled (in which
-            // case the error has been handled already)
-            if !taskWasProgramaticallyCanceledAfterStart {
-                NativeRetry.consumeFallbackIfNeeded(task: bgdTask)
-                NativeScheduled.consumeFallbackIfNeeded(task: bgdTask)
-                // check if we have resume data, and if so, process it
-                let userInfo = (error! as NSError).userInfo
-                let resumeData = userInfo[NSURLSessionDownloadTaskResumeData] as? Data
-                let errorCode = (error! as NSError).code
-                let durableBytes = NativeRetry.extractResumeBytes(from: resumeData)
-                    ?? BDPlugin.propertyLock.withLock { BDPlugin.progressInfo[bgdTask.taskId]?.lastTotalBytesDone }
-                    ?? 0
-                let willRetry = errorCode != NSURLErrorCancelled &&
-                    NativeRetry.willRetryAfterFailure(task: bgdTask, durableBytes: durableBytes)
-                let canResume = resumeData != nil && !willRetry && processResumeData(task: bgdTask, resumeData: resumeData!)
-                let retryResumeBase64 = willRetry ? (resumeData?.base64EncodedString() ?? "") : ""
-                // check different error codes
-                if errorCode == NSURLErrorTimedOut {
-                    os_log("Task with id %@ timed out", log: log, type: .info, bgdTask.taskId)
-                    processStatusUpdate(task: bgdTask, status: .failed, taskException: TaskException(type: .connection, httpResponseCode: -1, description: error!.localizedDescription), retryResumeDataBase64: retryResumeBase64)
-                    // replace the 'running' notification, unless the task will be retried
-                    notificationType = willRetry ? nil : .error
+        let bgdTask = resolved.task
+        let gen = resolved.generation
+
+        if resolved.isSentinel {
+            if let error {
+                let nsError = error as NSError
+                if nsError.code == NSURLErrorCancelled {
+                    return
                 }
-                else if errorCode == NSURLErrorCancelled {
-                    // cancelled with resumedata implies 'pause'
-                    if canResume {
-                        os_log("Paused task with id %@", log: log, type: .info, bgdTask.taskId)
-                        processStatusUpdate(task: bgdTask, status: .paused)
-                        if isDownloadTask(task: bgdTask) {
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                                updateNotification(task: bgdTask, notificationType: .paused, notificationConfig: notificationConfig)
-                            }
-                        }
-                        BDPlugin.propertyLock.withLock({
-                            _ = BDPlugin.progressInfo.removeValue(forKey: bgdTask.taskId) // ensure .running update on resume
-                            BDPlugin.initialResponseDataProcessed.remove(bgdTask.taskId)
-                        })
-                        return
-                    }
-                    // cancelled without resumedata implies 'cancel'
-                    let isReEnqueuing = BDPlugin.propertyLock.withLock {
-                        BDPlugin.tasksToReEnqueue.contains(bgdTask)
-                    }
+                let exceptionType: ExceptionType = nsError.code == NSURLErrorTimedOut ? .connection : .general
+                TaskCoordinator.shared.completeTransferSync(
+                    task: bgdTask,
+                    generation: gen,
+                    status: .failed,
+                    taskException: TaskException(
+                        type: exceptionType,
+                        httpResponseCode: -1,
+                        description: error.localizedDescription
+                    ),
+                    notificationConfigJson: resolved.notificationConfigJson,
+                    suppressRetry: true
+                )
+            }
+            return
+        }
+
+        if let error {
+            TaskCoordinator.shared.handleTransferStartedSync(resolved: resolved, emitRunningEvents: false)
+            let nsError = error as NSError
+            let resumeData = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
+            let errorCode = nsError.code
+
+            if errorCode == NSURLErrorCancelled {
+                if let resumeData {
+                    os_log("Paused task with id %@", log: log, type: .info, bgdTask.taskId)
+                    TaskCoordinator.shared.completeTransferSync(
+                        task: bgdTask,
+                        generation: gen,
+                        status: .paused,
+                        notificationConfigJson: resolved.notificationConfigJson,
+                        resumeData: resumeData,
+                        suppressRetry: true
+                    )
+                } else {
                     os_log("Canceled task with id %@", log: log, type: .info, bgdTask.taskId)
-                    processStatusUpdate(task: bgdTask, status: .canceled)
-                    notificationType = isReEnqueuing ? nil : .canceled
+                    TaskCoordinator.shared.completeTransferSync(
+                        task: bgdTask,
+                        generation: gen,
+                        status: .canceled,
+                        notificationConfigJson: resolved.notificationConfigJson,
+                        suppressRetry: true
+                    )
                 }
-                else {
-                    os_log("Error for taskId %@: %@", log: log, type: .error, bgdTask.taskId, error!.localizedDescription)
-                    processStatusUpdate(task: bgdTask, status: .failed, taskException: TaskException(type: .general, httpResponseCode: -1, description: error!.localizedDescription), retryResumeDataBase64: retryResumeBase64)
-                    // replace the 'running' notification, unless the task will be retried
-                    notificationType = bgdTask.retriesRemaining > 0 ? nil : .error
-                }
+                return
             }
-            if (isDownloadTask(task: bgdTask) || isUploadTask(task: bgdTask)) && notificationType != nil {
-                updateNotification(task: bgdTask, notificationType: notificationType!, notificationConfig: notificationConfig)
+
+            if errorCode == NSURLErrorTimedOut {
+                os_log("Task with id %@ timed out", log: log, type: .info, bgdTask.taskId)
+                TaskCoordinator.shared.completeTransferSync(
+                    task: bgdTask,
+                    generation: gen,
+                    status: .failed,
+                    taskException: TaskException(type: .connection, httpResponseCode: -1, description: error.localizedDescription),
+                    notificationConfigJson: resolved.notificationConfigJson,
+                    resumeData: resumeData
+                )
+            } else {
+                os_log("Error for taskId %@: %@", log: log, type: .error, bgdTask.taskId, error.localizedDescription)
+                TaskCoordinator.shared.completeTransferSync(
+                    task: bgdTask,
+                    generation: gen,
+                    status: .failed,
+                    taskException: TaskException(type: .general, httpResponseCode: -1, description: error.localizedDescription),
+                    notificationConfigJson: resolved.notificationConfigJson,
+                    resumeData: resumeData
+                )
             }
             return
         }
-        // there was no error
+
         os_log("Finished task with id %@", log: log, type: .info, bgdTask.taskId)
-        // if this is an upload task, send final TaskStatus (based on HTTP status code).
-        // for download tasks, this is done in urlSession(downloadTask:, didFinishDownloadingTo:)
         if isUploadTask(task: bgdTask) {
-            let taskException = TaskException(type: .httpResponse, httpResponseCode: responseStatusCode, description: responseStatusDescription)
-            let finalStatus = (200...206).contains(responseStatusCode)
-            ? TaskStatus.complete
-            : responseStatusCode == 404
-            ? TaskStatus.notFound
-            : TaskStatus.failed
-            if finalStatus != .failed || bgdTask.retriesRemaining == 0 {
-                let notificationType = finalStatus == .complete ? NotificationType.complete : NotificationType.error
-                updateNotification(task: bgdTask, notificationType: notificationType, notificationConfig: notificationConfig)
-            }
-            processStatusUpdate(task: bgdTask, status: finalStatus, taskException: taskException, responseBody: responseBody, responseHeaders: responseHeaders, responseStatusCode: responseStatusCode)
+            TaskCoordinator.shared.handleTransferStartedSync(resolved: resolved, emitRunningEvents: false)
+            let responseStatusCode = (task.response as? HTTPURLResponse)?.statusCode ?? 0
+            let responseStatusDescription = HTTPURLResponse.localizedString(forStatusCode: responseStatusCode)
+            let responseHeaders = (task.response as? HTTPURLResponse)?.allHeaderFields
+            let responseBody = ActiveTransferRegistry.shared.takeResponseBodyString(
+                taskId: bgdTask.taskId,
+                generation: gen
+            )
+            let (mimeType, charSet) = ActiveTransferRegistry.shared.takeMimeAndCharSet(
+                taskId: bgdTask.taskId,
+                generation: gen
+            )
+            let taskException = TaskException(
+                type: .httpResponse,
+                httpResponseCode: responseStatusCode,
+                description: responseStatusDescription
+            )
+            let finalStatus: TaskStatus = (200...206).contains(responseStatusCode)
+                ? .complete
+                : responseStatusCode == 404
+                ? .notFound
+                : .failed
+            TaskCoordinator.shared.completeTransferSync(
+                task: bgdTask,
+                generation: gen,
+                status: finalStatus,
+                taskException: taskException,
+                responseBody: responseBody,
+                responseHeaders: responseHeaders,
+                responseStatusCode: responseStatusCode,
+                mimeType: mimeType,
+                charSet: charSet,
+                notificationConfigJson: resolved.notificationConfigJson
+            )
         }
     }
     
     //MARK: URLSessionDownloadTaskDelegate
-    
-    
     
     /// Process taskdelegate progress update for download task
     ///
     /// If the task requires progress updates, provides these at a reasonable interval
     /// If this is the first update for this file, also emits a 'running' status update
     public func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-        // task is var because the filename can be changed on the first 'didWriteData' call
-        guard var task = getTaskFrom(urlSessionTask: downloadTask) else { return }
-        let progressInfo = BDPlugin.propertyLock.withLock({
-            BDPlugin.progressInfo[task.taskId]
-        })
-        if progressInfo == nil {
-            NativeRetry.consumeFallbackIfNeeded(task: task)
-            NativeScheduled.consumeFallbackIfNeeded(task: task)
-            // first 'didWriteData' call, so send 'running' status update and show notification
-            os_log("Starting/resuming taskId %@", log: log, type: .info, task.taskId)
-            processStatusUpdate(task: task, status: TaskStatus.running)
-            processProgressUpdate(task: task, progress: 0.0)
-            BDPlugin.propertyLock.withLock({
-                BDPlugin.progressInfo[task.taskId] = (lastProgressUpdateTime: 0, lastProgressValue: 0.0, lastTotalBytesDone: 0, lastNetworkSpeed: -1.0)
-            })
-            let notificationConfig = getNotificationConfigFrom(urlSessionTask: downloadTask)
-            if (notificationConfig != nil) {
-                updateNotification(task: task, notificationType: .running, notificationConfig: notificationConfig)
-            }
+        guard let resolved = TaskDescriptionCodec.resolve(urlSessionTask: downloadTask) else { return }
+        var task = resolved.task
+        let gen = resolved.generation
+        TaskCoordinator.shared.handleTransferStartedSync(resolved: resolved, emitRunningEvents: true)
+
+        let initialProcessed = ActiveTransferRegistry.shared.readState(taskId: task.taskId, generation: gen) {
+            $0?.initialResponseDataProcessed == true
         }
-        if !BDPlugin.propertyLock.withLock({ BDPlugin.initialResponseDataProcessed.contains(task.taskId) }) {
-            // response can be nil in cases when progressInfo is nil due to app resuming in foreground
+        if !initialProcessed {
             if let response = downloadTask.response as? HTTPURLResponse {
-                BDPlugin.propertyLock.withLock( {
-                    BDPlugin.initialResponseDataProcessed.insert(task.taskId)
-                })
-                // get suggested filename if needed
+                ActiveTransferRegistry.shared.withState(taskId: task.taskId, generation: gen) { state in
+                    state.initialResponseDataProcessed = true
+                }
                 let (filename, uri) = isUriTask(task: task)
                     ? unpack(packedString: task.filename)
                     : (filename: task.filename, uri: nil)
                 if filename == "?" {
-                    if (uri == nil) {
+                    if uri == nil {
                         let newTask = taskWithSuggestedFilenameFromResponseHeaders(task: task, responseHeaders: response.allHeaderFields)
                         if newTask.filename != task.filename {
-                            storeModifiedTask(task: newTask)
+                            TaskCoordinator.shared.updateModifiedTaskSync(newTask, generation: gen)
                             task = newTask
                         }
                     } else {
@@ -335,63 +249,47 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
                         let safeSuggested = suggestedFilename.isEmpty ? String(UInt32.random(in: 1...UInt32.max)) : suggestedFilename
                         let packed = pack(filename: safeSuggested, uri: uri!)
                         let newTask = task.copyWith(filename: packed)
-                        storeModifiedTask(task: newTask)
+                        TaskCoordinator.shared.updateModifiedTaskSync(newTask, generation: gen)
                         task = newTask
                     }
                 }
-                extractContentType(responseHeaders: response.allHeaderFields, task: task)
-                // obtain content length override, if needed and available
+                extractContentType(responseHeaders: response.allHeaderFields, task: task, generation: gen)
                 var resolvedContentLength = totalBytesExpectedToWrite
                 if resolvedContentLength == -1 {
                     let contentLength = getContentLength(responseHeaders: response.allHeaderFields, task: task)
                     if contentLength != -1 {
                         resolvedContentLength = contentLength
-                        BDPlugin.propertyLock.withLock({
-                            BDPlugin.tasksWithContentLengthOverride[task.taskId] = contentLength
-                        })
+                        ActiveTransferRegistry.shared.withState(taskId: task.taskId, generation: gen) { state in
+                            state.contentLengthOverride = contentLength
+                        }
                     }
                 }
-                // Check if there is enough space
                 if insufficientSpace(contentLength: resolvedContentLength) {
-                    let notProgrammaticallyCancelled = BDPlugin.propertyLock.withLock({
-                        !BDPlugin.taskIdsProgrammaticallyCanceledAfterStart.contains(task.taskId)
-                    })
-                    if notProgrammaticallyCancelled {
-                        os_log("Error for taskId %@: Insufficient space to store the file to be downloaded", log: log, type: .error, task.taskId)
-                        processStatusUpdate(task: task, status: .failed, taskException: TaskException(type: .fileSystem, httpResponseCode: -1, description: "Insufficient space to store the file to be downloaded for taskId \(task.taskId)"))
-                        BDPlugin.propertyLock.withLock({
-                            _ = BDPlugin.taskIdsProgrammaticallyCanceledAfterStart.insert(task.taskId)
-                        })
-                        downloadTask.cancel()
-                    }
+                    TaskCoordinator.shared.handleInsufficientSpaceSync(
+                        task: task,
+                        generation: gen,
+                        notificationConfigJson: resolved.notificationConfigJson,
+                        downloadTask: downloadTask
+                    )
                     return
                 }
-                // check if the task is resumable
                 if task.allowPause {
-                    // header lookup must be case-insensitive, and a partial
-                    // response also implies the server accepts ranges
-                    let httpResponse = downloadTask.response as? HTTPURLResponse
-                    let acceptRangesHeader = httpResponse?.value(forHTTPHeaderField: "Accept-Ranges")
-                    let taskCanResume = acceptRangesHeader == "bytes" || httpResponse?.statusCode == 206
+                    let acceptRangesHeader = response.value(forHTTPHeaderField: "Accept-Ranges")
+                    let taskCanResume = acceptRangesHeader?.lowercased() == "bytes" || response.statusCode == 206
                     processCanResume(task: task, taskCanResume: taskCanResume)
-                    if taskCanResume {
-                        BDPlugin.propertyLock.withLock({
-                            _ = BDPlugin.taskIdsThatCanResume.insert(task.taskId)
-                        })
-                    }
                 }
             }
         }
-        let contentLength = BDPlugin.propertyLock.withLock({
-            let l = totalBytesExpectedToWrite != -1 ? totalBytesExpectedToWrite : BDPlugin.tasksWithContentLengthOverride[task.taskId] ?? -1
+        let contentLength: Int64 = ActiveTransferRegistry.shared.withState(taskId: task.taskId, generation: gen) { state in
+            let l = totalBytesExpectedToWrite != -1 ? totalBytesExpectedToWrite : (state.contentLengthOverride ?? -1)
             if l > 0 {
-                BDPlugin.remainingBytesToDownload[task.taskId] = max(0, l - totalBytesWritten)
+                state.remainingBytesToDownload = max(0, l - totalBytesWritten)
             } else {
-                BDPlugin.remainingBytesToDownload.removeValue(forKey: task.taskId)
+                state.remainingBytesToDownload = nil
             }
             return l
-        })
-        updateProgress(task: task, totalBytesExpected: contentLength, totalBytesDone: totalBytesWritten)
+        }
+        updateProgress(task: task, generation: gen, totalBytesExpected: contentLength, totalBytesDone: totalBytesWritten)
     }
     
     /// Process taskdelegate progress update for upload task
@@ -399,74 +297,71 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
     /// If the task requires progress updates, provide these at a reasonable interval
     /// If this is the first update for this file, also emit a 'running' status update
     public func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData: Int64, totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
-        let urlSessionTask = task
-        guard let task = getTaskFrom(urlSessionTask: task) else {return}
-        let taskId = task.taskId
-        let progressInfo = BDPlugin.propertyLock.withLock({
-            return BDPlugin.progressInfo[taskId]
-        })
-        if progressInfo == nil {
-            NativeRetry.consumeFallbackIfNeeded(task: task)
-            NativeScheduled.consumeFallbackIfNeeded(task: task)
-            // first call to this method: send 'running' status update
-            processStatusUpdate(task: task, status: TaskStatus.running)
-            processProgressUpdate(task: task, progress: 0.0)
-            BDPlugin.propertyLock.withLock({
-                BDPlugin.progressInfo[task.taskId] = (lastProgressUpdateTime: 0, lastProgressValue: 0.0, lastTotalBytesDone: 0, lastNetworkSpeed: -1.0)
-            })
-            // notify if needed
-            let notificationConfig = getNotificationConfigFrom(urlSessionTask: urlSessionTask)
-            if (notificationConfig != nil) {
-                updateNotification(task: task, notificationType: .running, notificationConfig: notificationConfig)
-            }
-        }
-        updateProgress(task: task, totalBytesExpected: totalBytesExpectedToSend, totalBytesDone: totalBytesSent)
+        guard let resolved = TaskDescriptionCodec.resolve(urlSessionTask: task) else { return }
+        TaskCoordinator.shared.handleTransferStartedSync(resolved: resolved, emitRunningEvents: true)
+        updateProgress(
+            task: resolved.task,
+            generation: resolved.generation,
+            totalBytesExpected: totalBytesExpectedToSend,
+            totalBytesDone: totalBytesSent
+        )
     }
     
     /// Process end of downloadTask sent by the urlSession.
     ///
     /// If successful, (over)write file to final destination per Task info
+    ///
+    /// Note: iOS deletes the temporary file at `location` immediately when this method returns,
+    /// so all file moves and error body reads MUST remain synchronous inside this method.
     public func urlSession(_ session: URLSession,
                            downloadTask: URLSessionDownloadTask,
                            didFinishDownloadingTo location: URL) {
-        guard var task = getTaskFrom(urlSessionTask: downloadTask),
+        guard let resolved = TaskDescriptionCodec.resolve(urlSessionTask: downloadTask),
               let response = downloadTask.response as? HTTPURLResponse
         else {
-            os_log("Could not find task associated urlSessionTask %d, or did not get HttpResponse", log: log,  type: .info, downloadTask.taskIdentifier)
-            return}
-        NativeRetry.consumeFallbackIfNeeded(task: task)
-        NativeScheduled.consumeFallbackIfNeeded(task: task)
-        let responseHeaders = response.allHeaderFields
-        let taskId = task.taskId
-        var (mimeType, charSet) = BDPlugin.propertyLock.withLock({
-            let mimeType = BDPlugin.mimeTypes.removeValue(forKey: taskId)
-            let charSet = BDPlugin.charSets.removeValue(forKey: taskId)
-            BDPlugin.tasksWithModifications.removeValue(forKey: taskId)
-            BDPlugin.tasksWithContentLengthOverride.removeValue(forKey: taskId)
-            BDPlugin.initialResponseDataProcessed.remove(taskId)
-            return (mimeType, charSet)
-        })
-        if mimeType == nil && charSet == nil {
-            extractContentType(responseHeaders: responseHeaders, task: task)
-            (mimeType, charSet) = BDPlugin.propertyLock.withLock({
-                (BDPlugin.mimeTypes.removeValue(forKey: taskId), BDPlugin.charSets.removeValue(forKey: taskId))
-            })
-        }
-        let notificationConfig = getNotificationConfigFrom(urlSessionTask: downloadTask)
-        if response.statusCode == 404 {
-            let responseBody = readFile(url: location, maxBytes: UrlSessionDelegate.maxErrorBodyBytes)
-            processStatusUpdate(task: task, status: TaskStatus.notFound, responseBody: responseBody, responseHeaders: responseHeaders, responseStatusCode: response.statusCode)
-            updateNotification(task: task, notificationType: .error, notificationConfig: notificationConfig)
+            os_log("Could not find task associated urlSessionTask %d, or did not get HttpResponse", log: log, type: .info, downloadTask.taskIdentifier)
             return
         }
-        if !(200...206).contains(response.statusCode)   {
-            os_log("TaskId %@ returned response code %d", log: log,  type: .info, task.taskId, response.statusCode)
+        var task = resolved.task
+        let gen = resolved.generation
+        TaskCoordinator.shared.handleTransferStartedSync(resolved: resolved, emitRunningEvents: false)
+        let responseHeaders = response.allHeaderFields
+        var (mimeType, charSet) = ActiveTransferRegistry.shared.takeMimeAndCharSet(taskId: task.taskId, generation: gen)
+        if mimeType == nil && charSet == nil {
+            extractContentType(responseHeaders: responseHeaders, task: task, generation: gen)
+            (mimeType, charSet) = ActiveTransferRegistry.shared.takeMimeAndCharSet(taskId: task.taskId, generation: gen)
+        }
+        let notificationConfigJson = resolved.notificationConfigJson
+        if response.statusCode == 404 {
             let responseBody = readFile(url: location, maxBytes: UrlSessionDelegate.maxErrorBodyBytes)
-            processStatusUpdate(task: task, status: TaskStatus.failed, taskException: TaskException(type: .httpResponse, httpResponseCode: response.statusCode, description: responseBody?.isEmpty == false ? responseBody! : HTTPURLResponse.localizedString(forStatusCode: response.statusCode)))
-            if task.retriesRemaining == 0 {
-                // update notification only if no retries remaining
-                updateNotification(task: task, notificationType: .error, notificationConfig: notificationConfig)
-            }
+            TaskCoordinator.shared.completeTransferSync(
+                task: task,
+                generation: gen,
+                status: .notFound,
+                responseBody: responseBody,
+                responseHeaders: responseHeaders,
+                responseStatusCode: response.statusCode,
+                mimeType: mimeType,
+                charSet: charSet,
+                notificationConfigJson: notificationConfigJson
+            )
+            return
+        }
+        if !(200...206).contains(response.statusCode) {
+            os_log("TaskId %@ returned response code %d", log: log, type: .info, task.taskId, response.statusCode)
+            let responseBody = readFile(url: location, maxBytes: UrlSessionDelegate.maxErrorBodyBytes)
+            let exception = TaskException(
+                type: .httpResponse,
+                httpResponseCode: response.statusCode,
+                description: responseBody?.isEmpty == false ? responseBody! : HTTPURLResponse.localizedString(forStatusCode: response.statusCode)
+            )
+            TaskCoordinator.shared.completeTransferSync(
+                task: task,
+                generation: gen,
+                status: .failed,
+                taskException: exception,
+                notificationConfigJson: notificationConfigJson
+            )
             return
         }
         do {
@@ -474,18 +369,18 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
             var taskException: TaskException? = nil
             var responseBody: String? = nil
             defer {
-                processStatusUpdate(task: task,
-                                    status: finalStatus,
-                                    taskException: taskException,
-                                    responseBody: responseBody,
-                                    responseHeaders: responseHeaders,
-                                    responseStatusCode: response.statusCode,
-                                    mimeType: mimeType,
-                                    charSet: charSet)
-                if finalStatus != TaskStatus.failed || task.retriesRemaining == 0 {
-                    // update notification only if not failed, or no retries remaining
-                    updateNotification(task: task, notificationType: notificationTypeForTaskStatus(status: finalStatus), notificationConfig: notificationConfig)
-                }
+                TaskCoordinator.shared.completeTransferSync(
+                    task: task,
+                    generation: gen,
+                    status: finalStatus,
+                    taskException: taskException,
+                    responseBody: responseBody,
+                    responseHeaders: responseHeaders,
+                    responseStatusCode: response.statusCode,
+                    mimeType: mimeType,
+                    charSet: charSet,
+                    notificationConfigJson: notificationConfigJson
+                )
             }
             if (isDownloadTask(task: task)) {
                 // Determine directoryUri and fileUrl based on URI mode or filepath mode
@@ -612,26 +507,16 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         _ session: URLSession,
         dataTask: URLSessionDataTask,
         didReceive data: Data
-    )
-    {
-        guard let task = getTaskFrom(urlSessionTask: dataTask)
-        else {
-            os_log("Could not find task associated urlSessionTask %d", log: log,  type: .info, dataTask.taskIdentifier)
+    ) {
+        guard let resolved = TaskDescriptionCodec.resolve(urlSessionTask: dataTask) else {
             return
         }
-        BDPlugin.propertyLock.withLock({
-            var dataList = BDPlugin.responseBodyData[task.taskId] ?? []
-            let currentSize = dataList.reduce(0) { $0 + $1.count }
-            let remaining = UrlSessionDelegate.maxResponseBodyBytes - currentSize
-            if remaining > 0 {
-                if data.count <= remaining {
-                    dataList.append(data)
-                } else {
-                    dataList.append(data.prefix(remaining))
-                }
-                BDPlugin.responseBodyData[task.taskId] = dataList
-            }
-        })
+        ActiveTransferRegistry.shared.appendResponseBodyData(
+            taskId: resolved.task.taskId,
+            generation: resolved.generation,
+            data: data,
+            maxBytes: UrlSessionDelegate.maxResponseBodyBytes
+        )
     }
     
     //MARK: URLSessionDelegate
@@ -676,19 +561,6 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
         } catch {
             return nil
         }
-    }
-    
-    /// Get response body for upload task with this [taskId]
-    private func getResponseBody(taskId: String) -> String? {
-        guard let dataList = BDPlugin.propertyLock.withLock( { BDPlugin.responseBodyData[taskId] }),
-              !dataList.isEmpty else {
-            return nil
-        }
-        var allData = Data()
-        dataList.forEach { data in
-            allData.append(data)
-        }
-        return String(decoding: allData, as: UTF8.self)
     }
     
     //MARK: UrlSession and related Task helpers
@@ -753,10 +625,14 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
     static func getAllTasks() async -> [Task] {
         UrlSessionDelegate.createUrlSession()
         guard let urlSessionTasks = await UrlSessionDelegate.urlSession?.allTasks else { return [] }
-        let suppressedIds = BDPlugin.propertyLock.withLock { BDPlugin.suppressedUrlSessionTaskIdentifiers }
         return urlSessionTasks
-            .filter { $0.state != .canceling && !suppressedIds.contains($0.taskIdentifier) }
-            .compactMap({ getTaskFrom(urlSessionTask: $0) })
+            .filter { $0.state != .canceling }
+            .compactMap { urlTask in
+                guard let resolved = TaskDescriptionCodec.resolve(urlSessionTask: urlTask), !resolved.isSentinel else {
+                    return nil
+                }
+                return resolved.task
+            }
     }
     
     /// Return the active task with this taskId, or nil

@@ -354,4 +354,96 @@ class TaskStoreTests: XCTestCase {
         // Idempotent second call
         XCTAssertFalse(TaskStoreMigrator.migrateV1ToV2(nativeStore: nativeStore, taskStore: taskStore, nowMs: 20_000))
     }
+
+    func testFailedResumableCascadeDeletesAndStateFilteredDeletion() {
+        taskStore.upsertTask(makeRow(taskId: "dep-a", group: "g1", state: .dependent))
+        taskStore.upsertTask(makeRow(taskId: "dep-b", group: "g1", state: .dependent))
+        taskStore.upsertTask(makeRow(taskId: "run-1", group: "g1", state: .running))
+        taskStore.upsertTask(makeRow(taskId: "fail-1", group: "g1", state: .failedResumable))
+        taskStore.setDependencies(taskId: "dep-a", dependsOnIds: ["run-1"])
+        taskStore.setDependencies(taskId: "dep-b", dependsOnIds: ["run-1"])
+
+        XCTAssertEqual(taskStore.queryTasksByIds(["dep-a", "fail-1"]).map { $0.taskId }.sorted(), ["dep-a", "fail-1"])
+
+        // State-filtered deleteTasksByIds skips dep-a (not .running) and removes run-1 only
+        let deletedRun = taskStore.deleteTasksByIds(["dep-a", "run-1"], states: [.running])
+        XCTAssertEqual(deletedRun.map { $0.taskId }, ["run-1"])
+        XCTAssertTrue(taskStore.hasTask(taskId: "dep-a"))
+
+        // deleteTask cascades dependency rows
+        _ = taskStore.deleteTask(taskId: "dep-a")
+        XCTAssertTrue(taskStore.getDependencies(taskId: "dep-a").isEmpty)
+        XCTAssertEqual(taskStore.findDependentTaskIds(dependsOnId: "run-1"), ["dep-b"])
+
+        // deleteTasksByGroup cascades remaining dependency rows and removes failedResumable when requested
+        let deletedGroup = taskStore.deleteTasksByGroup("g1", states: [.dependent, .failedResumable], includeChildren: true)
+        XCTAssertEqual(Set(deletedGroup.map { $0.taskId }), Set(["dep-b", "fail-1"]))
+        XCTAssertTrue(taskStore.findDependentTaskIds(dependsOnId: "run-1").isEmpty)
+    }
+
+    func testMigratorSkipsLogicalTasksWhenDisabledAndImportsOrphanResumeData() throws {
+        let encoder = JSONEncoder()
+        let logicalTask = makeTask(id: "log-only", group: "hls", taskType: "LogicalTask", protocolName: "hls")
+        let logicalDict: [String: Any] = [
+            "taskId": "log-only",
+            "protocol": "hls",
+            "group": "hls",
+            "logicalTaskJsonString": jsonStringFor(task: logicalTask)!,
+            "status": TaskStatus.enqueued.rawValue
+        ]
+        nativeStore.put(
+            namespace: .logicalTasks,
+            key: "log-only",
+            payload: String(data: try JSONSerialization.data(withJSONObject: logicalDict), encoding: .utf8)!
+        )
+        nativeStore.put(
+            namespace: .pausedTasks,
+            key: "log-only",
+            payload: jsonStringFor(task: logicalTask)!
+        )
+
+        let orphanTask = makeTask(id: "orphan-failed", group: "net")
+        let orphanResume = ResumeData(task: orphanTask, data: "b3JwaGFu")
+        nativeStore.put(
+            namespace: .resumeData,
+            key: "orphan-failed",
+            payload: String(data: try encoder.encode(orphanResume), encoding: .utf8)!
+        )
+
+        let migrated = TaskStoreMigrator.migrateV1ToV2(
+            nativeStore: nativeStore,
+            taskStore: taskStore,
+            nowMs: 5000,
+            includeLogicalTasks: false
+        )
+        XCTAssertTrue(migrated)
+        XCTAssertNil(taskStore.getTask(taskId: "log-only"))
+        let orphanRow = taskStore.getTask(taskId: "orphan-failed")
+        XCTAssertEqual(orphanRow?.state, .failedResumable)
+        XCTAssertEqual(orphanRow?.canResume, true)
+        XCTAssertTrue(orphanRow?.resumeDataJson?.contains("b3JwaGFu") == true)
+    }
+
+    func testTwoIndependentNativeStoreInstancesDoNotCollideOnQueueSpecificKey() {
+        let secondPath = (NSTemporaryDirectory() as NSString).appendingPathComponent("bd_task_store_2_\(UUID().uuidString).sqlite")
+        let secondNative = NativeStore(databasePath: secondPath)
+        defer {
+            for suffix in ["", "-wal", "-shm"] {
+                try? FileManager.default.removeItem(atPath: secondPath + suffix)
+            }
+        }
+        let secondStore = TaskStore(nativeStore: secondNative)
+
+        // Calling secondStore from inside taskStore's transaction must still dispatch onto secondNative's queue
+        // rather than colliding on a shared static DispatchSpecificKey.
+        try? taskStore.inTransaction {
+            taskStore.putSetting(key: "one", value: "1", updatedAtMs: 1)
+            try? secondStore.inTransaction {
+                secondStore.putSetting(key: "two", value: "2", updatedAtMs: 2)
+                XCTAssertEqual(secondStore.getSetting(key: "two"), "2")
+            }
+        }
+        XCTAssertEqual(taskStore.getSetting(key: "one"), "1")
+        XCTAssertEqual(secondStore.getSetting(key: "two"), "2")
+    }
 }
