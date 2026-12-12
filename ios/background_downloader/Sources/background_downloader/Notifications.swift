@@ -42,6 +42,16 @@ struct NotificationConfig : Encodable {
     let progressBar: Bool
     let tapOpensFile: Bool
     let groupNotificationId: String
+
+    func contents(for notificationType: NotificationType) -> NotificationContents? {
+        switch notificationType {
+        case .running: return running
+        case .complete: return complete
+        case .error: return error
+        case .paused: return paused
+        case .canceled: return canceled
+        }
+    }
 }
 
 extension NotificationConfig: Decodable {
@@ -91,10 +101,20 @@ actor GroupNotification {
         return created
     }
 
-    /// Removes the notification for this group from the registry
-    static func remove(named name: String) {
+    /// Returns an already registered [GroupNotification] for [name], if any.
+    static func existing(named name: String) -> GroupNotification? {
         registryLock.lock()
         defer { registryLock.unlock() }
+        return registry[name]
+    }
+
+    /// Removes the notification for this group from the registry (only if still the same instance when supplied).
+    static func remove(named name: String, ifSame instance: GroupNotification? = nil) {
+        registryLock.lock()
+        defer { registryLock.unlock() }
+        if let instance = instance, registry[name] !== instance {
+            return
+        }
         registry.removeValue(forKey: name)
     }
 
@@ -110,76 +130,42 @@ actor GroupNotification {
     }
     
     /// NotificationId derived from group name
-    var notificationId: String {
-        get {
-            return "groupNotification:\(name)"
-        }
-    }
+    var notificationId: String { "groupNotification:\(name)" }
     
     /// Total number of notifications in this group
-    var numTotal: Int {
-        get {
-            return notifications.count
-        }
-    }
+    var numTotal: Int { notifications.count }
     
     /// Progress expressed as [numFinished]/[numTotal], except
     /// return 2.0 if numTotal is 0, to suggest that progress
     /// is undetermined
-    var progress: Double {
-        get {
-            if numTotal == 0 {
-                return 2.0
-            } else {
-                return Double(numFinished) / Double(numTotal)
-            }
-        }
-    }
+    var progress: Double { numTotal == 0 ? 2.0 : Double(numFinished) / Double(numTotal) }
     
     /// Number of "finished" notifications in this group.
     ///
     /// A "finished" notification is one that is not .running,
     /// so includes .complete, .error, .paused
-    ///
     var numFinished: Int {
-        get {
-            return notifications.filter { (_, v) in v != NotificationType.running }.count
-        }
+        notifications.filter { (_, v) in v != NotificationType.running }.count
     }
     
     /// Number of "failed" notifications in this group.
     ///
     /// A "failed" notification is one of type .error
-    ///
     var numFailed: Int {
-        get {
-            return notifications.filter { (_, v) in v == NotificationType.error }.count
-        }
+        notifications.filter { (_, v) in v == NotificationType.error }.count
     }
     
     /// True if all tasks finished, regardless of outcome
-    var isFinished: Bool {
-        get {
-            return numFinished == numTotal
-        }
-    }
+    var isFinished: Bool { numFinished == numTotal }
     
-    ///
     /// Return true if this group has an error
-    ///
-    var hasError: Bool {
-        get {
-            return numFailed > 0
-        }
-    }
+    var hasError: Bool { numFailed > 0 }
     
     /// Returns a Set of running tasks in this notificationGroup
     var runningTasks: Set<Task> {
-        get {
-            return Set(notifications.filter { (_, notificationType) in
-                notificationType == NotificationType.running
-            }.keys)
-        }
+        Set(notifications.filter { (_, notificationType) in
+            notificationType == NotificationType.running
+        }.keys)
     }
     
     /// Tuple representing this group's state. If this value
@@ -188,9 +174,7 @@ actor GroupNotification {
     /// State is determined by the number of total, finished,
     /// and failed notifications
     private var groupState: (Int, Int, Int) {
-        get {
-            return (numTotal, numFinished, numFailed)
-        }
+        (numTotal, numFinished, numFailed)
     }
     
     /// Update a [task] and [notificationType] to this group,
@@ -231,33 +215,22 @@ func updateNotification(task: Task, notificationType: NotificationType, notifica
         let notificationCenter = UNUserNotificationCenter.current()
         if notificationConfig?.groupNotificationId.isEmpty ?? true {
             // regular notification
-            var notification: NotificationContents?
-            switch notificationType {
-            case .running:
-                notification = notificationConfig?.running
-            case .complete:
-                notification = notificationConfig?.complete
-            case .error:
-                notification = notificationConfig?.error
-            case .paused:
-                notification = notificationConfig?.paused
-            case .canceled:
-                notification = notificationConfig?.canceled
-            }
-            if notification == nil {
+            guard let notificationConfig = notificationConfig,
+                  let notification = notificationConfig.contents(for: notificationType)
+            else {
                 // remove a previous notification for this task (e.g. 'running'), as on Android
                 notificationCenter.removeDeliveredNotifications(withIdentifiers: [task.taskId])
                 return
             }
             let content = UNMutableNotificationContent()
-            content.title = await replaceTokens(input: notification!.title, task: task)
-            content.body = await replaceTokens(input: notification!.body, task: task)
+            content.title = await replaceTokens(input: notification.title, task: task)
+            content.body = await replaceTokens(input: notification.body, task: task)
             content.userInfo = [
                 "task": jsonStringFor(task: task) ?? "",
-                "notificationConfig": jsonStringFor(notificationConfig: notificationConfig!) ?? "",
+                "notificationConfig": jsonStringFor(notificationConfig: notificationConfig) ?? "",
                 "notificationType": notificationType.rawValue
             ]
-            addNotificationActions(task: task, notificationType: notificationType, content: content, notificationConfig: notificationConfig!)
+            addNotificationActions(task: task, notificationType: notificationType, content: content, notificationConfig: notificationConfig)
             let request = UNNotificationRequest(identifier: task.taskId,
                                                 content: content, trigger: nil)
             do {
@@ -321,6 +294,7 @@ func updateGroupNotification(
             }
             if shouldPost
             {
+                content.userInfo = ["groupNotificationId": groupNotificationId]
                 content.categoryIdentifier = !isFinished
                     ? NotificationCategory.runningWithoutPause.rawValue
                     : (hasError ? NotificationCategory.error.rawValue : NotificationCategory.complete.rawValue)
@@ -337,10 +311,12 @@ func updateGroupNotification(
             notificationCenter.removeDeliveredNotifications(withIdentifiers: [notificationId])
         }
         if isFinished {
-            // remove only if not re-activated within 5 seconds
-            try? await _Concurrency.Task.sleep(nanoseconds: 5_000_000_000)
-            if await groupNotification.isFinished {
-                GroupNotification.remove(named: groupNotificationId)
+            // Detach the 5s grace-period cleanup so callers never block waiting for it
+            _Concurrency.Task {
+                try? await _Concurrency.Task.sleep(nanoseconds: 5_000_000_000)
+                if await groupNotification.isFinished {
+                    GroupNotification.remove(named: groupNotificationId, ifSame: groupNotification)
+                }
             }
         }
     }
@@ -481,46 +457,25 @@ func registerNotificationCategories() {
     let resumeAction = UNNotificationAction(identifier: "resume_action",
                                             title: localize?["Resume"] as? String ?? "Resume",
                                             options: [])
-    // Define the notification categories using these actions
-    let runningWithPauseCategory =
-    UNNotificationCategory(identifier: NotificationCategory.runningWithPause.rawValue,
-                           actions: [cancelAction, pauseAction],
-                           intentIdentifiers: [],
-                           hiddenPreviewsBodyPlaceholder: "",
-                           options: .customDismissAction)
-    let runningWithoutPauseCategory =
-    UNNotificationCategory(identifier: NotificationCategory.runningWithoutPause.rawValue,
-                           actions: [cancelAction],
-                           intentIdentifiers: [],
-                           hiddenPreviewsBodyPlaceholder: "",
-                           options: .customDismissAction)
-    let pausedCategory =
-    UNNotificationCategory(identifier: NotificationCategory.paused.rawValue,
-                           actions: [cancelInactiveAction, resumeAction],
-                           intentIdentifiers: [],
-                           hiddenPreviewsBodyPlaceholder: "",
-                           options: .customDismissAction)
-    let completeCategory =
-    UNNotificationCategory(identifier: NotificationCategory.complete.rawValue,
-                           actions: [],
-                           intentIdentifiers: [],
-                           hiddenPreviewsBodyPlaceholder: "",
-                           options: .customDismissAction)
-    let errorCategory =
-    UNNotificationCategory(identifier: NotificationCategory.error.rawValue,
-                           actions: [],
-                           intentIdentifiers: [],
-                           hiddenPreviewsBodyPlaceholder: "",
-                           options: .customDismissAction)
-    let canceledCategory =
-    UNNotificationCategory(identifier: NotificationCategory.canceled.rawValue,
-                           actions: [],
-                           intentIdentifiers: [],
-                           hiddenPreviewsBodyPlaceholder: "",
-                           options: .customDismissAction)
+    let categorySpecs: [(NotificationCategory, [UNNotificationAction])] = [
+        (.runningWithPause, [cancelAction, pauseAction]),
+        (.runningWithoutPause, [cancelAction]),
+        (.paused, [cancelInactiveAction, resumeAction]),
+        (.complete, []),
+        (.error, []),
+        (.canceled, [])
+    ]
+    let newCategories = Set(categorySpecs.map { category, actions in
+        UNNotificationCategory(
+            identifier: category.rawValue,
+            actions: actions,
+            intentIdentifiers: [],
+            hiddenPreviewsBodyPlaceholder: "",
+            options: .customDismissAction
+        )
+    })
     // Register the notification categories, preserving any registered by other plugins or the host app.
     let notificationCenter = UNUserNotificationCenter.current()
-    let newCategories: Set<UNNotificationCategory> = [runningWithPauseCategory, runningWithoutPauseCategory, pausedCategory, completeCategory, errorCategory, canceledCategory]
     notificationCenter.getNotificationCategories { existingCategories in
         let preserved = existingCategories.filter { !ourCategories.contains($0.identifier) }
         notificationCenter.setNotificationCategories(preserved.union(newCategories))

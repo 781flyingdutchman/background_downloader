@@ -272,10 +272,9 @@ class NativeStoreTest {
     }
 
     @Test
-    fun sqliteTapBackingStoreWorksWithNotificationTapStoreEngine() {
-        val kv = FakeKeyValueStore()
-        val backing = SqliteTapBackingStore(kv)
-        val engine = NotificationTapStoreEngine(backing) { 1000L }
+    fun taskStoreWorksWithNotificationTapStoreEngine() {
+        val store = InMemoryTaskStore()
+        val engine = NotificationTapStoreEngine(store) { 1000L }
 
         val token = engine.register(
             notificationId = -99,
@@ -283,13 +282,13 @@ class NativeStoreTest {
             notificationConfigJson = null,
             notificationTypeOrdinal = NotificationType.running.ordinal
         )
-        assertEquals(1, backing.size())
+        assertEquals(1, store.countNotificationTaps())
         val resolved = engine.resolve(-99, token)
         assertNotNull(resolved)
         assertEquals(-99, resolved?.notificationId)
 
         engine.remove(-99)
-        assertEquals(0, backing.size())
+        assertEquals(0, store.countNotificationTaps())
     }
 
     @Test

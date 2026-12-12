@@ -1,21 +1,11 @@
 package com.bbflight.background_downloader
 
 import android.content.Context
-import androidx.core.app.NotificationManagerCompat
 import androidx.work.WorkerParameters
-import kotlinx.serialization.json.Json
 
 /**
- * Worker that updates the notification for a task, given a
- * NotificationConfig and a TaskStatus.
- *
- * Used to update a task notification initiated from the Dart side, when
- * no actual [TransferWorker] is active for the task, e.g. when failing for the
- * last time on retry.
- *
- * Note this implementation is only valid for two situations:
- * - taskStatus is null -> deletes the notification
- * - taskStatus is TaskStatus.failed -> displays error notification if needed
+ * Legacy WorkManager compatibility shim preserved so any persisted pre-Phase-4
+ * notification WorkSpecs finish cleanly by delegating to [NotificationService.updateNotificationForTask].
  */
 class UpdateNotificationWorker(applicationContext: Context, workerParams: WorkerParameters) :
     TransferWorker(applicationContext, workerParams) {
@@ -25,22 +15,22 @@ class UpdateNotificationWorker(applicationContext: Context, workerParams: Worker
     }
 
     override suspend fun doWork(): Result {
-        task = bdJson.decodeFromString(inputData.getString(keyTask)!!)
-        notificationConfigJsonString = inputData.getString(keyNotificationConfig)
-        notificationConfig =
-            if (notificationConfigJsonString != null) bdJson.decodeFromString(notificationConfigJsonString!!) else null
+        val taskJson = inputData.getString(keyTask) ?: return Result.success()
+        val task = runCatching { bdJson.decodeFromString<Task>(taskJson) }.getOrNull()
+            ?: return Result.success()
+        val configJson = inputData.getString(keyNotificationConfig)
         val taskStatusOrdinal = inputData.getInt(keyTaskStatusOrdinal, -1)
-        notificationId = task.taskId.hashCode()
-        if (taskStatusOrdinal == -1) {
-            // delete notification
-            with(NotificationManagerCompat.from(applicationContext)) {
-                cancel(notificationId)
-            }
+        val taskStatus = if (taskStatusOrdinal >= 0) {
+            TaskStatus.entries.getOrNull(taskStatusOrdinal)
         } else {
-            // update notification for this taskStatus
-            val taskStatus = TaskStatus.entries[taskStatusOrdinal]
-            NotificationService.updateNotification(this, taskStatus)
+            null
         }
+        NotificationService.updateNotificationForTask(
+            context = applicationContext,
+            task = task,
+            notificationConfigJson = configJson,
+            taskStatus = taskStatus
+        )
         return Result.success()
     }
 }

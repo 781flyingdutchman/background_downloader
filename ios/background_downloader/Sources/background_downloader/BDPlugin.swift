@@ -487,20 +487,16 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             result(nil)
             return
         }
-        if (taskStatusOrdinal == nil) {
+        let status = taskStatusOrdinal.flatMap { TaskStatus(rawValue: $0) }
+        if status == nil || isFinalState(status: status!) {
             _ = TaskStore.shared.deleteTask(taskId: task.taskId)
             TaskCoordinator.shared.deleteResumeDataSync(taskId: task.taskId)
-            NativeStore.shared.deletePausedTask(taskId: task.taskId)
-            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [task.taskId])
-        } else {
-            let status = TaskStatus(rawValue: taskStatusOrdinal!)!
-            if isFinalState(status: status) {
-                _ = TaskStore.shared.deleteTask(taskId: task.taskId)
-                TaskCoordinator.shared.deleteResumeDataSync(taskId: task.taskId)
-                NativeStore.shared.deletePausedTask(taskId: task.taskId)
-            }
+        }
+        if let status = status {
             let notificationType = notificationTypeForTaskStatus(status: status)
             updateNotification(task: task, notificationType: notificationType, notificationConfig: notificationConfig)
+        } else {
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [task.taskId])
         }
         result(nil)
     }
@@ -881,6 +877,16 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         _Concurrency.Task { @MainActor in
             defer { completionHandler() }
             let userInfo = response.notification.request.content.userInfo
+            if response.actionIdentifier == "cancel_action",
+               let groupNotificationId = userInfo["groupNotificationId"] as? String {
+                if let groupNotification = GroupNotification.existing(named: groupNotificationId) {
+                    let runningIds = await groupNotification.runningTasks.map { $0.taskId }
+                    if !runningIds.isEmpty {
+                        _ = await TaskCoordinator.shared.cancel(taskIds: runningIds)
+                    }
+                }
+                return
+            }
             guard
                 let taskAsJsonString = userInfo["task"] as? String,
                 let task = taskFrom(jsonString: taskAsJsonString)
@@ -902,7 +908,6 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 _ = await TaskCoordinator.shared.cancel(taskIds: [task.taskId])
                 if !wasTracked && !isLogicalTask(task: task) {
                     TaskCoordinator.shared.deleteResumeDataSync(taskId: task.taskId)
-                    NativeStore.shared.deletePausedTask(taskId: task.taskId)
                     processStatusUpdate(task: task, status: .canceled)
                 }
                 

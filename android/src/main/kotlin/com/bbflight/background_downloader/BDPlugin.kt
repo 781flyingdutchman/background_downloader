@@ -678,19 +678,17 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             val taskJsonMapString = args[0] as String
             val notificationConfigJsonString = args[1] as String
             val taskStatusOrdinal = args[2] as Int?
-            if (taskStatusOrdinal == null ||
-                TaskStatus.entries.getOrNull(taskStatusOrdinal)?.isFinalState() == true
-            ) {
-                runCatching { bdJson.decodeFromString<Task>(taskJsonMapString) }.getOrNull()
-                    ?.let { task ->
-                        TaskCoordinator.deletePausedAndResumeData(applicationContext, task.taskId)
-                    }
+            val task = runCatching { bdJson.decodeFromString<Task>(taskJsonMapString) }.getOrNull()
+                ?: return@withContext null
+            val taskStatus = taskStatusOrdinal?.let { TaskStatus.entries.getOrNull(it) }
+            if (taskStatus == null || taskStatus.isFinalState()) {
+                TaskCoordinator.deletePausedAndResumeData(applicationContext, task.taskId)
             }
-            NotificationService.createUpdateNotificationWorker(
-                applicationContext,
-                taskJsonMapString,
-                notificationConfigJsonString,
-                taskStatusOrdinal
+            NotificationService.updateNotificationForTask(
+                context = applicationContext,
+                task = task,
+                notificationConfigJson = notificationConfigJsonString,
+                taskStatus = taskStatus
             )
             null
         }

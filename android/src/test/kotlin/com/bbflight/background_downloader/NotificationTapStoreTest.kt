@@ -9,29 +9,9 @@ import org.junit.Test
 
 class NotificationTapStoreTest {
 
-    private class FakeTapBackingStore : TapBackingStore {
-        val data = LinkedHashMap<String, String>()
-        var putCount = 0
-
-        override fun get(key: String): String? = data[key]
-
-        override fun put(key: String, value: String) {
-            data[key] = value
-            putCount++
-        }
-
-        override fun remove(key: String) {
-            data.remove(key)
-        }
-
-        override fun getAllKeys(): Set<String> = data.keys.toSet()
-
-        override fun size(): Int = data.size
-    }
-
     @Test
     fun registerAndResolveReturnsStoredTap() {
-        val backingStore = FakeTapBackingStore()
+        val backingStore = InMemoryTaskStore()
         var now = 1_000L
         val engine = NotificationTapStoreEngine(backingStore) { now }
 
@@ -70,8 +50,9 @@ class NotificationTapStoreTest {
 
     @Test
     fun registerReusesTokenForIdenticalPayload() {
-        val backingStore = FakeTapBackingStore()
-        val engine = NotificationTapStoreEngine(backingStore) { 5_000L }
+        val backingStore = InMemoryTaskStore()
+        var now = 5_000L
+        val engine = NotificationTapStoreEngine(backingStore) { now }
 
         val firstToken = engine.register(
             notificationId = 10,
@@ -79,6 +60,7 @@ class NotificationTapStoreTest {
             notificationConfigJson = """{"progressBar":true}""",
             notificationTypeOrdinal = NotificationType.running.ordinal
         )
+        now = 9_000L
         val secondToken = engine.register(
             notificationId = 10,
             taskJson = """{"taskId":"t10"}""",
@@ -87,12 +69,12 @@ class NotificationTapStoreTest {
         )
 
         assertEquals(firstToken, secondToken)
-        assertEquals(1, backingStore.putCount)
+        assertEquals(5_000L, backingStore.getNotificationTap(10)?.updatedAtMs)
     }
 
     @Test
     fun registerRotatesTokenOnStateChange() {
-        val backingStore = FakeTapBackingStore()
+        val backingStore = InMemoryTaskStore()
         val engine = NotificationTapStoreEngine(backingStore) { 5_000L }
 
         val runningToken = engine.register(
@@ -115,7 +97,7 @@ class NotificationTapStoreTest {
 
     @Test
     fun resolveRejectsMissingOrMismatchedToken() {
-        val backingStore = FakeTapBackingStore()
+        val backingStore = InMemoryTaskStore()
         val engine = NotificationTapStoreEngine(backingStore) { 5_000L }
 
         val token = engine.register(
@@ -138,7 +120,7 @@ class NotificationTapStoreTest {
 
     @Test
     fun resolveConsumesTerminalTapEntries() {
-        val backingStore = FakeTapBackingStore()
+        val backingStore = InMemoryTaskStore()
         val engine = NotificationTapStoreEngine(backingStore) { 5_000L }
 
         val completeToken = engine.register(
@@ -162,7 +144,7 @@ class NotificationTapStoreTest {
 
     @Test
     fun resolveRetainsNonTerminalTapEntries() {
-        val backingStore = FakeTapBackingStore()
+        val backingStore = InMemoryTaskStore()
         val engine = NotificationTapStoreEngine(backingStore) { 5_000L }
 
         val runningToken = engine.register(
@@ -186,7 +168,7 @@ class NotificationTapStoreTest {
 
     @Test
     fun removeDeletesStoredEntry() {
-        val backingStore = FakeTapBackingStore()
+        val backingStore = InMemoryTaskStore()
         val engine = NotificationTapStoreEngine(backingStore) { 5_000L }
 
         val token = engine.register(
@@ -198,12 +180,12 @@ class NotificationTapStoreTest {
         engine.remove(40)
 
         assertNull(engine.resolve(40, token))
-        assertEquals(0, backingStore.size())
+        assertEquals(0, backingStore.countNotificationTaps())
     }
 
     @Test
     fun pruneRemovesExpiredInactiveEntriesOnly() {
-        val backingStore = FakeTapBackingStore()
+        val backingStore = InMemoryTaskStore()
         var now = 10_000L
         val engine = NotificationTapStoreEngine(backingStore) { now }
 
@@ -228,18 +210,14 @@ class NotificationTapStoreTest {
             notificationTypeOrdinal = NotificationType.complete.ordinal
         )
 
-        // Add malformed entries directly to backing store
-        backingStore.put("tap_not_an_int", "{}")
-        backingStore.put("tap_4", "invalid-json")
-
-        // Use a fresh engine instance to verify backing-store pruning from disk
+        // Use a fresh engine instance to verify backing-store pruning from storage
         val freshEngine = NotificationTapStoreEngine(backingStore) { now }
         freshEngine.prune(activeNotificationIds = setOf(1))
 
+        assertEquals(2, backingStore.countNotificationTaps())
         assertNotNull(freshEngine.resolve(1, activeToken))
         assertNull(freshEngine.resolve(2, expiredToken))
         assertNotNull(freshEngine.resolve(3, recentToken))
-        assertNull(backingStore.get("tap_not_an_int"))
-        assertNull(backingStore.get("tap_4"))
+        assertEquals(0, backingStore.countNotificationTaps())
     }
 }

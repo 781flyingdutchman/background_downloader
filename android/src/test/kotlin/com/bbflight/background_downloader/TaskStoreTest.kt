@@ -603,4 +603,55 @@ class TaskStoreTest {
         assertNull(store.getTask("p-res")?.resumeDataJson)
         assertEquals(false, store.getTask("p-res")?.canResume)
     }
+
+    @Test
+    fun phase4MigrateNotificationTapsIfNeededAndCountTaps() {
+        val kv = FakeKeyValueStore()
+        val store = InMemoryTaskStore()
+        val now = 12_000L
+
+        // Simulate v1 already marked migrated and an existing v2 tap row
+        store.putSetting(TaskStoreConstants.SETTING_MIGRATED_V1_TO_V2, "1", now)
+        store.putNotificationTap(
+            StoredNotificationTapRow(
+                notificationId = 10,
+                token = "existing-v2-token",
+                taskJson = """{"taskId":"v2-task"}""",
+                notificationConfigJson = null,
+                notificationType = NotificationType.complete.ordinal,
+                updatedAtMs = now
+            )
+        )
+
+        // Legacy entries left in NativeStoreNamespaces.NOTIFICATION_TAPS (one colliding id, one new, one corrupt)
+        kv.put(
+            NativeStoreNamespaces.NOTIFICATION_TAPS,
+            "tap_10",
+            bdJson.encodeToString(StoredNotificationTap("old-v1-token", """{"taskId":"v1-dup"}""", null, 0, 10, 5_000L))
+        )
+        kv.put(
+            NativeStoreNamespaces.NOTIFICATION_TAPS,
+            "tap_20",
+            bdJson.encodeToString(StoredNotificationTap("v1-token-20", """{"taskId":"v1-task"}""", """{"tapOpensFile":true}""", 2, 20, 6_000L))
+        )
+        kv.put(NativeStoreNamespaces.NOTIFICATION_TAPS, "tap_bad", "{corrupt-json")
+
+        assertTrue(TaskStoreMigrator.migrateNotificationTapsIfNeeded(kv, store, nowMs = now + 50L))
+        assertFalse(TaskStoreMigrator.migrateNotificationTapsIfNeeded(kv, store, nowMs = now + 100L))
+
+        assertEquals(2, store.countNotificationTaps())
+        // Existing v2 entry preserved without overwriting
+        assertEquals("existing-v2-token", store.getNotificationTap(10)?.token)
+        // New v1 entry migrated cleanly
+        val migrated = store.getNotificationTap(20)
+        assertNotNull(migrated)
+        assertEquals("v1-token-20", migrated?.token)
+        assertEquals("""{"taskId":"v1-task"}""", migrated?.taskJson)
+        assertEquals("""{"tapOpensFile":true}""", migrated?.notificationConfigJson)
+        assertEquals(2, migrated?.notificationType)
+        assertEquals(6_000L, migrated?.updatedAtMs)
+        // Legacy namespace cleared and flag persisted
+        assertTrue(kv.getAll(NativeStoreNamespaces.NOTIFICATION_TAPS).isEmpty())
+        assertEquals("1", store.getSetting(TaskStoreConstants.SETTING_MIGRATED_NOTIFICATION_TAPS_V2))
+    }
 }

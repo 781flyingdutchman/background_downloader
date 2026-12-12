@@ -9,6 +9,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -26,11 +27,16 @@ object QueueService {
         val deleteAtMillis: Long
     )
 
+    private sealed class BackgroundQueueItem {
+        data class Post(val bgPost: BackgroundPost) : BackgroundQueueItem()
+        data class Barrier(val done: CompletableDeferred<Unit>) : BackgroundQueueItem()
+    }
+
     private val taskGeneration = ConcurrentHashMap<String, AtomicLong>()
     private val taskIdDeletionQueue = Channel<DeletionItem>(capacity = Channel.UNLIMITED)
     private const val minTaskIdDeletionDelay: Long = 2000L //ms
 
-    private val backgroundPostQueue = Channel<BackgroundPost>(capacity = Channel.UNLIMITED)
+    private val backgroundPostQueue = Channel<BackgroundQueueItem>(capacity = Channel.UNLIMITED)
 
 
     /**
@@ -60,47 +66,56 @@ object QueueService {
             }
         }
         scope.launch {
-            for (bgPost in backgroundPostQueue) {
-                val success = CompletableDeferred<Boolean>()
-                withContext(Dispatchers.Main) {
-                    try {
-                        val argList = mutableListOf<Any>(
-                            TransferWorker.taskToJsonString(bgPost.task)
-                        )
-                        if (bgPost.arg is ArrayList<*>) {
-                            argList.addAll(bgPost.arg)
-                        } else {
-                            argList.add(bgPost.arg)
-                        }
-                        val bgChannel = BDPlugin.backgroundChannel(taskId = bgPost.task.taskId)
-                        if (bgChannel != null) {
-                            bgChannel.invokeMethod(
-                                bgPost.method, argList, FlutterBooleanResultHandler(success)
-                            )
-                        } else {
-                            Log.i(
-                                TaskRunner.TAG,
-                                "Could not post ${bgPost.method} to background channel"
-                            )
-                            success.complete(false)
-                        }
-                    } catch (e: Exception) {
-                        Log.w(
-                            TaskRunner.TAG,
-                            "Exception trying to post ${bgPost.method} to background channel: ${e.message}"
-                        )
-                        if (!success.isCompleted) {
-                            success.complete(false)
-                        }
+            for (queueItem in backgroundPostQueue) {
+                when (queueItem) {
+                    is BackgroundQueueItem.Barrier -> {
+                        queueItem.done.complete(Unit)
                     }
-                }
-                val posted = !BDPlugin.forceFailPostOnBackgroundChannel && success.await()
-                if (bgPost.onSuccess != null || bgPost.onFail != null) {
-                    scope.launch(Dispatchers.IO) {
-                        if (posted) {
-                            bgPost.onSuccess?.invoke()
-                        } else {
-                            bgPost.onFail?.invoke()
+
+                    is BackgroundQueueItem.Post -> {
+                        val bgPost = queueItem.bgPost
+                        val success = CompletableDeferred<Boolean>()
+                        try {
+                            withContext(Dispatchers.Main) {
+                                val argList = mutableListOf<Any>(
+                                    TransferWorker.taskToJsonString(bgPost.task)
+                                )
+                                if (bgPost.arg is ArrayList<*>) {
+                                    argList.addAll(bgPost.arg)
+                                } else {
+                                    argList.add(bgPost.arg)
+                                }
+                                val bgChannel = BDPlugin.backgroundChannel(taskId = bgPost.task.taskId)
+                                if (bgChannel != null) {
+                                    bgChannel.invokeMethod(
+                                        bgPost.method, argList, FlutterBooleanResultHandler(success)
+                                    )
+                                } else {
+                                    Log.i(
+                                        TaskRunner.TAG,
+                                        "Could not post ${bgPost.method} to background channel"
+                                    )
+                                    success.complete(false)
+                                }
+                            }
+                        } catch (e: Exception) {
+                            Log.w(
+                                TaskRunner.TAG,
+                                "Exception trying to post ${bgPost.method} to background channel: ${e.message}"
+                            )
+                            if (!success.isCompleted) {
+                                success.complete(false)
+                            }
+                        }
+                        val posted = !BDPlugin.forceFailPostOnBackgroundChannel && success.await()
+                        if (bgPost.onSuccess != null || bgPost.onFail != null) {
+                            scope.launch(Dispatchers.IO) {
+                                if (posted) {
+                                    bgPost.onSuccess?.invoke()
+                                } else {
+                                    bgPost.onFail?.invoke()
+                                }
+                            }
                         }
                     }
                 }
@@ -134,7 +149,20 @@ object QueueService {
      * Post this [BackgroundPost] on the background channel
      */
     suspend fun postOnBackgroundChannel(bgPost: BackgroundPost) {
-        backgroundPostQueue.send(bgPost)
+        backgroundPostQueue.send(BackgroundQueueItem.Post(bgPost))
+    }
+
+    /**
+     * Waits until all previously queued [BackgroundPost] items have been processed
+     * (or [timeoutMs] elapses), ensuring callers such as [TaskCoordinator.reset] do not
+     * return while cancel status updates are still draining to Dart.
+     */
+    suspend fun flushBackgroundPosts(timeoutMs: Long = 15_000L) {
+        val done = CompletableDeferred<Unit>()
+        backgroundPostQueue.send(BackgroundQueueItem.Barrier(done))
+        withTimeoutOrNull(timeoutMs) {
+            done.await()
+        }
     }
 }
 

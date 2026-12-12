@@ -291,4 +291,60 @@ class GroupNotificationTests: XCTestCase {
         XCTAssertEqual(numFailed, 0)
         XCTAssertFalse(hasError)
     }
+
+    func testNotificationConfigContentsForAllTypes() {
+        let running = NotificationContents(json: ["title": "Run", "body": "Running"])
+        let complete = NotificationContents(json: ["title": "Done", "body": "Complete"])
+        let error = NotificationContents(json: ["title": "Err", "body": "Error"])
+        let paused = NotificationContents(json: ["title": "Pause", "body": "Paused"])
+        let canceled = NotificationContents(json: ["title": "Cancel", "body": "Canceled"])
+        let config = createNotificationConfig(
+            running: running,
+            complete: complete,
+            error: error,
+            paused: paused,
+            canceled: canceled
+        )
+
+        XCTAssertEqual(config.contents(for: .running)?.title, "Run")
+        XCTAssertEqual(config.contents(for: .complete)?.title, "Done")
+        XCTAssertEqual(config.contents(for: .error)?.title, "Err")
+        XCTAssertEqual(config.contents(for: .paused)?.title, "Pause")
+        XCTAssertEqual(config.contents(for: .canceled)?.title, "Cancel")
+    }
+
+    func testGroupNotificationRegistryExistingAndRaceSafeRemove() {
+        let groupName = "phase4_race_safe_\(UUID().uuidString)"
+        let config = createNotificationConfig(groupNotificationId: groupName)
+
+        XCTAssertNil(GroupNotification.existing(named: groupName))
+        let first = GroupNotification.groupNotification(named: groupName, notificationConfig: config)
+        XCTAssertTrue(GroupNotification.existing(named: groupName) === first)
+
+        let replacement = GroupNotification(name: groupName, notificationConfig: config)
+        // Should not remove `first` because `ifSame` does not match `first`
+        GroupNotification.remove(named: groupName, ifSame: replacement)
+        XCTAssertTrue(GroupNotification.existing(named: groupName) === first)
+
+        GroupNotification.remove(named: groupName, ifSame: first)
+        XCTAssertNil(GroupNotification.existing(named: groupName))
+    }
+
+    func testRegisterEnqueueFailureDoesNotBlockForFiveSeconds() async {
+        let groupName = "phase4_nonblocking_\(UUID().uuidString)"
+        let config = createNotificationConfig(
+            groupNotificationId: groupName,
+            running: NotificationContents(json: ["title": "Downloading", "body": "{numFinished}/{numTotal}"])
+        )
+        let configData = try! JSONEncoder().encode(config)
+        let configJson = String(data: configData, encoding: .utf8)!
+        let task = createTask(taskId: "nonblocking-task-1")
+
+        let start = Date()
+        await registerEnqueue(task: task, notificationConfigJsonString: configJson, success: false)
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertLessThan(elapsed, 2.0)
+
+        GroupNotification.remove(named: groupName)
+    }
 }

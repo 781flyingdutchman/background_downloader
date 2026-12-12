@@ -1662,15 +1662,11 @@ internal object TaskCoordinator {
         )
         val notifConfig = deleted.notificationConfigJson ?: BDPlugin.notificationConfigJsonStrings[task.taskId]
         if (notifConfig != null) {
-            NotificationService.registerEnqueue(
-                EnqueueItem(context, task, notifConfig),
-                success = false
-            )
-            NotificationService.createUpdateNotificationWorker(
+            NotificationService.updateNotificationForTask(
                 context = context,
-                taskJson = bdJson.encodeToString(task),
+                task = task,
                 notificationConfigJson = notifConfig,
-                taskStatusOrdinal = TaskStatus.failed.ordinal
+                taskStatus = TaskStatus.failed
             )
         }
         QueueService.cleanupTaskId(task.taskId)
@@ -2581,11 +2577,11 @@ internal object TaskCoordinator {
             if (fromState == TaskState.queued) {
                 val notifJson = row.notificationConfigJson ?: BDPlugin.notificationConfigJsonStrings[taskId]
                 if (notifJson != null) {
-                    NotificationService.createUpdateNotificationWorker(
+                    NotificationService.updateNotificationForTask(
                         context = appContext,
-                        taskJson = row.taskJson,
+                        task = task,
                         notificationConfigJson = notifJson,
-                        taskStatusOrdinal = TaskStatus.paused.ordinal
+                        taskStatus = TaskStatus.paused
                     )
                 }
             }
@@ -2776,6 +2772,9 @@ internal object TaskCoordinator {
         TransferDispatcher.cancelWorkManagerByTag(appContext, "wakeGroup=$group")
         processDependencyPlan(appContext, depPlan)
         advanceQueue(appContext)
+        if (counter > 0) {
+            QueueService.flushBackgroundPosts()
+        }
         return counter
     }
 
@@ -3453,11 +3452,11 @@ internal object TaskCoordinator {
         emitProgressUpdate(task, -1.0, prefs, context = context)
         postStatusUpdate(store, task, update, persistIfFinal = true)
         if (notifConfig != null) {
-            NotificationService.createUpdateNotificationWorker(
+            NotificationService.updateNotificationForTask(
                 context = context,
-                taskJson = bdJson.encodeToString(task),
+                task = task,
                 notificationConfigJson = notifConfig,
-                taskStatusOrdinal = TaskStatus.failed.ordinal
+                taskStatus = TaskStatus.failed
             )
         }
         QueueService.cleanupTaskId(task.taskId)
@@ -3479,7 +3478,7 @@ internal object TaskCoordinator {
         processDependencyPlan(context, depPlan)
     }
 
-    private fun updateNotificationOnExternalCancel(
+    private suspend fun updateNotificationOnExternalCancel(
         context: Context,
         task: Task,
         notificationConfigJsonString: String?,
@@ -3487,20 +3486,20 @@ internal object TaskCoordinator {
     ) {
         val groupNotification = NotificationService.groupNotificationWithTaskId(task.taskId)
         if (groupNotification != null) {
-            NotificationService.createUpdateNotificationWorker(
+            NotificationService.updateNotificationForTask(
                 context = context,
-                taskJson = bdJson.encodeToString(task),
+                task = task,
                 notificationConfigJson = bdJson.encodeToString(groupNotification.notificationConfig),
-                taskStatusOrdinal = TaskStatus.canceled.ordinal
+                taskStatus = TaskStatus.canceled
             )
             return
         }
         if (notificationConfigJsonString != null && !wasRunning) {
-            NotificationService.createUpdateNotificationWorker(
+            NotificationService.updateNotificationForTask(
                 context = context,
-                taskJson = bdJson.encodeToString(task),
+                task = task,
                 notificationConfigJson = notificationConfigJsonString,
-                taskStatusOrdinal = TaskStatus.canceled.ordinal
+                taskStatus = TaskStatus.canceled
             )
             return
         }

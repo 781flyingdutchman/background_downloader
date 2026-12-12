@@ -6,13 +6,11 @@ import android.app.ForegroundServiceStartNotAllowedException
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.app.job.JobScheduler
 import android.app.job.JobService
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.SharedPreferences
 import android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
 import android.os.Build
 import android.os.Bundle
@@ -21,11 +19,6 @@ import androidx.annotation.Keep
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationCompat.Builder
 import androidx.core.app.NotificationManagerCompat
-import androidx.core.content.edit
-import androidx.work.Data
-import androidx.work.ForegroundInfo
-import androidx.work.OneTimeWorkRequestBuilder
-import androidx.work.WorkManager
 import com.bbflight.background_downloader.BDPlugin.Companion.TAG
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -37,14 +30,12 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.InternalSerializationApi
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.encodeToString
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
-import kotlin.text.Regex.Companion.escapeReplacement
 
 /**
  * Notification specification
@@ -322,9 +313,10 @@ class NotificationReceiver : BroadcastReceiver() {
                     val pendingResult = goAsync()
                     CoroutineScope(Dispatchers.Default).launch {
                         try {
-                            BDPlugin.cancelTasksWithIds(
+                            TaskCoordinator.cancel(
                                 context,
-                                groupNotification.runningTasks.map { task -> task.taskId })
+                                groupNotification.runningTasks.map { task -> task.taskId }
+                            )
                         } finally {
                             pendingResult.finish()
                         }
@@ -348,33 +340,11 @@ class NotificationReceiver : BroadcastReceiver() {
             actionCancelInactive -> {
                 val taskJsonString = bundle.getString(keyTask)
                 val notificationConfigJsonString = bundle.getString(keyNotificationConfig)
-                if (taskJsonString != null) {
-                    val task = bdJson.decodeFromString<Task>(taskJsonString)
-                    val resumeData = TaskCoordinator.getResumeData(context, task.taskId)
-                    val canceled = TaskCoordinator.cancel(context, listOf(task.taskId))
-                    if (!task.isLogicalTask()) {
-                        TaskCoordinator.deleteTempFilesForResumeData(context, task, resumeData)
-                        TaskCoordinator.deletePausedAndResumeData(context, task.taskId)
-                    }
-                    if (!canceled) {
-                        if (notificationConfigJsonString != null) {
-                            NotificationService.createUpdateNotificationWorker(
-                                context,
-                                bdJson.encodeToString(task),
-                                notificationConfigJsonString,
-                                TaskStatus.canceled.ordinal
-                            )
-                        }
-                        TaskCoordinator.emitStatusUpdate(
-                            task,
-                            TaskStatus.canceled,
-                            androidx.preference.PreferenceManager.getDefaultSharedPreferences(context),
-                            context = context
-                        )
-                    }
-                    with(NotificationManagerCompat.from(context)) {
-                        cancel(task.taskId.hashCode())
-                    }
+                val task = taskJsonString?.let {
+                    runCatching { bdJson.decodeFromString<Task>(it) }.getOrNull()
+                }
+                if (task != null) {
+                    cancelInactiveTask(context, task, notificationConfigJsonString)
                 } else {
                     Log.d(TAG, "task was null")
                 }
@@ -387,14 +357,8 @@ class NotificationReceiver : BroadcastReceiver() {
             actionResume -> {
                 val taskJsonString = bundle.getString(keyTask)
                 val notificationConfigJsonString = bundle.getString(keyNotificationConfig)
-                val parsedTask = if (taskJsonString != null) {
-                    try {
-                        bdJson.decodeFromString<Task>(taskJsonString)
-                    } catch (_: Exception) {
-                        null
-                    }
-                } else {
-                    null
+                val parsedTask = taskJsonString?.let {
+                    runCatching { bdJson.decodeFromString<Task>(it) }.getOrNull()
                 }
                 if (parsedTask != null && parsedTask.isLogicalTask()) {
                     TaskCoordinator.resume(context, parsedTask, notificationConfigJsonString)
@@ -435,27 +399,11 @@ class NotificationReceiver : BroadcastReceiver() {
                         }
 
                         ResumeActionKind.cancelMissingTask -> {
-                            if (!TaskCoordinator.cancel(context, listOf(taskId)) && plan.task != null) {
-                                val resumeData = TaskCoordinator.getResumeData(context, taskId)
-                                TaskCoordinator.deleteTempFilesForResumeData(context, plan.task, resumeData)
-                                TaskCoordinator.deletePausedAndResumeData(context, taskId)
-                                if (notificationConfigJsonString != null) {
-                                    NotificationService.createUpdateNotificationWorker(
-                                        context,
-                                        bdJson.encodeToString(plan.task),
-                                        notificationConfigJsonString,
-                                        TaskStatus.canceled.ordinal
-                                    )
-                                }
-                                TaskCoordinator.emitStatusUpdate(
-                                    plan.task,
-                                    TaskStatus.canceled,
-                                    androidx.preference.PreferenceManager.getDefaultSharedPreferences(context),
-                                    context = context
-                                )
-                            }
-                            with(NotificationManagerCompat.from(context)) {
-                                cancel(taskId.hashCode())
+                            if (plan.task != null) {
+                                cancelInactiveTask(context, plan.task, notificationConfigJsonString)
+                            } else {
+                                TaskCoordinator.cancel(context, listOf(taskId))
+                                NotificationManagerCompat.from(context).cancel(taskId.hashCode())
                             }
                         }
                     }
@@ -464,6 +412,36 @@ class NotificationReceiver : BroadcastReceiver() {
 
             else -> {}
         }
+    }
+
+    private suspend fun cancelInactiveTask(
+        context: Context,
+        task: Task,
+        notificationConfigJsonString: String?
+    ) {
+        val resumeData = TaskCoordinator.getResumeData(context, task.taskId)
+        val canceled = TaskCoordinator.cancel(context, listOf(task.taskId))
+        if (!task.isLogicalTask()) {
+            TaskCoordinator.deleteTempFilesForResumeData(context, task, resumeData)
+            TaskCoordinator.deletePausedAndResumeData(context, task.taskId)
+        }
+        if (!canceled) {
+            if (notificationConfigJsonString != null) {
+                NotificationService.updateNotificationForTask(
+                    context = context,
+                    task = task,
+                    notificationConfigJson = notificationConfigJsonString,
+                    taskStatus = TaskStatus.canceled
+                )
+            }
+            TaskCoordinator.emitStatusUpdate(
+                task,
+                TaskStatus.canceled,
+                androidx.preference.PreferenceManager.getDefaultSharedPreferences(context),
+                context = context
+            )
+        }
+        NotificationManagerCompat.from(context).cancel(task.taskId.hashCode())
     }
 
     private suspend fun attemptResumeWithForegroundRetry(
@@ -679,29 +657,73 @@ object NotificationService {
     }
 
     /**
-     * Creates an [UpdateNotificationWorker] to update the notification associated with
-     * this task
-     *
-     * This is used when we do not have access to the [TaskWorker] object, i.e.
-     * when called from outside an actively running worker.
+     * Lightweight [TaskJobContext] used when updating or removing a notification
+     * outside an actively executing worker.
      */
-    fun createUpdateNotificationWorker(
+    private class StandaloneNotificationContext(
         context: Context,
-        taskJson: String,
-        notificationConfigJson: String?,
-        taskStatusOrdinal: Int?
-    ) {
-        // create dummy TaskWorker
-        val requestBuilder = OneTimeWorkRequestBuilder<UpdateNotificationWorker>()
-        val dataBuilder =
-            Data.Builder().putString(TransferWorker.keyTask, taskJson)
-                .putString(TransferWorker.keyNotificationConfig, notificationConfigJson)
-        if (taskStatusOrdinal != null) {
-            dataBuilder.putInt(UpdateNotificationWorker.keyTaskStatusOrdinal, taskStatusOrdinal)
+        override var task: Task,
+        override var notificationConfig: NotificationConfig?,
+        override var notificationConfigJsonString: String?
+    ) : TaskJobContext {
+        override val appContext: Context = context.applicationContext ?: context
+        override var notificationId: Int = task.taskId.hashCode()
+        override var notificationProgress: Double = 2.0
+        override var networkSpeed: Double = -1.0
+        override var taskCanResume: Boolean = false
+        override var runInForeground: Boolean = false
+        override val isTaskStopped: Boolean = false
+        override val runId: String? = null
+        override val isActive: Boolean = false
+
+        override suspend fun setForegroundNotification(
+            notificationId: Int,
+            notification: android.app.Notification,
+            notificationType: Int
+        ) {}
+
+        override fun getInputLong(key: String, defaultValue: Long): Long = defaultValue
+
+        override fun getInputString(key: String): String? = null
+
+        override suspend fun updateNotification(
+            task: Task,
+            status: TaskStatus,
+            progress: Double,
+            timeRemaining: Long
+        ) {
+            NotificationService.updateNotification(this, status, progress, timeRemaining)
         }
-        requestBuilder.setInputData(dataBuilder.build())
-        val workManager = WorkManager.getInstance(context)
-        workManager.enqueue(requestBuilder.build())
+
+        override fun updateEstimatedNetworkBytes(downloadBytes: Long, uploadBytes: Long) {}
+    }
+
+    /**
+     * Update or remove the notification associated with [task] directly without
+     * scheduling a WorkManager worker (avoiding WorkManager overhead and 10KB payload limits).
+     *
+     * If [taskStatus] is null, the notification is removed.
+     */
+    suspend fun updateNotificationForTask(
+        context: Context,
+        task: Task,
+        notificationConfigJson: String?,
+        taskStatus: TaskStatus?
+    ) {
+        val notificationConfig = notificationConfigJson?.let {
+            runCatching { bdJson.decodeFromString<NotificationConfig>(it) }.getOrNull()
+        }
+        val jobContext = StandaloneNotificationContext(
+            context = context,
+            task = task,
+            notificationConfig = notificationConfig,
+            notificationConfigJsonString = notificationConfigJson
+        )
+        if (taskStatus == null) {
+            addToNotificationQueue(jobContext)
+        } else {
+            updateNotification(jobContext, taskStatus)
+        }
     }
 
     /**
@@ -760,9 +782,6 @@ object NotificationService {
         }
         // need to show a notification
         taskWorker.notificationId = taskWorker.task.taskId.hashCode()
-        if (!createdNotificationChannel) {
-            createNotificationChannel(taskWorker.appContext)
-        }
         val iconDrawable = when (notificationType) {
             NotificationType.running -> if (taskWorker.task.isDownloadTask() || taskWorker.task.isLogicalTask()) R.drawable.outline_file_download_24 else R.drawable.outline_file_upload_24
             NotificationType.complete -> R.drawable.outline_download_done_24
@@ -770,21 +789,9 @@ object NotificationService {
             NotificationType.paused -> R.drawable.outline_pause_24
             NotificationType.canceled -> R.drawable.outline_cancel_24
         }
-        val builder = Builder(
-            taskWorker.appContext, notificationChannelId
-        ).setPriority(NotificationCompat.PRIORITY_LOW).setSmallIcon(iconDrawable)
-            .setShowWhen(notificationType != NotificationType.running)
-            .setSilent(appIsInForeground())
-        if (notificationType == NotificationType.running) {
-            // Keep concurrent download notifications in a stable order
-            builder.setWhen(taskWorker.task.creationTime)
-                .setSortKey(taskWorker.task.taskId)
-                .setOnlyAlertOnce(true)
-        }
         // use stored progress if notificationType is .paused
         taskWorker.notificationProgress =
             if (notificationType == NotificationType.paused) taskWorker.notificationProgress else progress
-        // title and body interpolation of {filename}, {progress} and {metadata}
         val title = replaceTokens(
             notification.title,
             taskWorker.task,
@@ -792,9 +799,6 @@ object NotificationService {
             networkSpeed = taskWorker.networkSpeed,
             timeRemaining = timeRemaining
         )
-        if (title.isNotEmpty()) {
-            builder.setContentTitle(title)
-        }
         val body = replaceTokens(
             notification.body,
             taskWorker.task,
@@ -802,20 +806,22 @@ object NotificationService {
             networkSpeed = taskWorker.networkSpeed,
             timeRemaining = timeRemaining
         )
-        if (body.isNotEmpty()) {
-            builder.setContentText(body)
-        }
-        // progress bar
-        val progressBar =
+        val showProgressBar =
             taskWorker.notificationConfig?.progressBar == true && (notificationType == NotificationType.running || notificationType == NotificationType.paused)
-        if (progressBar && taskWorker.notificationProgress >= 0) {
-            if (taskWorker.notificationProgress <= 1) {
-                builder.setProgress(
-                    100, (taskWorker.notificationProgress * 100).roundToInt(), false
-                )
-            } else { // > 1 means indeterminate
-                builder.setProgress(100, 0, true)
-            }
+        val builder = buildBaseNotification(
+            context = taskWorker.appContext,
+            iconDrawable = iconDrawable,
+            showWhen = notificationType != NotificationType.running,
+            onlyAlertOnce = notificationType == NotificationType.running,
+            title = title,
+            body = body,
+            showProgressBar = showProgressBar,
+            progress = taskWorker.notificationProgress
+        )
+        if (notificationType == NotificationType.running) {
+            // Keep concurrent download notifications in a stable order
+            builder.setWhen(taskWorker.task.creationTime)
+                .setSortKey(taskWorker.task.taskId)
         }
         addNotificationActions(taskWorker, notificationType, builder)
         addToNotificationQueue(taskWorker, notificationType, builder)
@@ -828,19 +834,17 @@ object NotificationService {
      * 'numTotal' count is based on enqueued tasks, not on running tasks (which may be limited
      * by holdingQueue or OS restrictions).
      */
-    fun registerEnqueue(item: EnqueueItem, success: Boolean) {
+    suspend fun registerEnqueue(item: EnqueueItem, success: Boolean) {
         val notificationConfigJsonString = item.notificationConfigJsonString ?: return
         val notificationConfig =
-            bdJson.decodeFromString<NotificationConfig>(notificationConfigJsonString)
-        val groupNotificationId = notificationConfig.groupNotificationId
-        if (groupNotificationId.isNotEmpty()) {
-            // update the notification status for this task (requires a worker because we are
-            // not within a worker when this function is called)
-            createUpdateNotificationWorker(
+            runCatching { bdJson.decodeFromString<NotificationConfig>(notificationConfigJsonString) }
+                .getOrNull() ?: return
+        if (notificationConfig.groupNotificationId.isNotEmpty()) {
+            updateNotificationForTask(
                 context = item.context,
-                taskJson = bdJson.encodeToString(item.task),
+                task = item.task,
                 notificationConfigJson = notificationConfigJsonString,
-                taskStatusOrdinal = if (success) TaskStatus.enqueued.ordinal else TaskStatus.failed.ordinal
+                taskStatus = if (success) TaskStatus.enqueued else TaskStatus.failed
             )
         }
     }
@@ -886,21 +890,10 @@ object NotificationService {
                     addToNotificationQueueLocked(taskWorker) // removes notification
                 } else {
                     // need to show a notification
-                    if (!createdNotificationChannel) {
-                        createNotificationChannel(taskWorker.appContext)
-                    }
                     val iconDrawable = if (isFinished) {
                         if (hasError) R.drawable.outline_error_outline_24 else R.drawable.outline_download_done_24
                     } else {
-                        if (taskWorker.task.isDownloadTask()) R.drawable.outline_file_download_24 else R.drawable.outline_file_upload_24
-                    }
-                    val builder = Builder(
-                        taskWorker.appContext, notificationChannelId
-                    ).setPriority(NotificationCompat.PRIORITY_LOW).setSmallIcon(iconDrawable)
-                        .setShowWhen(isFinished)
-                        .setSilent(appIsInForeground())
-                    if (!isFinished) {
-                        builder.setOnlyAlertOnce(true)
+                        if (taskWorker.task.isDownloadTask() || taskWorker.task.isLogicalTask()) R.drawable.outline_file_download_24 else R.drawable.outline_file_upload_24
                     }
                     // title and body interpolation of tokens
                     val progress = groupNotification.progress
@@ -918,9 +911,6 @@ object NotificationService {
                         numFinished = numFinished,
                         numFailed = numFailed
                     )
-                    if (title.isNotEmpty()) {
-                        builder.setContentTitle(title)
-                    }
                     val body = replaceTokens(
                         notification.body,
                         taskWorker.task,
@@ -929,19 +919,18 @@ object NotificationService {
                         numFinished = numFinished,
                         numFailed = numFailed
                     )
-                    if (body.isNotEmpty()) {
-                        builder.setContentText(body)
-                    }
-                    // progress bar
-                    val progressBar =
+                    val showProgressBar =
                         groupNotification.notificationConfig.progressBar && (notification == groupNotification.notificationConfig.running)
-                    if (progressBar && progress >= 0) {
-                        if (progress <= 1) {
-                            builder.setProgress(100, (progress * 100).roundToInt(), false)
-                        } else { // > 1 means indeterminate
-                            builder.setProgress(100, 0, true)
-                        }
-                    }
+                    val builder = buildBaseNotification(
+                        context = taskWorker.appContext,
+                        iconDrawable = iconDrawable,
+                        showWhen = isFinished,
+                        onlyAlertOnce = !isFinished,
+                        title = title,
+                        body = body,
+                        showProgressBar = showProgressBar,
+                        progress = progress
+                    )
                     val groupNotificationType = if (isFinished) {
                         if (hasError) NotificationType.error else NotificationType.complete
                     } else NotificationType.running
@@ -982,6 +971,70 @@ object NotificationService {
     private fun notificationButtonText(context: Context, key: String, resId: Int): String =
         resolveNotificationButtonText(key) { context.getString(resId) }
 
+    private fun buildBaseNotification(
+        context: Context,
+        iconDrawable: Int,
+        showWhen: Boolean,
+        onlyAlertOnce: Boolean,
+        title: String,
+        body: String,
+        showProgressBar: Boolean,
+        progress: Double
+    ): Builder {
+        if (!createdNotificationChannel) {
+            createNotificationChannel(context)
+        }
+        val builder = Builder(context, notificationChannelId)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setSmallIcon(iconDrawable)
+            .setShowWhen(showWhen)
+            .setSilent(appIsInForeground())
+        if (onlyAlertOnce) {
+            builder.setOnlyAlertOnce(true)
+        }
+        if (title.isNotEmpty()) {
+            builder.setContentTitle(title)
+        }
+        if (body.isNotEmpty()) {
+            builder.setContentText(body)
+        }
+        if (showProgressBar && progress >= 0) {
+            if (progress <= 1) {
+                builder.setProgress(100, (progress * 100).roundToInt(), false)
+            } else {
+                builder.setProgress(100, 0, true)
+            }
+        }
+        return builder
+    }
+
+    private fun addBroadcastAction(
+        context: Context,
+        builder: Builder,
+        requestCode: Int,
+        action: String,
+        bundle: Bundle,
+        iconResId: Int,
+        labelKey: String,
+        labelResId: Int
+    ) {
+        val intent = Intent(context, NotificationReceiver::class.java).apply {
+            this.action = action
+            putExtra(NotificationReceiver.keyBundle, bundle)
+        }
+        val pendingIntent = PendingIntent.getBroadcast(
+            context,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        builder.addAction(
+            iconResId,
+            notificationButtonText(context, labelKey, labelResId),
+            pendingIntent
+        )
+    }
+
     /**
      * Add action to notification via buttons or tap
      *
@@ -997,120 +1050,61 @@ object NotificationService {
         // add buttons depending on notificationType
         when (notificationType) {
             NotificationType.running -> {
-                // cancel button when running
                 val cancelOrPauseBundle = Bundle().apply {
                     putString(NotificationReceiver.keyTaskId, taskWorker.task.taskId)
                 }
-                val cancelIntent =
-                    Intent(taskWorker.appContext, NotificationReceiver::class.java).apply {
-                        action = NotificationReceiver.actionCancelActive
-                        putExtra(NotificationReceiver.keyBundle, cancelOrPauseBundle)
-                    }
-                val cancelPendingIntent: PendingIntent = PendingIntent.getBroadcast(
-                    taskWorker.appContext,
-                    taskWorker.notificationId,
-                    cancelIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-                builder.addAction(
-                    R.drawable.outline_cancel_24,
-                    notificationButtonText(
-                        taskWorker.appContext,
-                        "Cancel",
-                        R.string.bg_downloader_cancel
-                    ),
-                    cancelPendingIntent
+                addBroadcastAction(
+                    context = taskWorker.appContext,
+                    builder = builder,
+                    requestCode = taskWorker.notificationId,
+                    action = NotificationReceiver.actionCancelActive,
+                    bundle = cancelOrPauseBundle,
+                    iconResId = R.drawable.outline_cancel_24,
+                    labelKey = "Cancel",
+                    labelResId = R.string.bg_downloader_cancel
                 )
                 if (taskWorker.taskCanResume && (taskWorker.notificationConfig?.paused != null)) {
-                    // pause button when running and paused notification configured
-                    val pauseIntent = Intent(
-                        taskWorker.appContext, NotificationReceiver::class.java
-                    ).apply {
-                        action = NotificationReceiver.actionPause
-                        putExtra(NotificationReceiver.keyBundle, cancelOrPauseBundle)
-                    }
-                    val pausePendingIntent: PendingIntent = PendingIntent.getBroadcast(
-                        taskWorker.appContext,
-                        taskWorker.notificationId,
-                        pauseIntent,
-                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                    )
-                    builder.addAction(
-                        R.drawable.outline_pause_24,
-                        notificationButtonText(
-                            taskWorker.appContext,
-                            "Pause",
-                            R.string.bg_downloader_pause
-                        ),
-                        pausePendingIntent
+                    addBroadcastAction(
+                        context = taskWorker.appContext,
+                        builder = builder,
+                        requestCode = taskWorker.notificationId,
+                        action = NotificationReceiver.actionPause,
+                        bundle = cancelOrPauseBundle,
+                        iconResId = R.drawable.outline_pause_24,
+                        labelKey = "Pause",
+                        labelResId = R.string.bg_downloader_pause
                     )
                 }
             }
 
             NotificationType.paused -> {
-                // cancel button
-                val cancelBundle = Bundle().apply {
+                val pausedBundle = Bundle().apply {
                     putString(NotificationReceiver.keyTaskId, taskWorker.task.taskId)
-                    putString(
-                        NotificationReceiver.keyTask, taskJsonString
-                    )
+                    putString(NotificationReceiver.keyTask, taskJsonString)
                     putString(
                         NotificationReceiver.keyNotificationConfig,
                         taskWorker.notificationConfigJsonString
                     )
                 }
-                val cancelIntent = Intent(
-                    taskWorker.appContext, NotificationReceiver::class.java
-                ).apply {
-                    action = NotificationReceiver.actionCancelInactive
-                    putExtra(NotificationReceiver.keyBundle, cancelBundle)
-                }
-                val cancelPendingIntent: PendingIntent = PendingIntent.getBroadcast(
-                    taskWorker.appContext,
-                    taskWorker.notificationId,
-                    cancelIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                addBroadcastAction(
+                    context = taskWorker.appContext,
+                    builder = builder,
+                    requestCode = taskWorker.notificationId,
+                    action = NotificationReceiver.actionCancelInactive,
+                    bundle = pausedBundle,
+                    iconResId = R.drawable.outline_cancel_24,
+                    labelKey = "Cancel",
+                    labelResId = R.string.bg_downloader_cancel
                 )
-                builder.addAction(
-                    R.drawable.outline_cancel_24,
-                    notificationButtonText(
-                        taskWorker.appContext,
-                        "Cancel",
-                        R.string.bg_downloader_cancel
-                    ),
-                    cancelPendingIntent
-                )
-                // resume button
-                val resumeBundle = Bundle().apply {
-                    putString(NotificationReceiver.keyTaskId, taskWorker.task.taskId)
-                    putString(
-                        NotificationReceiver.keyTask, taskJsonString
-                    )
-                    putString(
-                        NotificationReceiver.keyNotificationConfig,
-                        taskWorker.notificationConfigJsonString
-                    )
-                }
-                val resumeIntent = Intent(
-                    taskWorker.appContext, NotificationReceiver::class.java
-                ).apply {
-                    action = NotificationReceiver.actionResume
-                    putExtra(NotificationReceiver.keyBundle, resumeBundle)
-                }
-                val resumePendingIntent: PendingIntent = PendingIntent.getBroadcast(
-                    taskWorker.appContext,
-                    taskWorker.notificationId,
-                    resumeIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-                builder.addAction(
-                    R.drawable.outline_play_arrow_24,
-                    notificationButtonText(
-                        taskWorker.appContext,
-                        "Resume",
-                        R.string.bg_downloader_resume
-                    ),
-                    resumePendingIntent
+                addBroadcastAction(
+                    context = taskWorker.appContext,
+                    builder = builder,
+                    requestCode = taskWorker.notificationId,
+                    action = NotificationReceiver.actionResume,
+                    bundle = pausedBundle,
+                    iconResId = R.drawable.outline_play_arrow_24,
+                    labelKey = "Resume",
+                    labelResId = R.string.bg_downloader_resume
                 )
             }
 
@@ -1177,25 +1171,15 @@ object NotificationService {
             val cancelBundle = Bundle().apply {
                 putString(NotificationReceiver.keyGroupNotificationName, groupNotification.name)
             }
-            val cancelIntent =
-                Intent(taskWorker.appContext, NotificationReceiver::class.java).apply {
-                    action = NotificationReceiver.actionCancelActive
-                    putExtra(NotificationReceiver.keyBundle, cancelBundle)
-                }
-            val cancelPendingIntent: PendingIntent = PendingIntent.getBroadcast(
-                taskWorker.appContext,
-                groupNotification.notificationId,
-                cancelIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            builder.addAction(
-                R.drawable.outline_cancel_24,
-                notificationButtonText(
-                    taskWorker.appContext,
-                    "Cancel",
-                    R.string.bg_downloader_cancel
-                ),
-                cancelPendingIntent
+            addBroadcastAction(
+                context = taskWorker.appContext,
+                builder = builder,
+                requestCode = groupNotification.notificationId,
+                action = NotificationReceiver.actionCancelActive,
+                bundle = cancelBundle,
+                iconResId = R.drawable.outline_cancel_24,
+                labelKey = "Cancel",
+                labelResId = R.string.bg_downloader_cancel
             )
         }
     }
@@ -1631,44 +1615,15 @@ internal data class StoredNotificationTap(
     val createdAtMillis: Long
 )
 
-internal interface TapBackingStore {
-    fun get(key: String): String?
-    fun put(key: String, value: String)
-    fun remove(key: String)
-    fun getAllKeys(): Set<String>
-    fun size(): Int
-}
-
-internal class SqliteTapBackingStore(
-    private val store: KeyValueStore
-) : TapBackingStore {
-    override fun get(key: String): String? =
-        store.get(NativeStoreNamespaces.NOTIFICATION_TAPS, key)
-
-    override fun put(key: String, value: String) {
-        store.put(NativeStoreNamespaces.NOTIFICATION_TAPS, key, value)
-    }
-
-    override fun remove(key: String) {
-        store.delete(NativeStoreNamespaces.NOTIFICATION_TAPS, key)
-    }
-
-    override fun getAllKeys(): Set<String> =
-        store.keys(NativeStoreNamespaces.NOTIFICATION_TAPS)
-
-    override fun size(): Int =
-        store.count(NativeStoreNamespaces.NOTIFICATION_TAPS)
-}
-
 /**
- * Stores pending notification tap payloads locally keyed by notification ID and token
+ * Stores pending notification tap payloads locally keyed by notification ID and token,
+ * backed directly by [TaskStore] `notification_taps`.
  */
 internal class NotificationTapStoreEngine(
-    private val store: TapBackingStore,
+    private val store: TaskStore,
     private val clock: () -> Long = System::currentTimeMillis
 ) {
     companion object {
-        private const val KEY_PREFIX = "tap_"
         private const val TOKEN_BYTE_LENGTH = 32
         private const val MAX_ENTRIES_BEFORE_PRUNE = 50
         internal const val PRUNE_GRACE_MILLIS = 60_000L
@@ -1696,17 +1651,27 @@ internal class NotificationTapStoreEngine(
                 return existing.token
             }
             val token = generateToken()
+            val now = clock()
             val entry = StoredNotificationTap(
                 token = token,
                 taskJson = taskJson,
                 notificationConfigJson = notificationConfigJson,
                 notificationTypeOrdinal = notificationTypeOrdinal,
                 notificationId = notificationId,
-                createdAtMillis = clock()
+                createdAtMillis = now
             )
             cache[notificationId] = entry
-            store.put(keyFor(notificationId), bdJson.encodeToString(entry))
-            if (store.size() > MAX_ENTRIES_BEFORE_PRUNE && activeNotificationIds != null) {
+            store.putNotificationTap(
+                StoredNotificationTapRow(
+                    notificationId = notificationId,
+                    token = token,
+                    taskJson = taskJson,
+                    notificationConfigJson = notificationConfigJson,
+                    notificationType = notificationTypeOrdinal,
+                    updatedAtMs = now
+                )
+            )
+            if (store.countNotificationTaps() > MAX_ENTRIES_BEFORE_PRUNE && activeNotificationIds != null) {
                 pruneLocked(activeNotificationIds())
             }
             return token
@@ -1751,21 +1716,22 @@ internal class NotificationTapStoreEngine(
 
     private fun loadEntryLocked(notificationId: Int): StoredNotificationTap? {
         cache[notificationId]?.let { return it }
-        val key = keyFor(notificationId)
-        val raw = store.get(key) ?: return null
-        return try {
-            val decoded = bdJson.decodeFromString<StoredNotificationTap>(raw)
-            cache[notificationId] = decoded
-            decoded
-        } catch (_: Exception) {
-            store.remove(key)
-            null
-        }
+        val row = store.getNotificationTap(notificationId) ?: return null
+        val entry = StoredNotificationTap(
+            token = row.token,
+            taskJson = row.taskJson,
+            notificationConfigJson = row.notificationConfigJson,
+            notificationTypeOrdinal = row.notificationType,
+            notificationId = row.notificationId,
+            createdAtMillis = row.updatedAtMs
+        )
+        cache[notificationId] = entry
+        return entry
     }
 
     private fun removeLocked(notificationId: Int) {
         cache.remove(notificationId)
-        store.remove(keyFor(notificationId))
+        store.deleteNotificationTap(notificationId)
     }
 
     private fun pruneLocked(activeNotificationIds: Set<Int>?) {
@@ -1773,21 +1739,9 @@ internal class NotificationTapStoreEngine(
             return
         }
         val now = clock()
-        for (key in store.getAllKeys().toList()) {
-            if (!key.startsWith(KEY_PREFIX)) {
-                continue
-            }
-            val id = key.removePrefix(KEY_PREFIX).toIntOrNull()
-            if (id == null) {
-                store.remove(key)
-                continue
-            }
-            val entry = loadEntryLocked(id)
-            if (entry == null) {
-                cache.remove(id)
-                continue
-            }
-            if (id !in activeNotificationIds && (now - entry.createdAtMillis) > PRUNE_GRACE_MILLIS) {
+        for (row in store.getAllNotificationTaps()) {
+            val id = row.notificationId
+            if (id !in activeNotificationIds && (now - row.updatedAtMs) > PRUNE_GRACE_MILLIS) {
                 removeLocked(id)
             }
         }
@@ -1797,8 +1751,6 @@ internal class NotificationTapStoreEngine(
         return notificationTypeOrdinal == NotificationType.complete.ordinal ||
             notificationTypeOrdinal == NotificationType.error.ordinal
     }
-
-    private fun keyFor(notificationId: Int): String = "$KEY_PREFIX$notificationId"
 
     private fun generateToken(): String {
         val bytes = ByteArray(TOKEN_BYTE_LENGTH)
@@ -1820,7 +1772,7 @@ internal object NotificationTapStore {
     private fun getEngine(context: Context): NotificationTapStoreEngine {
         return engine ?: synchronized(this) {
             engine ?: NotificationTapStoreEngine(
-                SqliteTapBackingStore(NativeStore.getInstance(context))
+                TaskStoreProvider.getInstance(context)
             ).also { engine = it }
         }
     }

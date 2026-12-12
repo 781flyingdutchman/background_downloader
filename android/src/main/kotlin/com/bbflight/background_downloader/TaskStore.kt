@@ -149,6 +149,7 @@ internal interface TaskStore {
     fun putNotificationTap(row: StoredNotificationTapRow)
     fun getNotificationTap(notificationId: Int): StoredNotificationTapRow?
     fun getAllNotificationTaps(): List<StoredNotificationTapRow>
+    fun countNotificationTaps(): Int
     fun deleteNotificationTap(notificationId: Int): Boolean
 
     // Settings
@@ -186,6 +187,10 @@ internal object TaskStoreProvider {
                     kvStore = nativeStore,
                     taskStore = store
                 )
+                TaskStoreMigrator.migrateNotificationTapsIfNeeded(
+                    kvStore = nativeStore,
+                    taskStore = store
+                )
                 instance = store
                 store
             }
@@ -198,6 +203,7 @@ internal object TaskStoreConstants {
     const val EVENT_TYPE_PROGRESS = "progress"
     const val SETTING_MIGRATED_V1_TO_V2 = "migrated_v1_to_v2"
     const val SETTING_MIGRATED_LOGICAL_TASKS_V2 = "migrated_logical_tasks_v2"
+    const val SETTING_MIGRATED_NOTIFICATION_TAPS_V2 = "migrated_notification_taps_v2"
     const val SETTING_NEXT_UIDT_JOB_ID = "next_uidt_job_id"
     const val SQLITE_IN_CHUNK_SIZE = 500
     val activeStates: Set<TaskState> = setOf(
@@ -765,6 +771,14 @@ internal class SqliteTaskStore(
         return result
     }
 
+    override fun countNotificationTaps(): Int =
+        nativeStore.readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM notification_taps",
+            null
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursor.getInt(0) else 0
+        }
+
     override fun deleteNotificationTap(notificationId: Int): Boolean =
         synchronized(nativeStore.writeLock) {
             nativeStore.writableDatabase.delete(
@@ -1219,6 +1233,10 @@ internal class InMemoryTaskStore : TaskStore {
 
     override fun getAllNotificationTaps(): List<StoredNotificationTapRow> = synchronized(lock) {
         notificationTaps.values.toList()
+    }
+
+    override fun countNotificationTaps(): Int = synchronized(lock) {
+        notificationTaps.size
     }
 
     override fun deleteNotificationTap(notificationId: Int): Boolean = synchronized(lock) {
@@ -1789,6 +1807,47 @@ internal object TaskStoreMigrator {
             }
 
             taskStore.putSetting(TaskStoreConstants.SETTING_MIGRATED_LOGICAL_TASKS_V2, "1", nowMs)
+            true
+        }
+    }
+
+    /**
+     * Phase 4 idempotent migration: moves any remaining [NativeStoreNamespaces.NOTIFICATION_TAPS]
+     * entries into the normalized `notification_taps` table and clears the legacy namespace.
+     */
+    fun migrateNotificationTapsIfNeeded(
+        kvStore: KeyValueStore,
+        taskStore: TaskStore,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (taskStore.getSetting(TaskStoreConstants.SETTING_MIGRATED_NOTIFICATION_TAPS_V2) == "1") {
+            return false
+        }
+        return taskStore.inTransaction {
+            if (taskStore.getSetting(TaskStoreConstants.SETTING_MIGRATED_NOTIFICATION_TAPS_V2) == "1") {
+                return@inTransaction false
+            }
+            for ((key, raw) in kvStore.getAll(NativeStoreNamespaces.NOTIFICATION_TAPS)) {
+                val tap = runCatching { bdJson.decodeFromString<StoredNotificationTap>(raw) }
+                    .onFailure {
+                        Log.w(BDPlugin.TAG, "TaskStoreMigrator: skipping corrupt notification_tap $key: $it")
+                    }
+                    .getOrNull() ?: continue
+                if (taskStore.getNotificationTap(tap.notificationId) == null) {
+                    taskStore.putNotificationTap(
+                        StoredNotificationTapRow(
+                            notificationId = tap.notificationId,
+                            token = tap.token,
+                            taskJson = tap.taskJson,
+                            notificationConfigJson = tap.notificationConfigJson,
+                            notificationType = tap.notificationTypeOrdinal,
+                            updatedAtMs = tap.createdAtMillis
+                        )
+                    )
+                }
+            }
+            kvStore.clear(NativeStoreNamespaces.NOTIFICATION_TAPS)
+            taskStore.putSetting(TaskStoreConstants.SETTING_MIGRATED_NOTIFICATION_TAPS_V2, "1", nowMs)
             true
         }
     }
