@@ -311,6 +311,8 @@ internal class SqliteNativeStore(context: Context) :
     KeyValueStore {
 
     private val dbLock = Any()
+    internal val writeLock: Any
+        get() = dbLock
 
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
@@ -355,9 +357,130 @@ internal class SqliteNativeStore(context: Context) :
         db.execSQL(
             "CREATE INDEX IF NOT EXISTS idx_hq_group ON $HQ_TABLE_NAME ($COL_GROUP)"
         )
+        createV2Tables(db)
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            createV2Tables(db)
+        }
+    }
+
+    private fun createV2Tables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS tasks (
+                task_id                  TEXT PRIMARY KEY NOT NULL,
+                task_group               TEXT NOT NULL,
+                host                     TEXT NOT NULL,
+                task_type                TEXT NOT NULL,
+                parent_task_id           TEXT,
+                priority                 INTEGER NOT NULL,
+                creation_time            INTEGER NOT NULL,
+                state                    TEXT NOT NULL,
+                generation               INTEGER NOT NULL DEFAULT 1,
+                task_json                TEXT NOT NULL,
+                notification_config_json TEXT,
+                resume_data_json         TEXT,
+                can_resume               INTEGER,
+                next_run_at_ms           INTEGER,
+                retry_high_water_bytes   INTEGER NOT NULL DEFAULT 0,
+                retry_total_used         INTEGER NOT NULL DEFAULT 0,
+                dep_requires_status      INTEGER,
+                dep_matched_any          INTEGER NOT NULL DEFAULT 0,
+                composite_state_json     TEXT,
+                platform_ref             TEXT,
+                temp_file_path           TEXT,
+                created_at_ms            INTEGER NOT NULL,
+                updated_at_ms            INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_state_order ON tasks (state, priority ASC, creation_time ASC, task_id ASC)"
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_tasks_group ON tasks (task_group)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks (parent_task_id)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS task_dependencies (
+                task_id        TEXT NOT NULL,
+                depends_on_id  TEXT NOT NULL,
+                PRIMARY KEY (task_id, depends_on_id)
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_task_deps_depends_on ON task_dependencies (depends_on_id)"
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS recent_completions (
+                task_id        TEXT PRIMARY KEY NOT NULL,
+                status_ordinal INTEGER NOT NULL,
+                finished_at_ms INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_recent_completions_time ON recent_completions (finished_at_ms)"
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS undelivered_events (
+                event_type     TEXT NOT NULL,
+                task_id        TEXT NOT NULL,
+                payload        TEXT NOT NULL,
+                updated_at_ms  INTEGER NOT NULL,
+                PRIMARY KEY (event_type, task_id)
+            )
+            """.trimIndent()
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS notification_taps (
+                notification_id          INTEGER PRIMARY KEY NOT NULL,
+                token                    TEXT NOT NULL,
+                task_json                TEXT NOT NULL,
+                notification_config_json TEXT,
+                notification_type        INTEGER NOT NULL,
+                updated_at_ms            INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS settings (
+                key            TEXT PRIMARY KEY NOT NULL,
+                value          TEXT NOT NULL,
+                updated_at_ms  INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS task_records (
+                task_id            TEXT PRIMARY KEY NOT NULL,
+                task_group         TEXT NOT NULL,
+                status_ordinal     INTEGER NOT NULL,
+                progress           REAL NOT NULL,
+                expected_file_size INTEGER NOT NULL,
+                creation_time      INTEGER NOT NULL,
+                record_json        TEXT NOT NULL,
+                updated_at_ms      INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_task_records_group ON task_records (task_group)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_task_records_status ON task_records (status_ordinal)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_task_records_creation ON task_records (creation_time DESC)")
+    }
 
     // MARK: - KeyValueStore
 
@@ -705,7 +828,7 @@ internal class SqliteNativeStore(context: Context) :
 
     companion object {
         private const val DB_NAME = "com.bbflight.background_downloader.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
 
         private const val KV_TABLE_NAME = "kv_store"
         private const val COL_KV_NAMESPACE = "namespace"

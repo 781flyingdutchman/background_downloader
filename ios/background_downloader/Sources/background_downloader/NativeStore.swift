@@ -49,13 +49,24 @@ final class NativeStore {
     private static let deleteChunkSize = 500
     private static let migrationFlagKey = "migrated_legacy_prefs_v1"
 
+    private static let queueSpecificKey = DispatchSpecificKey<Void>()
+
     private let queue = DispatchQueue(label: "com.bbflight.background_downloader.nativeStore")
     private var db: OpaquePointer?
+    private var transactionDepth = 0
 
     init() {
-        queue.sync {
-            openDatabaseLocked()
+        queue.setSpecific(key: Self.queueSpecificKey, value: ())
+        onQueue {
+            openDefaultDatabaseLocked()
             migrateLegacyUserDefaultsLocked()
+        }
+    }
+
+    init(databasePath: String) {
+        queue.setSpecific(key: Self.queueSpecificKey, value: ())
+        onQueue {
+            openDatabaseLocked(at: URL(fileURLWithPath: databasePath), excludeFromBackup: false)
         }
     }
 
@@ -65,7 +76,85 @@ final class NativeStore {
         }
     }
 
-    private func openDatabaseLocked() {
+    private func onQueue<T>(_ body: () throws -> T) rethrows -> T {
+        if DispatchQueue.getSpecific(key: Self.queueSpecificKey) != nil {
+            return try body()
+        }
+        return try queue.sync(execute: body)
+    }
+
+    func withDatabase<T>(_ body: (OpaquePointer?) throws -> T) rethrows -> T {
+        try onQueue {
+            try body(db)
+        }
+    }
+
+    @discardableResult
+    func inTransaction<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
+        try onQueue {
+            guard let db else {
+                throw NSError(
+                    domain: "BackgroundDownloader.NativeStore",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "SQLite database unavailable"]
+                )
+            }
+            let depth = transactionDepth
+            if depth == 0 {
+                guard execLocked(db, "BEGIN IMMEDIATE;") else {
+                    throw NSError(
+                        domain: "BackgroundDownloader.NativeStore",
+                        code: 2,
+                        userInfo: [NSLocalizedDescriptionKey: "BEGIN IMMEDIATE failed"]
+                    )
+                }
+            } else {
+                guard execLocked(db, "SAVEPOINT sp_\(depth);") else {
+                    throw NSError(
+                        domain: "BackgroundDownloader.NativeStore",
+                        code: 2,
+                        userInfo: [NSLocalizedDescriptionKey: "SAVEPOINT sp_\(depth) failed"]
+                    )
+                }
+            }
+            transactionDepth = depth + 1
+            defer { transactionDepth = depth }
+            do {
+                let result = try body(db)
+                if depth == 0 {
+                    if !execLocked(db, "COMMIT;") {
+                        _ = execLocked(db, "ROLLBACK;")
+                        throw NSError(
+                            domain: "BackgroundDownloader.NativeStore",
+                            code: 3,
+                            userInfo: [NSLocalizedDescriptionKey: "COMMIT failed"]
+                        )
+                    }
+                } else {
+                    if !execLocked(db, "RELEASE SAVEPOINT sp_\(depth);") {
+                        _ = execLocked(db, "ROLLBACK TO SAVEPOINT sp_\(depth);")
+                        _ = execLocked(db, "RELEASE SAVEPOINT sp_\(depth);")
+                        throw NSError(
+                            domain: "BackgroundDownloader.NativeStore",
+                            code: 3,
+                            userInfo: [NSLocalizedDescriptionKey: "RELEASE SAVEPOINT failed"]
+                        )
+                    }
+                }
+                return result
+            } catch {
+                if depth == 0 {
+                    _ = execLocked(db, "ROLLBACK;")
+                } else {
+                    _ = execLocked(db, "ROLLBACK TO SAVEPOINT sp_\(depth);")
+                    _ = execLocked(db, "RELEASE SAVEPOINT sp_\(depth);")
+                }
+                throw error
+            }
+        }
+    }
+
+    private func openDefaultDatabaseLocked() {
         guard let appSupportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             os_log("NativeStore: Application Support directory unavailable", log: log, type: .error)
             return
@@ -80,7 +169,13 @@ final class NativeStore {
             os_log("NativeStore: Failed to create store directory: %@", log: log, type: .error, error.localizedDescription)
             return
         }
-        var dbUrl = storeDirUrl.appendingPathComponent(Self.dbFilename)
+        let dbUrl = storeDirUrl.appendingPathComponent(Self.dbFilename)
+        openDatabaseLocked(at: dbUrl, excludeFromBackup: true)
+    }
+
+    private func openDatabaseLocked(at dbUrl: URL, excludeFromBackup: Bool) {
+        let parentDir = dbUrl.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
         var handle: OpaquePointer?
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
         if sqlite3_open_v2(dbUrl.path, &handle, flags, nil) != SQLITE_OK {
@@ -92,9 +187,12 @@ final class NativeStore {
             return
         }
         db = handle
-        var fileValues = URLResourceValues()
-        fileValues.isExcludedFromBackup = true
-        try? dbUrl.setResourceValues(fileValues)
+        if excludeFromBackup {
+            var mutableUrl = dbUrl
+            var fileValues = URLResourceValues()
+            fileValues.isExcludedFromBackup = true
+            try? mutableUrl.setResourceValues(fileValues)
+        }
 
         exec("PRAGMA journal_mode=WAL;")
         exec("PRAGMA synchronous=NORMAL;")
@@ -120,6 +218,104 @@ final class NativeStore {
             """)
         exec("CREATE INDEX IF NOT EXISTS idx_hq_order ON holding_queue (priority ASC, created_at_ms ASC, task_id ASC);")
         exec("CREATE INDEX IF NOT EXISTS idx_hq_group ON holding_queue (group_name);")
+        createV2TablesLocked()
+    }
+
+    private func createV2TablesLocked() {
+        exec("""
+            CREATE TABLE IF NOT EXISTS tasks (
+                task_id                  TEXT PRIMARY KEY NOT NULL,
+                task_group               TEXT NOT NULL,
+                host                     TEXT NOT NULL,
+                task_type                TEXT NOT NULL,
+                parent_task_id           TEXT,
+                priority                 INTEGER NOT NULL,
+                creation_time            INTEGER NOT NULL,
+                state                    TEXT NOT NULL,
+                generation               INTEGER NOT NULL DEFAULT 1,
+                task_json                TEXT NOT NULL,
+                notification_config_json TEXT,
+                resume_data_json         TEXT,
+                can_resume               INTEGER,
+                next_run_at_ms           INTEGER,
+                retry_high_water_bytes   INTEGER NOT NULL DEFAULT 0,
+                retry_total_used         INTEGER NOT NULL DEFAULT 0,
+                dep_requires_status      INTEGER,
+                dep_matched_any          INTEGER NOT NULL DEFAULT 0,
+                composite_state_json     TEXT,
+                platform_ref             TEXT,
+                temp_file_path           TEXT,
+                created_at_ms            INTEGER NOT NULL,
+                updated_at_ms            INTEGER NOT NULL
+            );
+            """)
+        exec("CREATE INDEX IF NOT EXISTS idx_tasks_state_order ON tasks (state, priority ASC, creation_time ASC, task_id ASC);")
+        exec("CREATE INDEX IF NOT EXISTS idx_tasks_group ON tasks (task_group);")
+        exec("CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks (parent_task_id);")
+
+        exec("""
+            CREATE TABLE IF NOT EXISTS task_dependencies (
+                task_id        TEXT NOT NULL,
+                depends_on_id  TEXT NOT NULL,
+                PRIMARY KEY (task_id, depends_on_id)
+            );
+            """)
+        exec("CREATE INDEX IF NOT EXISTS idx_task_deps_depends_on ON task_dependencies (depends_on_id);")
+
+        exec("""
+            CREATE TABLE IF NOT EXISTS recent_completions (
+                task_id        TEXT PRIMARY KEY NOT NULL,
+                status_ordinal INTEGER NOT NULL,
+                finished_at_ms INTEGER NOT NULL
+            );
+            """)
+        exec("CREATE INDEX IF NOT EXISTS idx_recent_completions_time ON recent_completions (finished_at_ms);")
+
+        exec("""
+            CREATE TABLE IF NOT EXISTS undelivered_events (
+                event_type     TEXT NOT NULL,
+                task_id        TEXT NOT NULL,
+                payload        TEXT NOT NULL,
+                updated_at_ms  INTEGER NOT NULL,
+                PRIMARY KEY (event_type, task_id)
+            );
+            """)
+
+        exec("""
+            CREATE TABLE IF NOT EXISTS notification_taps (
+                notification_id          INTEGER PRIMARY KEY NOT NULL,
+                token                    TEXT NOT NULL,
+                task_json                TEXT NOT NULL,
+                notification_config_json TEXT,
+                notification_type        INTEGER NOT NULL,
+                updated_at_ms            INTEGER NOT NULL
+            );
+            """)
+
+        exec("""
+            CREATE TABLE IF NOT EXISTS settings (
+                key            TEXT PRIMARY KEY NOT NULL,
+                value          TEXT NOT NULL,
+                updated_at_ms  INTEGER NOT NULL
+            );
+            """)
+
+        exec("""
+            CREATE TABLE IF NOT EXISTS task_records (
+                task_id            TEXT PRIMARY KEY NOT NULL,
+                task_group         TEXT NOT NULL,
+                status_ordinal     INTEGER NOT NULL,
+                progress           REAL NOT NULL,
+                expected_file_size INTEGER NOT NULL,
+                creation_time      INTEGER NOT NULL,
+                record_json        TEXT NOT NULL,
+                updated_at_ms      INTEGER NOT NULL
+            );
+            """)
+        exec("CREATE INDEX IF NOT EXISTS idx_task_records_group ON task_records (task_group);")
+        exec("CREATE INDEX IF NOT EXISTS idx_task_records_status ON task_records (status_ordinal);")
+        exec("CREATE INDEX IF NOT EXISTS idx_task_records_creation ON task_records (creation_time DESC);")
+        exec("PRAGMA user_version = 2;")
     }
 
     private func migrateLegacyUserDefaultsLocked() {
@@ -172,7 +368,7 @@ final class NativeStore {
     // MARK: - KeyValueStore
 
     func put(namespace: NativeStoreNamespace, key: String, payload: String) {
-        queue.sync {
+        onQueue {
             guard let db else { return }
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
             upsertKvLocked(
@@ -187,21 +383,21 @@ final class NativeStore {
     }
 
     func get(namespace: NativeStoreNamespace, key: String) -> String? {
-        queue.sync {
+        onQueue {
             guard let db else { return nil }
             return getKvLocked(db: db, namespace: namespace.rawValue, key: key)
         }
     }
 
     func getAll(namespace: NativeStoreNamespace) -> [String: String] {
-        queue.sync {
+        onQueue {
             guard let db else { return [:] }
             return getAllKvLocked(db: db, namespace: namespace.rawValue)
         }
     }
 
     func keys(namespace: NativeStoreNamespace) -> Set<String> {
-        queue.sync {
+        onQueue {
             guard let db else { return [] }
             var result = Set<String>()
             var stmt: OpaquePointer?
@@ -219,7 +415,7 @@ final class NativeStore {
     }
 
     func pop(namespace: NativeStoreNamespace, key: String) -> String? {
-        queue.sync {
+        onQueue {
             guard let db else { return nil }
             guard execLocked(db, "BEGIN IMMEDIATE;") else { return nil }
             let existing = getKvLocked(db: db, namespace: namespace.rawValue, key: key)
@@ -241,7 +437,7 @@ final class NativeStore {
 
     @discardableResult
     func delete(namespace: NativeStoreNamespace, key: String) -> String? {
-        queue.sync {
+        onQueue {
             guard let db else { return nil }
             let existing = getKvLocked(db: db, namespace: namespace.rawValue, key: key)
             var stmt: OpaquePointer?
@@ -258,7 +454,7 @@ final class NativeStore {
     }
 
     func clear(namespace: NativeStoreNamespace) {
-        queue.sync {
+        onQueue {
             guard let db else { return }
             var stmt: OpaquePointer?
             if sqlite3_prepare_v2(db, "DELETE FROM kv_store WHERE namespace = ?;", -1, &stmt, nil) == SQLITE_OK {
@@ -272,7 +468,7 @@ final class NativeStore {
     }
 
     func popAll(namespace: NativeStoreNamespace) -> [String: String] {
-        queue.sync {
+        onQueue {
             guard let db else { return [:] }
             guard execLocked(db, "BEGIN IMMEDIATE;") else { return [:] }
             let map = getAllKvLocked(db: db, namespace: namespace.rawValue)
@@ -366,7 +562,7 @@ final class NativeStore {
             os_log("NativeStore: Failed to encode item %@", log: log, type: .error, item.task.taskId)
             return false
         }
-        return queue.sync {
+        return onQueue {
             guard let db else { return false }
             let existed = containsHqLocked(db: db, taskId: item.task.taskId)
             let sql = """
@@ -394,14 +590,14 @@ final class NativeStore {
     }
 
     func contains(_ taskId: String) -> Bool {
-        queue.sync {
+        onQueue {
             guard let db else { return false }
             return containsHqLocked(db: db, taskId: taskId)
         }
     }
 
     func count() -> Int {
-        queue.sync {
+        onQueue {
             guard let db else { return 0 }
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM holding_queue;", -1, &stmt, nil) == SQLITE_OK else {
@@ -414,7 +610,7 @@ final class NativeStore {
     }
 
     func get(_ taskId: String) -> EnqueueItem? {
-        queue.sync {
+        onQueue {
             guard let db else { return nil }
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, "SELECT payload FROM holding_queue WHERE task_id = ? LIMIT 1;", -1, &stmt, nil) == SQLITE_OK else {
@@ -431,7 +627,7 @@ final class NativeStore {
     }
 
     func allOrdered(group: String? = nil) -> [EnqueueItem] {
-        queue.sync {
+        onQueue {
             guard let db else { return [] }
             let sql: String
             if group != nil {
@@ -467,7 +663,7 @@ final class NativeStore {
     }
 
     func peekMetaOrdered() -> [HoldingQueueItemMeta] {
-        queue.sync {
+        onQueue {
             guard let db else { return [] }
             let sql = """
                 SELECT task_id, priority, created_at_ms, group_name, host FROM holding_queue
@@ -502,7 +698,7 @@ final class NativeStore {
 
     @discardableResult
     func delete(_ taskId: String) -> EnqueueItem? {
-        queue.sync {
+        onQueue {
             guard let db else { return nil }
             var stmt: OpaquePointer?
             var removed: EnqueueItem? = nil
@@ -527,7 +723,7 @@ final class NativeStore {
 
     func deleteAll(_ taskIds: [String]) -> [EnqueueItem] {
         guard !taskIds.isEmpty else { return [] }
-        return queue.sync {
+        return onQueue {
             guard let db else { return [] }
             var removed = [EnqueueItem]()
             _ = execLocked(db, "BEGIN IMMEDIATE;")
@@ -567,7 +763,7 @@ final class NativeStore {
     }
 
     func deleteByGroup(_ group: String) -> [EnqueueItem] {
-        queue.sync {
+        onQueue {
             guard let db else { return [] }
             _ = execLocked(db, "BEGIN IMMEDIATE;")
             defer { _ = execLocked(db, "COMMIT;") }
@@ -630,7 +826,7 @@ final class NativeStore {
     }
 
     @discardableResult
-    private func execLocked(_ db: OpaquePointer, _ sql: String) -> Bool {
+    func execLocked(_ db: OpaquePointer, _ sql: String) -> Bool {
         if sqlite3_exec(db, sql, nil, nil, nil) != SQLITE_OK {
             logError(db, context: sql)
             return false
@@ -638,7 +834,7 @@ final class NativeStore {
         return true
     }
 
-    private func logError(_ db: OpaquePointer, context: String) {
+    func logError(_ db: OpaquePointer, context: String) {
         let msg = String(cString: sqlite3_errmsg(db))
         os_log("NativeStore error (%@): %@", log: log, type: .error, context, msg)
     }
