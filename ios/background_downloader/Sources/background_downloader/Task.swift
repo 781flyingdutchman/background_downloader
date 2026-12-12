@@ -16,7 +16,7 @@ import Foundation
 /// or `BDPlugin.onNativeTaskProgressChange`) must account for the fact that two
 /// `Task` instances with the same `taskId` compare equal even if other properties
 /// (such as `filename`, `url`, or `retriesRemaining`) have changed.
-public struct Task : Encodable, Hashable {
+public struct Task : Encodable, Hashable, Sendable {
     public var taskId: String = "\(Int.random(in: 1..<(1 << 32)))"
     public var url: String
     public var urls: [String]? = []

@@ -51,34 +51,35 @@ func scheduleParallelDownload(task: Task, taskDescription: String, baseRequest: 
                 request = updatedRequest
             }
         }
-        let parallelDownload = ParallelDownloader(task: effectiveTask)
+        // a constant, so the completion handler below can capture it
+        let startedTask = effectiveTask
         let session = UrlSessionDelegate.createConfiguredForegroundSession()
         return await withCheckedContinuation { continuation in
             let dataTask = session.dataTask(with: request) { (data, response, error) in
                 if let httpResponse = response as? HTTPURLResponse, error == nil {
                     if httpResponse.statusCode == 404 {
-                        os_log("URL not found for taskId %@", log: log, type: .info, effectiveTask.taskId)
+                        os_log("URL not found for taskId %@", log: log, type: .info, startedTask.taskId)
                     }
-                    else if !parallelDownload.start(responseStatusCode: httpResponse.statusCode, contentLengthFromHeader: Int64(httpResponse.value(forHTTPHeaderField: "Content-Length") ?? "-1") ?? -1, responseHeaders: httpResponse.allHeaderFields ) {
+                    else if !ParallelDownloader(task: startedTask).start(responseStatusCode: httpResponse.statusCode, contentLengthFromHeader: Int64(httpResponse.value(forHTTPHeaderField: "Content-Length") ?? "-1") ?? -1, responseHeaders: httpResponse.allHeaderFields ) {
                         os_log("Cannot chunk or enqueue download", log: log, type: .info)
                     } else {
                         _Concurrency.Task {
-                            let isHeld = await BDPlugin.currentHoldingQueue()?.isEnqueued(effectiveTask.taskId) ?? false
+                            let isHeld = await BDPlugin.currentHoldingQueue()?.isEnqueued(startedTask.taskId) ?? false
                             if !isHeld {
                                 // only send .enqueued if we didn't already do that when
                                 // enqueueing with the holdingQueue
-                                processStatusUpdate(task: effectiveTask, status: TaskStatus.enqueued)
+                                processStatusUpdate(task: startedTask, status: TaskStatus.enqueued)
                             }
                             continuation.resume(returning: true)
                         }
                         return
                     }
                 } else {
-                    os_log("Error making HEAD request for taskId %@", log: log, type: .info, effectiveTask.taskId)
+                    os_log("Error making HEAD request for taskId %@", log: log, type: .info, startedTask.taskId)
                 }
                 continuation.resume(returning: false)
             }
-            dataTask.priority = 1 - Float(effectiveTask.priority) / 10
+            dataTask.priority = 1 - Float(startedTask.priority) / 10
             dataTask.resume()
             session.finishTasksAndInvalidate()
         }
@@ -232,7 +233,7 @@ public class ParallelDownloader: NSObject {
                 enqueuedChunkIds.append(chunk.task.taskId)
             } else {
                 if !enqueuedChunkIds.isEmpty {
-                    await BDPlugin.instance.cancelTasksNatively(taskIds: enqueuedChunkIds)
+                    _ = await BDPlugin.instance.cancelTasksNatively(taskIds: enqueuedChunkIds)
                 }
                 ParallelDownloader.removeDownload(for: parentTask.taskId)
                 return false
@@ -582,7 +583,7 @@ public class ParallelDownloader: NSObject {
         let chunkTasks = stateLock.withLock { chunks.map { $0.task } }
         let chunkIds = chunkTasks.map { $0.taskId }
         _Concurrency.Task {
-            await BDPlugin.instance.cancelTasksNatively(taskIds: chunkIds)
+            _ = await BDPlugin.instance.cancelTasksNatively(taskIds: chunkIds)
             for chunkTask in chunkTasks {
                 NativeStore.shared.deleteResumeData(taskId: chunkTask.taskId)
                 if let chunkPath = getFilePath(for: chunkTask) {

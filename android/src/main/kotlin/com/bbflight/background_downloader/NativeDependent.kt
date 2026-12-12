@@ -205,7 +205,7 @@ internal object NativeDependent {
         if (deps.isEmpty()) {
             return EnqueueDependencyDecision.StartImmediately
         }
-        val reqOrdinal = task.options?.startAfterRequires
+        val reqOrdinal = task.options.startAfterRequires
         val requiredStatus = if (reqOrdinal != null) {
             val status = TaskStatus.entries.getOrNull(reqOrdinal)
             if (status == null || !status.isFinalState()) {

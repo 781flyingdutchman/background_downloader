@@ -183,15 +183,13 @@ func getMimeType(fromFilename filename: String) -> String {
 /// Returns the root view controller of the app, or nil if it cannot be found
 /// Handles both the old AppDelegate (window) and the new SceneDelegate (connectedScenes) ways of getting the window
 func getRootViewController() -> UIViewController? {
-    if #available(iOS 13, *) {
-        let window = UIApplication.shared.connectedScenes
-            .filter { $0.activationState == .foregroundActive }
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap { $0.windows }
-            .first { $0.isKeyWindow }
-        if let root = window?.rootViewController {
-            return root
-        }
+    let windowScenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    // prefer the key window of the foreground scene, then that of any connected scene
+    let keyWindow = { (scenes: [UIWindowScene]) in
+        scenes.flatMap { $0.windows }.first { $0.isKeyWindow }
     }
-    return UIApplication.shared.keyWindow?.rootViewController ?? UIApplication.shared.delegate?.window??.rootViewController
+    let window = keyWindow(windowScenes.filter { $0.activationState == .foregroundActive })
+    return window?.rootViewController
+        ?? keyWindow(windowScenes)?.rootViewController
+        ?? UIApplication.shared.delegate?.window??.rootViewController
 }

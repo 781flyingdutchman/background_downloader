@@ -623,7 +623,7 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
         val tempFile = if (tempFilePath.isNotEmpty()) File(tempFilePath) else null
         val hasTempFile = tempFile != null && tempFile.exists()
         val verifiedBytes = if (hasTempFile) {
-            kotlin.math.min(bytesTotal + startByte, tempFile!!.length())
+            kotlin.math.min(bytesTotal + startByte, tempFile.length())
         } else {
             0L
         }

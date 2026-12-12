@@ -58,7 +58,7 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
             if let statusUpdate = await invokeBeforeTaskStartCallback(task: bgdTask) {
                 os_log("TaskId %@ interrupted by beforeTaskStart callback", log: log, type: .info, bgdTask.taskId)
                 BDPlugin.propertyLock.withLock( {
-                    BDPlugin.taskIdsProgrammaticallyCanceledBeforeStart.insert(bgdTask.taskId)
+                    _ = BDPlugin.taskIdsProgrammaticallyCanceledBeforeStart.insert(bgdTask.taskId)
                 })
                 processStatusUpdate(task: bgdTask,
                                     status: statusUpdate.taskStatus,
@@ -317,7 +317,7 @@ public class UrlSessionDelegate : NSObject, URLSessionDelegate, URLSessionDownlo
             // response can be nil in cases when progressInfo is nil due to app resuming in foreground
             if let response = downloadTask.response as? HTTPURLResponse {
                 BDPlugin.propertyLock.withLock( {
-                    BDPlugin.initialResponseDataProcessed.insert(task.taskId)
+                    _ = BDPlugin.initialResponseDataProcessed.insert(task.taskId)
                 })
                 // get suggested filename if needed
                 let (filename, uri) = isUriTask(task: task)

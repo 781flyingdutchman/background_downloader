@@ -31,7 +31,7 @@ public enum SharedStorage: Int {
 /// Prior to iOS 14, use NSPhotoLibraryUsageDescription
 public func photosAccessAuthorized(addOnly: Bool) async -> Bool {
     let permissionType: PermissionType = addOnly ? .iosAddToPhotoLibrary : .iosChangePhotoLibrary
-    var authStatus = await getPermissionStatus(for: permissionType)
+    let authStatus = await getPermissionStatus(for: permissionType)
     if (authStatus == .granted) {
         return true
     }

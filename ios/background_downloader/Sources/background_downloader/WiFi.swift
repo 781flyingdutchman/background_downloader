@@ -131,8 +131,8 @@ class WiFiQueue {
     /// Re-enqueue this task and associated data. Nil signals end of batch
     func reEnqueue(_ enqueueItem: EnqueueItem?) {
         _Concurrency.Task {
-            await reEnqueueProcessor.enqueue(enqueueItem) { [weak self] in
-                self?.reEnqueuesDone()
+            await reEnqueueProcessor.enqueue(enqueueItem) {
+                self.reEnqueuesDone()
             }
         }
     }

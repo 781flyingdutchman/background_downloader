@@ -1,6 +1,5 @@
 package com.bbflight.background_downloader
 
-import android.app.job.JobInfo
 import android.app.job.JobScheduler
 import android.content.Context
 import android.net.NetworkCapabilities
@@ -158,10 +157,10 @@ class RequireWiFiChange(
                 try {
                     val task = bdJson.decodeFromString<Task>(taskJson)
                     if (task.isDownloadTask() || task.isUploadTask()) {
+                        val requiredNetwork = jobInfo.requiredNetwork
                         val jobRequiresWifi =
-                            (Build.VERSION.SDK_INT >= 28 &&
-                                jobInfo.requiredNetwork?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) ||
-                                jobInfo.networkType == JobInfo.NETWORK_TYPE_UNMETERED
+                            requiredNetwork?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
+                                requiredNetwork?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == true
                         if (BDPlugin.taskRequiresWifi(task) != jobRequiresWifi) {
                             if (BDPlugin.activeUidtJobTaskIds.contains(task.taskId)) {
                                 if (rescheduleRunningTasks && task.isDownloadTask()) {

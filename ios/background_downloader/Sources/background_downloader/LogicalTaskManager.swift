@@ -544,7 +544,7 @@ final class LogicalTaskManager: @unchecked Sendable {
                 record.subTasksJson.removeValue(forKey: subId)
                 let weight = record.subTaskWeights.removeValue(forKey: subId)
                 self.stateLock.withLock {
-                    self.subTaskProgress[parentId]?.removeValue(forKey: subId)
+                    _ = self.subTaskProgress[parentId]?.removeValue(forKey: subId)
                 }
                 if status == .complete {
                     if let weight {
@@ -771,7 +771,7 @@ final class LogicalTaskManager: @unchecked Sendable {
         }
         for subId in idsToPause {
             stateLock.withLock {
-                suppressedPauseSubTaskIds.insert(subId)
+                _ = suppressedPauseSubTaskIds.insert(subId)
             }
             let paused = await BDPlugin.instance.pauseSingleTask(taskId: subId)
             if paused {
