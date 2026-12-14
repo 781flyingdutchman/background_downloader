@@ -118,6 +118,13 @@ actor GroupNotification {
         registry.removeValue(forKey: name)
     }
 
+    /// Removes all group notifications from the registry (for testing only).
+    static func removeAll() {
+        registryLock.lock()
+        defer { registryLock.unlock() }
+        registry.removeAll()
+    }
+
     let name: String
     let notificationConfig: NotificationConfig
     

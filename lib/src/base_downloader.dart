@@ -1021,6 +1021,14 @@ abstract base class BaseDownloader {
     String contentDisposition,
   );
 
+  /// Returns currently active/delivered OS notifications for this app (Android/iOS testing only)
+  @visibleForTesting
+  Future<List<Map<String, dynamic>>> testActiveNotifications() async => [];
+
+  /// Cancels all active/delivered OS notifications and resets notification group state (testing only)
+  @visibleForTesting
+  Future<void> testCancelAllNotifications() async {}
+
   // Helper methods
 
   /// Closes the [updates] stream and re-initializes the [StreamController]

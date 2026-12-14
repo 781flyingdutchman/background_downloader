@@ -246,6 +246,10 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 methodForceFailPostOnBackgroundChannel(call: call, result: result)
             case "testSuggestedFilename":
                 methodTestSuggestedFilename(call: call, result: result)
+            case "testActiveNotifications":
+                await methodTestActiveNotifications(result: result)
+            case "testCancelAllNotifications":
+                methodTestCancelAllNotifications(result: result)
             default:
                 os_log("Invalid method: %@", log: log, type: .error, call.method)
                 result(FlutterMethodNotImplemented)
@@ -807,6 +811,39 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         }
         let resultTask = taskWithSuggestedFilenameFromResponseHeaders(task: task, responseHeaders: ["Content-Disposition" : contentDisposition], unique: true)
         result(resultTask.filename)
+    }
+
+    /// Returns currently delivered OS notifications for this app (for testing only)
+    private func methodTestActiveNotifications(result: @escaping FlutterResult) async {
+        let center = UNUserNotificationCenter.current()
+        let delivered = await center.deliveredNotifications()
+        let categories = await center.notificationCategories()
+        var actionsByCategory: [String: [String]] = [:]
+        for category in categories {
+            actionsByCategory[category.identifier] = category.actions.map { $0.title }
+        }
+        let items: [[String: Any]] = delivered.map { notification in
+            let content = notification.request.content
+            return [
+                "id": notification.request.identifier,
+                "title": content.title,
+                "body": content.body,
+                "categoryIdentifier": content.categoryIdentifier,
+                "progress": -1,
+                "progressMax": -1,
+                "indeterminate": false,
+                "actions": actionsByCategory[content.categoryIdentifier] ?? [],
+                "isForeground": false
+            ]
+        }
+        result(items)
+    }
+
+    /// Removes all delivered OS notifications and clears group notification state (for testing only)
+    private func methodTestCancelAllNotifications(result: @escaping FlutterResult) {
+        UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+        GroupNotification.removeAll()
+        result(nil)
     }
     
     /// Store rawHandle for callbackDispatcher in UserDefaults

@@ -1,6 +1,8 @@
 package com.bbflight.background_downloader
 
 import android.app.Activity
+import android.app.Notification
+import android.app.NotificationManager
 import android.app.job.JobScheduler
 import android.content.Context
 import android.content.Intent
@@ -399,6 +401,8 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                     )
 
                     "testSuggestedFilename" -> methodTestSuggestedFilename(call)
+                    "testActiveNotifications" -> methodTestActiveNotifications()
+                    "testCancelAllNotifications" -> methodTestCancelAllNotifications()
 
                     else -> throw MethodCallException(
                         "notImplemented",
@@ -1175,6 +1179,48 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
         ) else mutableMapOf("" to mutableListOf())
         val t = task.withSuggestedFilenameFromResponseHeaders(applicationContext, h)
         return t.filename
+    }
+
+    /**
+     * Returns currently active OS notifications for this app (for testing only)
+     */
+    private fun methodTestActiveNotifications(): List<Map<String, Any>> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            return emptyList()
+        }
+        val manager =
+            applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        return manager.activeNotifications.map { sbn ->
+            val notification = sbn.notification
+            val extras = notification.extras
+            val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
+            val body = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
+            val progress = extras?.getInt(Notification.EXTRA_PROGRESS, -1) ?: -1
+            val progressMax = extras?.getInt(Notification.EXTRA_PROGRESS_MAX, -1) ?: -1
+            val indeterminate =
+                extras?.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false) ?: false
+            val actions =
+                notification.actions?.map { it.title?.toString() ?: "" } ?: emptyList<String>()
+            val isForeground = (notification.flags and Notification.FLAG_FOREGROUND_SERVICE) != 0
+            mapOf(
+                "id" to sbn.id,
+                "title" to title,
+                "body" to body,
+                "progress" to progress,
+                "progressMax" to progressMax,
+                "indeterminate" to indeterminate,
+                "actions" to actions,
+                "isForeground" to isForeground
+            )
+        }
+    }
+
+    /**
+     * Cancels all active OS notifications and clears notification service state (for testing only)
+     */
+    private suspend fun methodTestCancelAllNotifications(): Any? {
+        NotificationService.clearAllForTesting(applicationContext)
+        return null
     }
 
     /**

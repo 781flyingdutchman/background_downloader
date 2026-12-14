@@ -563,6 +563,19 @@ abstract base class NativeDownloader extends BaseDownloader {
       '';
 
   @override
+  Future<List<Map<String, dynamic>>> testActiveNotifications() async {
+    final raw = await methodChannel.invokeMethod<List<dynamic>>(
+      'testActiveNotifications',
+    );
+    return raw?.map((e) => Map<String, dynamic>.from(e as Map)).toList() ?? [];
+  }
+
+  @override
+  Future<void> testCancelAllNotifications() async {
+    await methodChannel.invokeMethod('testCancelAllNotifications');
+  }
+
+  @override
   Future<(String, String)> configureItem((String, dynamic) configItem) async {
     switch (configItem) {
       case (Config.requestTimeout, final Duration? duration):

@@ -1697,6 +1697,18 @@ object NotificationService {
         }
         return null
     }
+
+    /**
+     * Cancels all notifications and clears pending/group notification state (for testing only)
+     */
+    internal suspend fun clearAllForTesting(context: Context) {
+        mutex.withLock {
+            pendingNotifications.clear()
+        }
+        groupNotifications.clear()
+        removedNotificationIds.clear()
+        NotificationManagerCompat.from(context).cancelAll()
+    }
 }
 
 /** Holds data required to construct a notification */

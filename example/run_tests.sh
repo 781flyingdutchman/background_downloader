@@ -423,6 +423,18 @@ for i in "${!RESOLVED_DEVICE_IDS[@]}"; do
       continue
     fi
 
+    if [ "$test_name" = "notifications_test.dart" ]; then
+      ADB_BIN=$(command -v adb 2>/dev/null || echo "${ANDROID_HOME:-$HOME/Library/Android/sdk}/platform-tools/adb")
+      if [ -x "$ADB_BIN" ] && { [ "$device_label" = "Android" ] || "$ADB_BIN" -s "$device_id" get-state >/dev/null 2>&1; }; then
+        APK_PATH="build/app/outputs/flutter-apk/app-debug.apk"
+        if [ ! -f "$APK_PATH" ]; then
+          flutter build apk --debug -t "$test_file" > /dev/null 2>&1 || true
+        fi
+        "$ADB_BIN" -s "$device_id" install -r -g "$APK_PATH" > /dev/null 2>&1 || true
+        "$ADB_BIN" -s "$device_id" shell pm grant com.bbflight.background_downloader_example android.permission.POST_NOTIFICATIONS > /dev/null 2>&1 || true
+      fi
+    fi
+
     echo "Running test: $test_name on device: $device_id..."
     TEST_START_TIME=$(date +%s)
     set -o pipefail
