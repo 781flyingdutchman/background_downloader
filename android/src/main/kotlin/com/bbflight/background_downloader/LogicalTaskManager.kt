@@ -809,6 +809,53 @@ object LogicalTaskManager {
         }
     }
 
+    internal data class ParentNotificationSnapshot(
+        val parentTask: Task,
+        val progress: Double
+    )
+
+    private fun resolveParentConfigJson(record: LogicalTaskRecord): String? =
+        record.notificationConfigJsonString
+            ?: BDPlugin.notificationConfigJsonStrings[record.task.taskId]
+
+    /**
+     * Returns the parent [NotificationConfig] JSON string to forward to [subTask]
+     * so download/upload sub-tasks qualify for foreground/UIDT execution on Android,
+     * or null for control [DataTask]s or parents without a `running` notification.
+     */
+    internal fun resolveSubTaskNotificationConfigJson(
+        record: LogicalTaskRecord,
+        subTask: Task
+    ): String? {
+        if (!subTask.isDownloadTask() && !subTask.isUploadTask()) {
+            return null
+        }
+        val configJson = resolveParentConfigJson(record) ?: return null
+        val config = runCatching {
+            bdJson.decodeFromString<NotificationConfig>(configJson)
+        }.getOrNull() ?: return null
+        return if (config.running != null) configJson else null
+    }
+
+    /**
+     * Returns the latest parent [Task] and aggregate progress for rendering a
+     * foreground/UIDT notification owned by [parentTaskId], falling back to [TaskStore]
+     * after process restarts before in-memory state is rehydrated.
+     */
+    internal fun getParentNotificationSnapshot(
+        context: Context,
+        parentTaskId: String
+    ): ParentNotificationSnapshot? {
+        activeRecords[parentTaskId]?.let { record ->
+            val progress = lastProgressEmitValue[parentTaskId] ?: record.baseProgress
+            return ParentNotificationSnapshot(record.task, progress)
+        }
+        val stored = TaskStoreProvider.getInstance(context).getTask(parentTaskId) ?: return null
+        val parentTask = runCatching { bdJson.decodeFromString<Task>(stored.taskJson) }.getOrNull()
+            ?: return null
+        return ParentNotificationSnapshot(parentTask, 2.0)
+    }
+
     private suspend fun scheduleSubTaskEnqueue(
         context: Context,
         record: LogicalTaskRecord,
@@ -822,7 +869,7 @@ object LogicalTaskManager {
             TaskCoordinator.submit(
                 context = context,
                 task = subTask,
-                notificationConfigJsonString = null,
+                notificationConfigJsonString = resolveSubTaskNotificationConfigJson(record, subTask),
                 resumeData = resumeData,
                 isResume = resumeData != null,
                 bypassHoldingQueue = false,
@@ -850,7 +897,7 @@ object LogicalTaskManager {
                 TaskCoordinator.submit(
                     context = context,
                     task = subTask,
-                    notificationConfigJsonString = null,
+                    notificationConfigJsonString = resolveSubTaskNotificationConfigJson(current, subTask),
                     resumeData = resumeData,
                     isResume = resumeData != null,
                     bypassHoldingQueue = false,
@@ -918,9 +965,7 @@ object LogicalTaskManager {
         progress: Double,
         timeRemaining: Long = -1000L
     ) {
-        val configJson = record.notificationConfigJsonString
-            ?: BDPlugin.notificationConfigJsonStrings[record.task.taskId]
-            ?: return
+        val configJson = resolveParentConfigJson(record) ?: return
         val config = try {
             bdJson.decodeFromString<NotificationConfig>(configJson)
         } catch (_: Exception) {

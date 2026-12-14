@@ -753,6 +753,16 @@ object NotificationService {
     ) {
         val notificationConfig = taskWorker.notificationConfig ?: return
         val notificationType = notificationTypeForTaskStatus(taskStatus)
+        val logicalParentId = taskWorker.task.logicalParentId()
+        if (logicalParentId != null) {
+            updateLogicalSubTaskForegroundNotification(
+                taskWorker = taskWorker,
+                logicalParentId = logicalParentId,
+                notificationConfig = notificationConfig,
+                notificationType = notificationType
+            )
+            return
+        }
         val groupNotificationId = notificationConfig.groupNotificationId
         if (groupNotificationId.isNotEmpty()) {
             if (progress == 2.0 && timeRemaining == -1000L) {
@@ -828,6 +838,120 @@ object NotificationService {
     }
 
     /**
+     * Binds a foreground/UIDT sub-task worker's notification to its parent [LogicalTask]
+     * notification ID and aggregate content without creating per-chunk notifications or
+     * mutating [groupNotifications] task counts.
+     */
+    private suspend fun updateLogicalSubTaskForegroundNotification(
+        taskWorker: TaskJobContext,
+        logicalParentId: String,
+        notificationConfig: NotificationConfig,
+        notificationType: NotificationType
+    ) {
+        if (notificationType != NotificationType.running || !taskWorker.runInForeground) {
+            return
+        }
+        val runningSpec = notificationConfig.running ?: return
+        val parentSnapshot = LogicalTaskManager.getParentNotificationSnapshot(
+            taskWorker.appContext,
+            logicalParentId
+        )
+        val parentTask = parentSnapshot?.parentTask ?: taskWorker.task
+        val parentProgress = parentSnapshot?.progress ?: 2.0
+        val groupNotificationId = notificationConfig.groupNotificationId
+        val parentNotificationId = if (groupNotificationId.isNotEmpty()) {
+            "groupNotification$groupNotificationId".hashCode()
+        } else {
+            logicalParentId.hashCode()
+        }
+        taskWorker.notificationId = parentNotificationId
+        val renderContext = StandaloneNotificationContext(
+            context = taskWorker.appContext,
+            task = parentTask,
+            notificationConfig = notificationConfig,
+            notificationConfigJsonString = taskWorker.notificationConfigJsonString
+        ).apply {
+            notificationId = parentNotificationId
+            notificationProgress = parentProgress
+            taskCanResume = parentTask.allowPause
+        }
+        if (groupNotificationId.isNotEmpty()) {
+            mutex.withLock {
+                val existingGroup = groupNotifications[groupNotificationId]
+                val displayProgress = existingGroup?.progress ?: parentProgress
+                val numTotal = existingGroup?.numTotal ?: 1
+                val numFinished = existingGroup?.numFinished ?: 0
+                val numFailed = existingGroup?.numFailed ?: 0
+                val groupSpec = existingGroup?.notificationConfig?.running ?: runningSpec
+                val showProgressBar =
+                    (existingGroup?.notificationConfig?.progressBar ?: notificationConfig.progressBar)
+                val iconDrawable =
+                    if (parentTask.isDownloadTask() || parentTask.isLogicalTask()) {
+                        R.drawable.outline_file_download_24
+                    } else {
+                        R.drawable.outline_file_upload_24
+                    }
+                val builder = buildBaseNotification(
+                    context = taskWorker.appContext,
+                    iconDrawable = iconDrawable,
+                    showWhen = false,
+                    onlyAlertOnce = true,
+                    title = replaceTokens(
+                        groupSpec.title,
+                        parentTask,
+                        displayProgress,
+                        numTotal = numTotal,
+                        numFinished = numFinished,
+                        numFailed = numFailed
+                    ),
+                    body = replaceTokens(
+                        groupSpec.body,
+                        parentTask,
+                        displayProgress,
+                        numTotal = numTotal,
+                        numFinished = numFinished,
+                        numFailed = numFailed
+                    ),
+                    showProgressBar = showProgressBar,
+                    progress = displayProgress
+                )
+                if (existingGroup != null) {
+                    addGroupNotificationActions(
+                        renderContext,
+                        NotificationType.running,
+                        existingGroup,
+                        builder
+                    )
+                } else {
+                    addTapIntent(renderContext, "", NotificationType.running, builder)
+                }
+                addToNotificationQueueLocked(taskWorker, NotificationType.running, builder)
+            }
+            return
+        }
+        val iconDrawable =
+            if (parentTask.isDownloadTask() || parentTask.isLogicalTask()) {
+                R.drawable.outline_file_download_24
+            } else {
+                R.drawable.outline_file_upload_24
+            }
+        val builder = buildBaseNotification(
+            context = taskWorker.appContext,
+            iconDrawable = iconDrawable,
+            showWhen = false,
+            onlyAlertOnce = true,
+            title = replaceTokens(runningSpec.title, parentTask, parentProgress),
+            body = replaceTokens(runningSpec.body, parentTask, parentProgress),
+            showProgressBar = notificationConfig.progressBar,
+            progress = parentProgress
+        )
+        builder.setWhen(parentTask.creationTime)
+            .setSortKey(parentTask.taskId)
+        addNotificationActions(renderContext, NotificationType.running, builder)
+        addToNotificationQueue(taskWorker, NotificationType.running, builder)
+    }
+
+    /**
      * Register that [item] was enqueued, with [success] or failure
      *
      * This is only relevant for tasks that are part of a group notification, so that the
@@ -835,6 +959,9 @@ object NotificationService {
      * by holdingQueue or OS restrictions).
      */
     suspend fun registerEnqueue(item: EnqueueItem, success: Boolean) {
+        if (item.task.logicalParentId() != null) {
+            return
+        }
         val notificationConfigJsonString = item.notificationConfigJsonString ?: return
         val notificationConfig =
             runCatching { bdJson.decodeFromString<NotificationConfig>(notificationConfigJsonString) }

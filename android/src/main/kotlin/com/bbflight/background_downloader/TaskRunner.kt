@@ -401,9 +401,11 @@ open class TaskRunner(
                     )
                     val rowAfter = TaskStoreProvider.getInstance(context.appContext).getTask(task.taskId)
                     if (!outcome.willRetry &&
+                        task.logicalParentId() == null &&
                         (!outcome.stale || (finalStatus == TaskStatus.canceled && rowAfter == null))
                     ) {
-                        // Update notification unless retrying or superseded by a newer generation run
+                        // Update notification unless retrying, superseded by a newer generation run,
+                        // or owned by a parent LogicalTask (which updates/removes the shared notification).
                         context.updateNotification(task, finalStatus)
                     }
                     val runId = context.runId
@@ -953,11 +955,13 @@ open class TaskRunner(
             timeRemaining,
             context = context.appContext
         )
-        context.updateNotification(
-            task,
-            TaskStatus.running,
-            progress, timeRemaining
-        )
+        if (task.logicalParentId() == null) {
+            context.updateNotification(
+                task,
+                TaskStatus.running,
+                progress, timeRemaining
+            )
+        }
         lastProgressUpdate = progress
         nextProgressUpdateTime = currentTimeMillis() + 500
     }
