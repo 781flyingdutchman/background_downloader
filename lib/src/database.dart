@@ -9,6 +9,24 @@ import 'models.dart';
 import 'persistent_storage.dart';
 import 'task.dart';
 
+final Expando<Future<void> Function()> _databasePendingFlush =
+    Expando<Future<void> Function()>();
+final _inDatabaseUpdateZoneKey = Object();
+
+/// Associates a pending-updates flush barrier with [database] for package
+/// callers so reads/deletes observe completed background tracking writes.
+void setDatabasePendingUpdatesFlush(
+  Database database,
+  Future<void> Function()? flush,
+) {
+  _databasePendingFlush[database] = flush;
+}
+
+/// Runs [action] inside a zone that bypasses [_waitForPendingUpdates], preventing
+/// self-deadlock when the background updater itself queries [Database].
+Future<T> runInDatabaseUpdateZone<T>(Future<T> Function() action) =>
+    runZoned(action, zoneValues: {_inDatabaseUpdateZoneKey: true});
+
 /// Persistent database used for tracking task status and progress.
 ///
 /// Stores [TaskRecord] objects.
@@ -41,10 +59,23 @@ interface class Database._internal(PersistentStorage persistentStorage) {
   /// [PersistentStorage]
   Stream<TaskRecord> get updates => _controller.stream;
 
+  /// Wait for any queued [BaseDownloader] tracking writes before external
+  /// database reads or mutations.
+  Future<void> _waitForPendingUpdates() async {
+    if (Zone.current[_inDatabaseUpdateZoneKey] == true) {
+      return;
+    }
+    await _databasePendingFlush[this]?.call();
+  }
+
   /// Returns all [TaskRecord]
   ///
   /// Optionally, specify a [group] to filter by
   Future<List<TaskRecord>> allRecords({String? group}) async {
+    await _waitForPendingUpdates();
+    if (_storage case final NativePersistentStorage native) {
+      return native.retrieveTaskRecords(group: group);
+    }
     final allRecords = await _storage.retrieveAllTaskRecords();
     return group == null
         ? allRecords.toList()
@@ -72,6 +103,10 @@ interface class Database._internal(PersistentStorage persistentStorage) {
     TaskStatus status, {
     String? group,
   }) async {
+    await _waitForPendingUpdates();
+    if (_storage case final NativePersistentStorage native) {
+      return native.retrieveTaskRecords(group: group, status: status);
+    }
     final allRecordsInGroup = await allRecords(group: group);
     return allRecordsInGroup
         .where((record) => record.status == status)
@@ -79,8 +114,10 @@ interface class Database._internal(PersistentStorage persistentStorage) {
   }
 
   /// Return [TaskRecord] for this [taskId] or null if not found
-  Future<TaskRecord?> recordForId(String taskId) =>
-      _storage.retrieveTaskRecord(taskId);
+  Future<TaskRecord?> recordForId(String taskId) async {
+    await _waitForPendingUpdates();
+    return _storage.retrieveTaskRecord(taskId);
+  }
 
   /// Return list of [TaskRecord] corresponding to the [taskIds]
   ///
@@ -95,6 +132,12 @@ interface class Database._internal(PersistentStorage persistentStorage) {
   ///
   /// Optionally, specify a [group] to filter by
   Future<void> deleteAllRecords({String? group}) async {
+    await _waitForPendingUpdates();
+    if (_storage case final NativePersistentStorage native) {
+      await native.removeTaskRecords(group: group);
+      _updateCount = 0;
+      return;
+    }
     if (group == null) {
       await _storage.removeTaskRecord(null);
       _updateCount = 0;
@@ -115,6 +158,11 @@ interface class Database._internal(PersistentStorage persistentStorage) {
   Future<void> deleteRecordsWithIds(Iterable<String> taskIds) async {
     if (taskIds.any((id) => id.isEmpty)) {
       throw ArgumentError('taskId cannot be empty');
+    }
+    await _waitForPendingUpdates();
+    if (_storage case final NativePersistentStorage native) {
+      await native.removeTaskRecords(taskIds: taskIds.toList(growable: false));
+      return;
     }
     await Future.wait(
       taskIds.map((taskId) => _storage.removeTaskRecord(taskId)),
@@ -215,6 +263,7 @@ interface class Database._internal(PersistentStorage persistentStorage) {
   /// This is used by the [FileDownloader] to track tasks, and should not
   /// normally be used by the user of this package
   Future<void> updateRecord(TaskRecord record) async {
+    await _waitForPendingUpdates();
     if (_autoClean) {
       _updateCount++;
       if (_updateCount % 100 == 0) {
@@ -231,6 +280,7 @@ interface class Database._internal(PersistentStorage persistentStorage) {
   ///
   /// For testing purposes only
   void destroy() {
+    _databasePendingFlush[this] = null;
     _instance = null;
   }
 }

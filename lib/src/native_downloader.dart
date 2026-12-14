@@ -7,9 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import 'base_downloader.dart';
-import 'chunk.dart';
 import 'exceptions.dart';
-import 'file_downloader.dart';
 import 'json_processor.dart';
 import 'logical_task/logical_task_handler.dart';
 import 'logical_task/logical_task_models.dart';
@@ -142,20 +140,7 @@ abstract base class NativeDownloader extends BaseDownloader {
       // simple status update
       case ('statusUpdate', final int statusOrdinal):
         final status = TaskStatus.values[statusOrdinal];
-        if (task.group != BaseDownloader.chunkGroup) {
-          processStatusUpdate(TaskStatusUpdate(task, status));
-        } else {
-          // this is a chunk task, so pass to native
-          Future.delayed(const Duration(milliseconds: 100)).then(
-            (_) => methodChannel.invokeMethod('chunkStatusUpdate', [
-              Chunk.getParentTaskId(task),
-              task.taskId,
-              status.index,
-              null,
-              null,
-            ]),
-          );
-        }
+        processStatusUpdate(TaskStatusUpdate(task, status));
 
       // status update with responseBody, responseHeaders, responseStatusCode, mimeType and charSet (normal completion)
       case (
@@ -170,40 +155,27 @@ abstract base class NativeDownloader extends BaseDownloader {
         ],
       ):
         final status = TaskStatus.values[statusOrdinal];
-        if (task.group != BaseDownloader.chunkGroup) {
-          final Map<String, String>? cleanResponseHeaders =
-              responseHeaders == null
-              ? null
-              : {
-                  for (final entry in responseHeaders.entries.where(
-                    (entry) => entry.key != null && entry.value != null,
-                  ))
-                    entry.key.toString().toLowerCase(): entry.value.toString(),
-                };
-          processStatusUpdate(
-            TaskStatusUpdate(
-              task,
-              status,
-              null,
-              responseBody,
-              cleanResponseHeaders,
-              responseStatusCode,
-              mimeType,
-              charSet,
-            ),
-          );
-        } else {
-          // this is a chunk task, so pass to native
-          Future.delayed(const Duration(milliseconds: 100)).then(
-            (_) => methodChannel.invokeMethod('chunkStatusUpdate', [
-              Chunk.getParentTaskId(task),
-              task.taskId,
-              status.index,
-              null,
-              responseBody,
-            ]),
-          );
-        }
+        final Map<String, String>? cleanResponseHeaders =
+            responseHeaders == null
+            ? null
+            : {
+                for (final entry in responseHeaders.entries.where(
+                  (entry) => entry.key != null && entry.value != null,
+                ))
+                  entry.key.toString().toLowerCase(): entry.value.toString(),
+              };
+        processStatusUpdate(
+          TaskStatusUpdate(
+            task,
+            status,
+            null,
+            responseBody,
+            cleanResponseHeaders,
+            responseStatusCode,
+            mimeType,
+            charSet,
+          ),
+        );
 
       // status update with TaskException and responseBody
       case (
@@ -217,30 +189,16 @@ abstract base class NativeDownloader extends BaseDownloader {
         ],
       ):
         final status = TaskStatus.values[statusOrdinal];
-        TaskException? exception;
-        if (status == TaskStatus.failed) {
-          exception = TaskException.fromTypeString(
-            typeString,
-            description,
-            httpResponseCode,
-          );
-        }
-        if (task.group != BaseDownloader.chunkGroup) {
-          processStatusUpdate(
-            TaskStatusUpdate(task, status, exception, responseBody),
-          );
-        } else {
-          // this is a chunk task, so pass to native
-          Future.delayed(const Duration(milliseconds: 100)).then(
-            (_) => methodChannel.invokeMethod('chunkStatusUpdate', [
-              Chunk.getParentTaskId(task),
-              task.taskId,
-              status.index,
-              exception?.toJsonString(),
-              responseBody,
-            ]),
-          );
-        }
+        final exception = status == TaskStatus.failed
+            ? TaskException.fromTypeString(
+                typeString,
+                description,
+                httpResponseCode,
+              )
+            : null;
+        processStatusUpdate(
+          TaskStatusUpdate(task, status, exception, responseBody),
+        );
 
       case (
         'progressUpdate',
@@ -251,76 +209,21 @@ abstract base class NativeDownloader extends BaseDownloader {
           final int timeRemaining,
         ],
       ):
-        if (task.group != BaseDownloader.chunkGroup) {
-          processProgressUpdate(
-            TaskProgressUpdate(
-              task,
-              progress,
-              expectedFileSize,
-              networkSpeed,
-              Duration(milliseconds: timeRemaining),
-            ),
-          );
-        } else {
-          // this is a chunk task, so pass parent taskId,
-          // chunk taskId and progress to native
-          Future.delayed(const Duration(milliseconds: 100)).then(
-            (_) => methodChannel.invokeMethod('chunkProgressUpdate', [
-              Chunk.getParentTaskId(task),
-              task.taskId,
-              progress,
-            ]),
-          );
-        }
-
-      case ('canResume', final bool canResume):
-        if (!handlesResumeNatively) {
-          setCanResume(task, canResume);
-        }
-
-      // resumeData Android and Desktop variant
-      case (
-        'resumeData',
-        [final String data, final int requiredStartByte, final String? eTag],
-      ):
-        if (!handlesResumeNatively) {
-          await setResumeData(ResumeData(task, data, requiredStartByte, eTag));
-        }
-
-      // resumeData iOS and ParallelDownloads variant
-      case ('resumeData', final String data):
-        if (!handlesResumeNatively) {
-          await setResumeData(ResumeData(task, data));
-        }
+        processProgressUpdate(
+          TaskProgressUpdate(
+            task,
+            progress,
+            expectedFileSize,
+            networkSpeed,
+            Duration(milliseconds: timeRemaining),
+          ),
+        );
 
       case ('notificationTap', final int notificationTypeOrdinal):
         final notificationType =
             NotificationType.values[notificationTypeOrdinal];
         processNotificationTap(task, notificationType);
         return true; // this message requires a confirmation
-
-      // from ParallelDownloadTask
-      case ('enqueueChild', final String childTaskJsonString):
-        final childTask = await JsonProcessor().decodeTask(childTaskJsonString);
-        Future.delayed(const Duration(milliseconds: 100))
-            .then((_) => FileDownloader().enqueue(childTask));
-
-      // from ParallelDownloadTask
-      case ('cancelTasksWithId', final String listOfTaskIdsJson):
-        final taskIds = List<String>.from(jsonDecode(listOfTaskIdsJson));
-        Future.delayed(const Duration(milliseconds: 100))
-            .then((_) => FileDownloader().cancelTasksWithIds(taskIds));
-
-      // from ParallelDownloadTask
-      case ('pauseTasks', final String listOfTasksJson):
-        final listOfTasks = await JsonProcessor().decodeDownloadTaskList(
-          listOfTasksJson,
-        );
-        Future.delayed(const Duration(milliseconds: 100)).then((_) async {
-          for (final chunkTask in listOfTasks) {
-            await FileDownloader().pause(chunkTask);
-          }
-        });
 
       // for permission request results
       case ('permissionRequestResult', final int statusOrdinal):
@@ -367,11 +270,6 @@ abstract base class NativeDownloader extends BaseDownloader {
         if (_callbackDispatcherRawHandle != null) {
           break;
         }
-      }
-    }
-    if (!handlesResumeNatively) {
-      for (final task in taskList.where((task) => task.allowPause)) {
-        canResumeTask[task] = Completer();
       }
     }
     taskList.forEach(registerTaskNotificationConfig);
@@ -581,18 +479,20 @@ abstract base class NativeDownloader extends BaseDownloader {
   /// StatusUpdates has a mixed Task & TaskStatus json representation 'taskStatus'
   /// ProgressUpdates has a mixed Task & double json representation 'progress'
   @override
-  Future<Map<String, String>> popUndeliveredData(Undelivered dataType) async {
-    final String jsonString = await switch (dataType) {
-      Undelivered.resumeData => methodChannel.invokeMethod('popResumeData'),
-      Undelivered.statusUpdates => methodChannel.invokeMethod(
-        'popStatusUpdates',
-      ),
-      Undelivered.progressUpdates => methodChannel.invokeMethod(
-        'popProgressUpdates',
-      ),
-    };
-    return Map.from(jsonDecode(jsonString));
-  }
+  Future<Map<String, String>> popUndeliveredData(Undelivered dataType) async =>
+      switch (dataType) {
+        Undelivered.resumeData => {},
+        Undelivered.statusUpdates => Map.from(
+          jsonDecode(
+            await methodChannel.invokeMethod('popStatusUpdates') as String,
+          ),
+        ),
+        Undelivered.progressUpdates => Map.from(
+          jsonDecode(
+            await methodChannel.invokeMethod('popProgressUpdates') as String,
+          ),
+        ),
+      };
 
   @override
   Future<String?> moveToSharedStorage(

@@ -57,7 +57,8 @@ void main() {
         File(path.join(docDir.path, tasksPath, 'test')).existsSync(),
         isTrue,
       );
-      await FileDownloader().ready;
+      await FileDownloader(persistentStorage: LocalStorePersistentStorage())
+          .ready;
       var attempts = 0;
       while (File(path.join(docDir.path, tasksPath, 'test')).existsSync() &&
           attempts < 20) {

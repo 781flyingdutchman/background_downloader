@@ -5,6 +5,7 @@ import 'dart:isolate';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:logging/logging.dart';
 import 'package:path/path.dart';
 import 'package:path_provider/path_provider.dart';
@@ -338,6 +339,9 @@ class LocalStorePersistentStorage implements PersistentStorage {
   }
 
   Future<void> clearCache() => _sendRequest(_StorageCommand.clearCache, []);
+
+  @visibleForTesting
+  static void testClearCache() => Localstore.instance.clearCache();
 
   @visibleForTesting
   static Future<void> testInitializeExecutor() async {
@@ -713,6 +717,263 @@ class _LocalStorePersistentStorageExecutor {
   }
 }
 
+/// Returns the default [PersistentStorage] for the current platform:
+/// [NativePersistentStorage] on Android and iOS (backed by native SQLite
+/// `TaskStore.task_records`), and [LocalStorePersistentStorage] on Desktop/Web.
+PersistentStorage defaultPersistentStorage() => switch (defaultTargetPlatform) {
+  .android || .iOS when !kIsWeb => NativePersistentStorage(),
+  _ => LocalStorePersistentStorage(),
+};
+
+/// Native SQLite-backed [PersistentStorage] for Android and iOS.
+///
+/// Stores and queries [TaskRecord] entries directly via the plugin's native
+/// SQLite `TaskStore.task_records` table over [MethodChannel], avoiding a
+/// duplicate Dart storage isolate and per-file JSON I/O on mobile while
+/// keeping [Database] pure Dart.
+class NativePersistentStorage() implements PersistentStorage {
+  static const _methodChannel = MethodChannel(
+    'com.bbflight.background_downloader',
+  );
+
+  final log = Logger('NativePersistentStorage');
+  bool _initialized = false;
+  Future<void>? _initializationFuture;
+
+  @override
+  (String, int) get currentDatabaseVersion => ('NativeSqlite', 1);
+
+  @override
+  Future<(String, int)> get storedDatabaseVersion async {
+    final result = await _methodChannel.invokeMethod<List<dynamic>>(
+      'taskRecordVersion',
+    );
+    if (result != null &&
+        result.length >= 2 &&
+        result[0] is String &&
+        result[1] is num) {
+      return (result[0] as String, (result[1] as num).toInt());
+    }
+    return currentDatabaseVersion;
+  }
+
+  @override
+  Future<void> initialize() {
+    if (_initialized) {
+      return Future.value();
+    }
+    return _initializationFuture ??= _doInitialize();
+  }
+
+  Future<void> _doInitialize() async {
+    try {
+      WidgetsFlutterBinding.ensureInitialized();
+      List<dynamic>? versionInfo;
+      try {
+        versionInfo = await _methodChannel.invokeMethod<List<dynamic>>(
+          'taskRecordVersion',
+        );
+      } on MissingPluginException {
+        _initialized = true;
+        return;
+      }
+      final alreadyMigrated =
+          versionInfo == null ||
+          versionInfo.length < 3 ||
+          versionInfo[2] != false;
+      if (!alreadyMigrated) {
+        if (await _hasLegacyLocalStoreFiles()) {
+          await BasePersistentStorageMigrator().migrateFromLocalStore(this);
+        }
+        await _methodChannel.invokeMethod<bool>('taskRecordSetMigrated', true);
+      }
+      _initialized = true;
+    } finally {
+      if (!_initialized) {
+        _initializationFuture = null;
+      }
+    }
+  }
+
+  /// Checks whether any legacy LocalStore directories exist on disk without
+  /// spawning the background LocalStore isolate.
+  Future<bool> _hasLegacyLocalStoreFiles() async {
+    final relativeDirs = [
+      _LocalStorePersistentStorageExecutor.taskRecordsPath,
+      _LocalStorePersistentStorageExecutor.metaDataCollection,
+    ];
+    for (final getDir in [
+      getApplicationSupportDirectory,
+      getApplicationDocumentsDirectory,
+    ]) {
+      try {
+        final baseDir = await getDir();
+        for (final rel in relativeDirs) {
+          final dir = Directory(join(baseDir.path, rel));
+          if (await dir.exists() && await dir.list().isEmpty == false) {
+            return true;
+          }
+        }
+      } catch (_) {
+        // Ignore MissingPlatformDirectoryException / MissingPluginException / IO errors
+      }
+    }
+    return false;
+  }
+
+  @visibleForTesting
+  Future<void> resetMigrationFlagForTesting() async {
+    _initialized = false;
+    _initializationFuture = null;
+    await _methodChannel.invokeMethod<bool>('taskRecordSetMigrated', false);
+  }
+
+  TaskRecord? _decodeRecordJson(String jsonString) {
+    try {
+      final decoded = jsonDecode(jsonString);
+      if (decoded is Map<String, dynamic>) {
+        return TaskRecord.fromJson(decoded);
+      }
+      if (decoded is Map) {
+        return TaskRecord.fromJson(Map<String, dynamic>.from(decoded));
+      }
+    } catch (e) {
+      log.warning('Could not decode native TaskRecord JSON: $e');
+    }
+    return null;
+  }
+
+  @override
+  Future<void> storeTaskRecord(TaskRecord record) async {
+    await _methodChannel.invokeMethod<bool>('taskRecordStore', [
+      record.taskId,
+      record.group,
+      record.status.index,
+      record.progress,
+      record.expectedFileSize,
+      record.task.creationTime.millisecondsSinceEpoch,
+      jsonEncode(record.toJson()),
+    ]);
+  }
+
+  @override
+  Future<TaskRecord?> retrieveTaskRecord(String taskId) async {
+    final jsonString = await _methodChannel.invokeMethod<String?>(
+      'taskRecordGet',
+      taskId,
+    );
+    if (jsonString == null || jsonString.isEmpty) {
+      return null;
+    }
+    return _decodeRecordJson(jsonString);
+  }
+
+  @override
+  Future<List<TaskRecord>> retrieveAllTaskRecords() => retrieveTaskRecords();
+
+  /// Retrieves [TaskRecord]s filtered optionally by [group] and/or [status]
+  /// directly via native SQLite query.
+  Future<List<TaskRecord>> retrieveTaskRecords({
+    String? group,
+    TaskStatus? status,
+  }) async {
+    final rawList = await _methodChannel.invokeMethod<List<dynamic>?>(
+      'taskRecordGetAll',
+      [group, status?.index],
+    );
+    if (rawList == null || rawList.isEmpty) {
+      return [];
+    }
+    return [
+      for (final raw in rawList)
+        if (raw is String) ?_decodeRecordJson(raw),
+    ];
+  }
+
+  @override
+  Future<void> removeTaskRecord(String? taskId) =>
+      removeTaskRecords(taskId: taskId);
+
+  /// Removes records matching [taskId], [taskIds], or [group] (all if omitted)
+  /// directly in native SQLite.
+  Future<void> removeTaskRecords({
+    String? taskId,
+    String? group,
+    List<String>? taskIds,
+  }) async {
+    await _methodChannel.invokeMethod<bool>('taskRecordDelete', [
+      taskId,
+      group,
+      taskIds,
+    ]);
+  }
+
+  @override
+  Future<void> storePausedTask(Task task) async {}
+
+  @override
+  Future<Task?> retrievePausedTask(String taskId) async {
+    for (final task in await retrieveAllPausedTasks()) {
+      if (task.taskId == taskId) {
+        return task;
+      }
+    }
+    return null;
+  }
+
+  @override
+  Future<List<Task>> retrieveAllPausedTasks() async {
+    final rawList = await _methodChannel.invokeMethod<List<dynamic>?>(
+      'pausedTasks',
+    );
+    if (rawList == null || rawList.isEmpty) {
+      return [];
+    }
+    final tasks = <Task>[];
+    for (final raw in rawList) {
+      if (raw is String) {
+        try {
+          tasks.add(Task.createFromJsonString(raw));
+        } catch (e) {
+          log.warning('Could not decode native paused task: $e');
+        }
+      }
+    }
+    return tasks;
+  }
+
+  @override
+  Future<void> removePausedTask(String? taskId) async {}
+
+  @override
+  Future<void> storeResumeData(ResumeData resumeData) async {
+    await _methodChannel.invokeMethod<bool>(
+      'setResumeData',
+      jsonEncode(resumeData.toJson()),
+    );
+  }
+
+  @override
+  Future<ResumeData?> retrieveResumeData(String taskId) async {
+    final raw = await _methodChannel.invokeMethod<String?>(
+      'getResumeData',
+      taskId,
+    );
+    if (raw == null || raw.isEmpty) {
+      return null;
+    }
+    return ResumeData.fromJsonString(raw);
+  }
+
+  @override
+  Future<List<ResumeData>> retrieveAllResumeData() async => [];
+
+  @override
+  Future<void> removeResumeData(String? taskId) async {
+    await _methodChannel.invokeMethod<void>('removeResumeData', taskId);
+  }
+}
+
 /// Interface to migrate from one persistent storage to another
 abstract interface class PersistentStorageMigrator {
   /// Migrate data from one of the [migrationOptions] to the [toStorage]
@@ -778,6 +1039,7 @@ class BasePersistentStorageMigrator() implements PersistentStorageMigrator {
     PersistentStorage toStorage,
   ) => switch (persistentStorageName.toLowerCase().replaceAll('_', '')) {
     'localstore' => migrateFromLocalStore(toStorage),
+    'nativesqlite' => migrateFromNativeSqlite(toStorage),
     _ => Future.value(false),
   };
 
@@ -824,7 +1086,12 @@ class BasePersistentStorageMigrator() implements PersistentStorageMigrator {
   /// 3. Remove all traces of the [PersistentStorage] object you want to migrate
   ///    from
   Future<bool> migrateFromLocalStore(PersistentStorage toStorage) async {
-    final localStore = LocalStorePersistentStorage();
+    final useInProcess =
+        RootIsolateToken.instance == null ||
+        (!kIsWeb && Platform.environment.containsKey('FLUTTER_TEST'));
+    final localStore = useInProcess
+        ? _InProcessLocalStorePersistentStorage()
+        : LocalStorePersistentStorage();
     try {
       if (await migrateFromPersistentStorage(localStore, toStorage)) {
         // delete all paths related to LocalStore
@@ -849,9 +1116,95 @@ class BasePersistentStorageMigrator() implements PersistentStorageMigrator {
         );
         return true; // we migrated a database
       }
+      if (!kIsWeb &&
+          (defaultTargetPlatform == .android ||
+              defaultTargetPlatform == .iOS) &&
+          toStorage is! NativePersistentStorage) {
+        return await migrateFromNativeSqlite(toStorage);
+      }
       return false; // we did not migrate a database
     } finally {
-      await localStore.close();
+      if (localStore case final LocalStorePersistentStorage isolateStore) {
+        await isolateStore.close();
+      }
     }
   }
+
+  /// Migrate task records (and any paused/resume state) from
+  /// [NativePersistentStorage] into [toStorage], removing the records from
+  /// [NativePersistentStorage] afterwards.
+  Future<bool> migrateFromNativeSqlite(PersistentStorage toStorage) async {
+    final nativeStorage = NativePersistentStorage();
+    if (await migrateFromPersistentStorage(nativeStorage, toStorage)) {
+      await nativeStorage.removeTaskRecord(null);
+      return true;
+    }
+    return false;
+  }
+}
+
+/// In-process wrapper around [_LocalStorePersistentStorageExecutor] used only
+/// when `RootIsolateToken.instance == null` (headless unit tests), where a
+/// spawned worker isolate cannot reach root-isolate `MethodChannel` mocks.
+final class _InProcessLocalStorePersistentStorage()
+    implements PersistentStorage {
+  final _executor = _LocalStorePersistentStorageExecutor();
+
+  @override
+  (String, int) get currentDatabaseVersion => ('Localstore', 1);
+
+  @override
+  Future<(String, int)> get storedDatabaseVersion =>
+      _executor.storedDatabaseVersion;
+
+  @override
+  Future<void> initialize() => _executor.initialize();
+
+  @override
+  Future<void> storeTaskRecord(TaskRecord record) =>
+      _executor.storeTaskRecord(record.toJson());
+
+  @override
+  Future<TaskRecord?> retrieveTaskRecord(String taskId) =>
+      _executor.retrieveTaskRecord(taskId);
+
+  @override
+  Future<List<TaskRecord>> retrieveAllTaskRecords() =>
+      _executor.retrieveAllTaskRecords();
+
+  @override
+  Future<void> removeTaskRecord(String? taskId) =>
+      _executor.removeTaskRecord(taskId);
+
+  @override
+  Future<void> storePausedTask(Task task) =>
+      _executor.storePausedTask(task.toJson());
+
+  @override
+  Future<Task?> retrievePausedTask(String taskId) =>
+      _executor.retrievePausedTask(taskId);
+
+  @override
+  Future<List<Task>> retrieveAllPausedTasks() =>
+      _executor.retrieveAllPausedTasks();
+
+  @override
+  Future<void> removePausedTask(String? taskId) =>
+      _executor.removePausedTask(taskId);
+
+  @override
+  Future<void> storeResumeData(ResumeData resumeData) =>
+      _executor.storeResumeData(resumeData.toJson());
+
+  @override
+  Future<ResumeData?> retrieveResumeData(String taskId) =>
+      _executor.retrieveResumeData(taskId);
+
+  @override
+  Future<List<ResumeData>> retrieveAllResumeData() =>
+      _executor.retrieveAllResumeData();
+
+  @override
+  Future<void> removeResumeData(String? taskId) =>
+      _executor.removeResumeData(taskId);
 }

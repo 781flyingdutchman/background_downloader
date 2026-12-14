@@ -83,7 +83,7 @@ interface class FileDownloader {
       'FileDownloader()',
     );
     _singleton ??= FileDownloader._internal(
-      persistentStorage ?? LocalStorePersistentStorage(),
+      persistentStorage ?? defaultPersistentStorage(),
       null,
     );
     return _singleton!;

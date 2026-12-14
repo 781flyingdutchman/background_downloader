@@ -354,7 +354,6 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                     "reset" -> methodReset(call)
                     "allTasks" -> methodAllTasks(call)
                     "cancelTasksWithIds" -> methodCancelTasksWithIds(call)
-                    "killTaskWithId" -> methodKillTaskWithId(call)
                     "taskForId" -> methodTaskForId(call)
                     "pause" -> methodPause(call)
                     "pauseAll" -> methodPauseAll(call)
@@ -364,22 +363,24 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                     "openFile" -> methodOpenFile(call)
                     "requireWiFi" -> methodRequireWiFi(call)
                     "getRequireWiFiSetting" -> methodGetRequireWiFiSetting()
-                    // ParallelDownloadTask child updates
-                    "chunkStatusUpdate" -> methodUpdateChunkStatus(call)
-                    "chunkProgressUpdate" -> methodUpdateChunkProgress(call)
+                    // Native task_records storage (default Database backend on Android)
+                    "taskRecordStore" -> methodTaskRecordStore(call)
+                    "taskRecordGet" -> methodTaskRecordGet(call)
+                    "taskRecordGetAll" -> methodTaskRecordGetAll(call)
+                    "taskRecordDelete" -> methodTaskRecordDelete(call)
+                    "taskRecordVersion" -> methodTaskRecordVersion()
+                    "taskRecordSetMigrated" -> methodTaskRecordSetMigrated(call)
                     // Permissions
                     "permissionStatus" -> methodPermissionStatus(call)
                     "requestPermission" -> methodRequestPermission(call)
                     "shouldShowPermissionRationale" -> methodShouldShowPermissionRationale(call)
                     // internal use
-                    "popResumeData" -> methodPopResumeData()
                     "popStatusUpdates" -> methodPopStatusUpdates()
                     "popProgressUpdates" -> methodPopProgressUpdates()
                     "getTaskTimeout" -> methodGetTaskTimeout()
                     "registerCallbackDispatcher" -> methodRegisterCallbackDispatcher(call)
                     "registerLogicalTaskHandler" -> methodRegisterLogicalTaskHandler(call)
                     "unregisterLogicalTaskHandler" -> methodUnregisterLogicalTaskHandler(call)
-                    "resumeLogicalTask" -> methodResumeLogicalTask(call)
                     // configuration
                     "configForegroundFileSize" -> methodConfigForegroundFileSize(call)
                     "configProxyAddress" -> methodConfigProxyAddress(call)
@@ -604,19 +605,6 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
         }
 
     /**
-     * Kills task with taskId provided as argument in call
-     */
-    private suspend fun methodKillTaskWithId(call: MethodCall): Any? {
-        val taskId = call.arguments as String
-        withContext(defaultScope.coroutineContext) {
-            val row = TaskStoreProvider.getInstance(applicationContext).getTask(taskId)
-            TransferDispatcher.cancelUidtJob(applicationContext, taskId, row?.platformRef)
-            TransferDispatcher.cancelWorkManagerByTag(applicationContext, "taskId=$taskId")
-        }
-        return null
-    }
-
-    /**
      * Store the tempFilePath config in shared preferences
      */
     private suspend fun methodConfigTempFilePath(call: MethodCall): Any? {
@@ -693,11 +681,6 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             null
         }
 
-
-    /**
-     * Resume data is managed natively on Android; returns an empty JSON object.
-     */
-    private fun methodPopResumeData(): String = "{}"
 
     /**
      * Returns a JSON String of a map of [Task] and [TaskStatus], keyed by taskId, stored
@@ -861,55 +844,86 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
         }
     }
 
-    /**
-     * Update the status of one chunk (part of a ParallelDownloadTask), and returns
-     * the status of the parent task based on the 'sum' of its children, or null
-     * if unchanged
-     *
-     * Arguments are the parent TaskId, chunk taskId, taskStatusOrdinal
-     */
-    private suspend fun methodUpdateChunkStatus(call: MethodCall): Any? = withContext(defaultScope.coroutineContext) {
-        val args = call.arguments as List<*>
-        val taskId = args[0] as String
-        val chunkTaskId = args[1] as String
-        val statusOrdinal = args[2] as Int
-        val exceptionJson = args[3] as String?
-        try {
-            val exception = if (exceptionJson != null) {
-                bdJson.decodeFromString<TaskException>(exceptionJson)
-            } else null
-            val responseBody = args[4] as String?
-            parallelDownloadTaskWorkers[taskId]?.chunkStatusUpdate(
-                chunkTaskId,
-                TaskStatus.entries[statusOrdinal],
-                exception,
-                responseBody
-            )
-        } catch (e: Exception) {
-            Log.w(TAG, "Exception $e")
-            Log.w(TAG, "exceptionJson = $exceptionJson")
-            e.printStackTrace()
-        }
-        null
-    }
+    // Native task_records SQLite backing for Dart Database / NativePersistentStorage
 
-    /**
-     * Update the progress of one chunk (part of a ParallelDownloadTask), and returns
-     * the progress of the parent task based on the average of its children
-     *
-     * Arguments are the parent [TaskId, chunk taskId, progress]
-     */
-    private suspend fun methodUpdateChunkProgress(call: MethodCall): Any? = withContext(defaultScope.coroutineContext) {
-        val args = call.arguments as List<*>
-        val taskId = args[0] as String
-        val chunkTaskId = args[1] as String
-        val progress = args[2] as Double
-        parallelDownloadTaskWorkers[taskId]?.chunkProgressUpdate(
-            chunkTaskId,
-            progress
-        )
-        null
-    }
+    private suspend fun methodTaskRecordStore(call: MethodCall): Boolean =
+        withContext(defaultScope.coroutineContext) {
+            val args = call.arguments as List<*>
+            val taskId = args[0] as String
+            val group = args[1] as String
+            val statusOrdinal = (args[2] as Number).toInt()
+            val progress = (args[3] as Number).toDouble()
+            val expectedFileSize = (args[4] as Number).toLong()
+            val creationTimeMs = (args[5] as Number).toLong()
+            val recordJson = args[6] as String
+            TaskStoreProvider.getInstance(applicationContext).upsertTaskRecord(
+                StoredTaskRecordRow(
+                    taskId = taskId,
+                    group = group,
+                    statusOrdinal = statusOrdinal,
+                    progress = progress,
+                    expectedFileSize = expectedFileSize,
+                    creationTime = creationTimeMs,
+                    recordJson = recordJson,
+                    updatedAtMs = System.currentTimeMillis()
+                )
+            )
+            true
+        }
+
+    private suspend fun methodTaskRecordGet(call: MethodCall): String? =
+        withContext(defaultScope.coroutineContext) {
+            val taskId = call.arguments as String
+            TaskStoreProvider.getInstance(applicationContext).getTaskRecord(taskId)?.recordJson
+        }
+
+    private suspend fun methodTaskRecordGetAll(call: MethodCall): List<String> =
+        withContext(defaultScope.coroutineContext) {
+            val args = call.arguments as? List<*>
+            val group = args?.getOrNull(0) as? String
+            val statusOrdinal = (args?.getOrNull(1) as? Number)?.toInt()
+            TaskStoreProvider.getInstance(applicationContext)
+                .queryTaskRecords(group = group, statusOrdinal = statusOrdinal)
+                .map { it.recordJson }
+        }
+
+    private suspend fun methodTaskRecordDelete(call: MethodCall): Boolean =
+        withContext(defaultScope.coroutineContext) {
+            val args = call.arguments as? List<*>
+            val taskId = args?.getOrNull(0) as? String
+            val group = args?.getOrNull(1) as? String
+            val taskIds = (args?.getOrNull(2) as? List<*>)?.filterIsInstance<String>()
+            val store = TaskStoreProvider.getInstance(applicationContext)
+            when {
+                taskIds != null -> store.deleteTaskRecordsByIds(taskIds)
+                taskId != null -> store.deleteTaskRecord(taskId)
+                else -> store.deleteAllTaskRecords(group = group)
+            }
+            true
+        }
+
+    private suspend fun methodTaskRecordVersion(): List<Any> =
+        withContext(defaultScope.coroutineContext) {
+            val migrated = TaskStoreProvider.getInstance(applicationContext)
+                .getSetting(TaskStoreConstants.SETTING_MIGRATED_LOCALSTORE_TASK_RECORDS) == "1"
+            listOf("NativeSqlite", 1, migrated)
+        }
+
+    private suspend fun methodTaskRecordSetMigrated(call: MethodCall): Boolean =
+        withContext(defaultScope.coroutineContext) {
+            val migrated = call.arguments as? Boolean == true
+            val store = TaskStoreProvider.getInstance(applicationContext)
+            if (migrated) {
+                store.putSetting(
+                    TaskStoreConstants.SETTING_MIGRATED_LOCALSTORE_TASK_RECORDS,
+                    "1",
+                    System.currentTimeMillis()
+                )
+            } else {
+                store.deleteSetting(TaskStoreConstants.SETTING_MIGRATED_LOCALSTORE_TASK_RECORDS)
+            }
+            true
+        }
 
     /**
      * Return [PermissionStatus] for this [PermissionType]
@@ -996,20 +1010,6 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             val protocol = call.arguments as String
             LogicalTaskManager.unregisterHandler(applicationContext, protocol)
             null
-        }
-
-    private suspend fun methodResumeLogicalTask(call: MethodCall): Boolean =
-        withContext(defaultScope.coroutineContext) {
-            val args = call.arguments as List<*>
-            val taskJsonString = args[0] as String
-            val notificationConfigJsonString = args.getOrNull(1) as String?
-            val task = bdJson.decodeFromString<Task>(taskJsonString)
-            LogicalTaskManager.resume(
-                applicationContext,
-                task,
-                notificationConfigJsonString,
-                plugin = this@BDPlugin
-            )
         }
 
 

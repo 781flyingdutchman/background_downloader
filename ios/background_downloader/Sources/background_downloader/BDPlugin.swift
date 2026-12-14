@@ -192,14 +192,20 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 methodRequireWiFi(call: call, result: result)
             case "getRequireWiFiSetting":
                 methodGetRequireWiFiSetting(result: result)
-                /// ParallelDownloadTask child updates
-            case "chunkStatusUpdate":
-                methodUpdateChunkStatus(call: call, result: result)
-            case "chunkProgressUpdate":
-                methodUpdateChunkProgress(call: call, result: result)
+                /// Native task_records SQLite backing for Dart Database / NativePersistentStorage
+            case "taskRecordStore":
+                methodTaskRecordStore(call: call, result: result)
+            case "taskRecordGet":
+                methodTaskRecordGet(call: call, result: result)
+            case "taskRecordGetAll":
+                methodTaskRecordGetAll(call: call, result: result)
+            case "taskRecordDelete":
+                methodTaskRecordDelete(call: call, result: result)
+            case "taskRecordVersion":
+                methodTaskRecordVersion(result: result)
+            case "taskRecordSetMigrated":
+                methodTaskRecordSetMigrated(call: call, result: result)
                 /// internal use
-            case "popResumeData":
-                methodPopResumeData(result: result)
             case "popStatusUpdates":
                 await methodPopStatusUpdates(result: result)
             case "popProgressUpdates":
@@ -210,8 +216,6 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 methodRegisterLogicalTaskHandler(call: call, result: result)
             case "unregisterLogicalTaskHandler":
                 methodUnregisterLogicalTaskHandler(call: call, result: result)
-            case "resumeLogicalTask":
-                await methodResumeLogicalTask(call: call, result: result)
                 /// Permissions
             case "permissionStatus":
                 await methodPermissionStatus(call: call, result: result)
@@ -502,11 +506,6 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     }
     
     
-    /// Resume data is managed natively on iOS; returns an empty JSON object.
-    private func methodPopResumeData(result: @escaping FlutterResult) {
-        result("{}")
-    }
-    
     /// Returns a JSON String of a map of status updates, keyed by taskId, that has been stored
     /// locally because they could not be delivered to the Dart side.
     /// Local storage of this map is then cleared
@@ -660,41 +659,87 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     /// if unchanged
     ///
     /// Arguments are the parent TaskId, chunk taskId, taskStatusOrdinal, exceptionJsonString, responseBody
-    private func methodUpdateChunkStatus(call: FlutterMethodCall, result: @escaping FlutterResult) {
-        let args = call.arguments as! [Any]
-        guard
-            let taskId = args[0] as? String,
-            let chunkTaskId = args[1] as? String,
-            let statusRawvalue = args[2] as? Int,
-            let status = TaskStatus(rawValue: statusRawvalue),
-            let parallelDownloadTask = ParallelDownloader.getDownload(for: taskId)
-        else {
-            os_log("Could not process chunkStatusUpdate", log: log, type: .info)
+    // MARK: - Native task_records SQLite backing for Dart Database / NativePersistentStorage
+
+    private func methodTaskRecordStore(call: FlutterMethodCall, result: @escaping FlutterResult) {
+        guard let args = call.arguments as? [Any],
+              args.count >= 7,
+              let taskId = args[0] as? String,
+              let group = args[1] as? String,
+              let statusOrdinal = (args[2] as? NSNumber)?.intValue,
+              let progress = (args[3] as? NSNumber)?.doubleValue,
+              let expectedFileSize = (args[4] as? NSNumber)?.int64Value,
+              let creationTimeMs = (args[5] as? NSNumber)?.int64Value,
+              let recordJson = args[6] as? String else {
+            result(false)
+            return
+        }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        TaskStore.shared.upsertTaskRecord(
+            StoredTaskRecordRow(
+                taskId: taskId,
+                group: group,
+                statusOrdinal: statusOrdinal,
+                progress: progress,
+                expectedFileSize: expectedFileSize,
+                creationTime: creationTimeMs,
+                recordJson: recordJson,
+                updatedAtMs: nowMs
+            )
+        )
+        result(true)
+    }
+
+    private func methodTaskRecordGet(call: FlutterMethodCall, result: @escaping FlutterResult) {
+        guard let taskId = call.arguments as? String else {
             result(nil)
             return
         }
-        let exceptionJson = args[3] as? String
-        let exception = exceptionJson != nil ? taskException(jsonString: exceptionJson!) : nil
-        let responseBody = args[4] as? String
-        parallelDownloadTask.chunkStatusUpdate(chunkTaskId: chunkTaskId, status: status, taskException: exception, responseBody: responseBody)
-        result(nil)
+        result(TaskStore.shared.getTaskRecord(taskId: taskId)?.recordJson)
     }
-    
-    private func methodUpdateChunkProgress(call: FlutterMethodCall, result: @escaping FlutterResult) {
-        let args = call.arguments as! [Any]
-        guard
-            let taskId = args[0] as? String,
-            let chunkTaskId = args[1] as? String,
-            let progress = args[2] as? Double,
-            let parallelDownloadTask = ParallelDownloader.getDownload(for: taskId)
-        else {
-            result(nil)
-            return
+
+    private func methodTaskRecordGetAll(call: FlutterMethodCall, result: @escaping FlutterResult) {
+        let args = call.arguments as? [Any?]
+        let group = args?.first as? String
+        let statusOrdinal = (args != nil && args!.count > 1) ? (args![1] as? NSNumber)?.intValue : nil
+        let rows = TaskStore.shared.queryTaskRecords(group: group, statusOrdinal: statusOrdinal)
+        result(rows.map { $0.recordJson })
+    }
+
+    private func methodTaskRecordDelete(call: FlutterMethodCall, result: @escaping FlutterResult) {
+        let args = call.arguments as? [Any?]
+        let taskId = args?.first as? String
+        let group = (args != nil && args!.count > 1) ? args![1] as? String : nil
+        let taskIds = (args != nil && args!.count > 2) ? args![2] as? [String] : nil
+        if let taskIds {
+            _ = TaskStore.shared.deleteTaskRecordsByIds(taskIds)
+        } else if let taskId {
+            _ = TaskStore.shared.deleteTaskRecord(taskId: taskId)
+        } else {
+            _ = TaskStore.shared.deleteAllTaskRecords(group: group)
         }
-        parallelDownloadTask.chunkProgressUpdate(chunkTaskId: chunkTaskId, progress: progress)
-        result(nil)
+        result(true)
     }
-    
+
+    private func methodTaskRecordVersion(result: @escaping FlutterResult) {
+        let migrated = TaskStore.shared.getSetting(key: TaskStoreConstants.settingMigratedLocalStoreTaskRecords) == "1"
+        result(["NativeSqlite", 1, migrated] as [Any])
+    }
+
+    private func methodTaskRecordSetMigrated(call: FlutterMethodCall, result: @escaping FlutterResult) {
+        let migrated = call.arguments as? Bool == true
+        if migrated {
+            TaskStore.shared.putSetting(
+                key: TaskStoreConstants.settingMigratedLocalStoreTaskRecords,
+                value: "1",
+                updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
+            )
+        } else {
+            _ = TaskStore.shared.deleteSetting(key: TaskStoreConstants.settingMigratedLocalStoreTaskRecords)
+        }
+        result(true)
+    }
+
     /// Return the authorization status of a permission, passed as the rawValue of the
     /// [Permissionequest] enum
     private func methodPermissionStatus(call: FlutterMethodCall, result: @escaping FlutterResult) async {
@@ -801,23 +846,6 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             LogicalTaskManager.shared.unregisterHandler(protocolName: protocolName)
         }
         result(nil)
-    }
-
-    /// Resume a paused LogicalTask
-    private func methodResumeLogicalTask(call: FlutterMethodCall, result: @escaping FlutterResult) async {
-        guard let args = call.arguments as? [Any],
-              let taskJsonString = args.first as? String,
-              let task = taskFrom(jsonString: taskJsonString) else {
-            postResult(result: result, value: false)
-            return
-        }
-        let notificationConfigJsonString = args.count > 1 ? args[1] as? String : nil
-        let ok = await TaskCoordinator.shared.resume(
-            task: task,
-            taskJsonString: taskJsonString,
-            notificationConfigJsonString: notificationConfigJsonString
-        )
-        postResult(result: result, value: ok)
     }
 
     //MARK: UIApplicationDelegate

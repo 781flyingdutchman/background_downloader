@@ -3,7 +3,7 @@
 /// Use [FileDownloader] to download and upload files.
 library;
 
-export 'src/database.dart';
+export 'src/database.dart' show Database, TaskRecord;
 export 'src/exceptions.dart';
 export 'src/file_downloader.dart';
 export 'src/logical_task/logical_task_context.dart';

@@ -50,6 +50,11 @@ Future<void> deleteAllTaskDataFromFileSystem() async {
 }
 
 void main() {
+  setUpAll(() async {
+    WidgetsFlutterBinding.ensureInitialized();
+    await FileDownloader(persistentStorage: db).ready;
+  });
+
   setUp(() async {
     Logger.root.level = Level.ALL;
     Logger.root.onRecord.listen((LogRecord rec) {

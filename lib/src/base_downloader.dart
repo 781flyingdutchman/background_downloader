@@ -144,7 +144,15 @@ abstract base class BaseDownloader {
   Future<void> _lastDatabaseUpdate = Future.value();
 
   /// Wait for all pending database updates to complete
-  Future<void> flushDatabaseUpdates() => _lastDatabaseUpdate;
+  Future<void> flushDatabaseUpdates() async {
+    while (true) {
+      final pending = _lastDatabaseUpdate;
+      await pending;
+      if (identical(pending, _lastDatabaseUpdate)) {
+        return;
+      }
+    }
+  }
 
   BaseDownloader();
 
@@ -162,6 +170,7 @@ abstract base class BaseDownloader {
     };
     instance._storage = persistentStorage;
     instance.database = database;
+    setDatabasePendingUpdatesFlush(database, instance.flushDatabaseUpdates);
     unawaited(instance.initialize());
     return instance;
   }
@@ -186,12 +195,14 @@ abstract base class BaseDownloader {
     _databaseUpdates.stream
         .asyncMap((data) async {
           try {
-            await _consumeUpdateTaskInDatabase(
-              data.$1,
-              data.$2,
-              data.$3,
-              data.$4,
-              data.$5,
+            await runInDatabaseUpdateZone(
+              () => _consumeUpdateTaskInDatabase(
+                data.$1,
+                data.$2,
+                data.$3,
+                data.$4,
+                data.$5,
+              ),
             );
           } finally {
             data.$6.complete();
@@ -213,15 +224,19 @@ abstract base class BaseDownloader {
               r == ConnectivityResult.wifi || r == ConnectivityResult.ethernet,
         );
         _onConnectivityChanged(connected, wifi);
-      });
-      _connectivity.checkConnectivity().then((results) {
-        final connected = results.any((r) => r != ConnectivityResult.none);
-        final wifi = results.any(
-          (r) =>
-              r == ConnectivityResult.wifi || r == ConnectivityResult.ethernet,
-        );
-        _onConnectivityChanged(connected, wifi);
-      });
+      }, onError: (_) {});
+      _connectivity
+          .checkConnectivity()
+          .then((results) {
+            final connected = results.any((r) => r != ConnectivityResult.none);
+            final wifi = results.any(
+              (r) =>
+                  r == ConnectivityResult.wifi ||
+                  r == ConnectivityResult.ethernet,
+            );
+            _onConnectivityChanged(connected, wifi);
+          })
+          .catchError((_) {});
     } catch (e) {
       log.finer('Connectivity initialization error: $e');
     }

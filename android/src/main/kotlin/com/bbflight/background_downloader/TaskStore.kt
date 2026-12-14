@@ -204,6 +204,7 @@ internal object TaskStoreConstants {
     const val SETTING_MIGRATED_V1_TO_V2 = "migrated_v1_to_v2"
     const val SETTING_MIGRATED_LOGICAL_TASKS_V2 = "migrated_logical_tasks_v2"
     const val SETTING_MIGRATED_NOTIFICATION_TAPS_V2 = "migrated_notification_taps_v2"
+    const val SETTING_MIGRATED_LOCALSTORE_TASK_RECORDS = "migrated_localstore_task_records"
     const val SETTING_NEXT_UIDT_JOB_ID = "next_uidt_job_id"
     const val SQLITE_IN_CHUNK_SIZE = 500
     val activeStates: Set<TaskState> = setOf(

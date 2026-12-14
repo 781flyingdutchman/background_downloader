@@ -86,6 +86,7 @@ enum TaskStoreConstants {
     static let eventTypeProgress = "progress"
     static let settingMigratedV1ToV2 = "migrated_v1_to_v2"
     static let settingMigratedLogicalTasksV2 = "migrated_logical_tasks_v2"
+    static let settingMigratedLocalStoreTaskRecords = "migrated_localstore_task_records"
     static let sqliteInChunkSize = 500
     static let activeStates: Set<TaskState> = [.dependent, .scheduled, .queued, .running, .retrying]
     static let activeStatesWithoutRetry: Set<TaskState> = [.dependent, .scheduled, .queued, .running]

@@ -652,7 +652,7 @@ func getBackgroundChannel() -> FlutterMethodChannel? {
     return channel
 }
 
-/// Post synchronous method message on backgroundChannel (retained for `enqueueChild` & `notificationTap`)
+/// Post synchronous method message on backgroundChannel (retained for `notificationTap`)
 func postOnBackgroundChannel(
     method: String,
     task: Task,
