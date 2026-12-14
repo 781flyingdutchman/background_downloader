@@ -158,9 +158,15 @@ Future<void> defaultSetup() async {
   }
   for (final filename in [uploadFilename, uploadFilename2, largeFilename]) {
     final uploadFilePath = join(directory.path, filename);
+    final file = File(uploadFilePath);
+    if (filename == largeFilename &&
+        file.existsSync() &&
+        file.lengthSync() == urlWithContentLengthFileSize) {
+      continue;
+    }
     final ByteData data = await rootBundle.load("assets/$filename");
     final buffer = data.buffer;
-    File(uploadFilePath).writeAsBytesSync(
+    file.writeAsBytesSync(
       buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
     );
   }
