@@ -622,8 +622,8 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
         // a Uri download has no temp file, and the temp file may have been deleted already
         val tempFile = if (tempFilePath.isNotEmpty()) File(tempFilePath) else null
         val hasTempFile = tempFile != null && tempFile.exists()
-        val verifiedBytes = if (hasTempFile) {
-            kotlin.math.min(bytesTotal + startByte, tempFile!!.length())
+        val verifiedBytes = if (tempFile != null && hasTempFile) {
+            kotlin.math.min(bytesTotal + startByte, tempFile.length())
         } else {
             0L
         }

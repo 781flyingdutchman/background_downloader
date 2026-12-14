@@ -6,7 +6,7 @@
 //  with durable fallback to TaskStore.undelivered_events.
 //
 
-import Flutter
+@preconcurrency import Flutter
 import Foundation
 import os.log
 

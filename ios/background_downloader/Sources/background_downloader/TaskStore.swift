@@ -629,7 +629,7 @@ final class TaskStore {
     // MARK: - Dependencies
 
     func setDependencies(taskId: String, dependsOnIds: [String]) {
-        _ = runTransactionOrLog(context: "setDependencies", defaultValue: ()) {
+        runTransactionOrLog(context: "setDependencies", defaultValue: ()) {
             nativeStore.withDatabase { db in
                 guard let db else { return }
                 var delStmt: OpaquePointer?

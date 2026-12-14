@@ -238,7 +238,7 @@ internal object DependencyEvaluator {
         if (rawDeps.isNullOrEmpty()) {
             return EnqueueDependencyDecision.StartImmediately
         }
-        val requiredOrdinal = task.options?.startAfterRequires
+        val requiredOrdinal = task.options.startAfterRequires
         val requiredStatus = if (requiredOrdinal != null) {
             val resolved = TaskStatus.entries.getOrNull(requiredOrdinal)
             if (resolved == null || !resolved.isFinalState()) {
@@ -1710,7 +1710,7 @@ internal object TaskCoordinator {
                     val existing = store.getTask(task.taskId)
                     val matching = existing != null &&
                         (generation == 0L || existing.generation == generation)
-                    if (matching && existing != null) {
+                    if (matching) {
                         if (effectiveNotifConfig == null) {
                             effectiveNotifConfig = existing.notificationConfigJson
                         }
@@ -2112,8 +2112,9 @@ internal object TaskCoordinator {
             TransferDispatcher.cancelWorkManagerByTag(appContext, "taskId=${task.taskId}")
         }
         QueueService.cleanupTaskId(task.taskId)
-        if (status.isFinalState() && task.options?.hasOnFinishCallback() == true && statusUpdateToSend != null) {
-            Callbacks.invokeOnTaskFinishedCallback(appContext, statusUpdateToSend!!)
+        val finishUpdate = statusUpdateToSend
+        if (status.isFinalState() && task.options?.hasOnFinishCallback() == true && finishUpdate != null) {
+            Callbacks.invokeOnTaskFinishedCallback(appContext, finishUpdate)
         }
         processDependencyPlan(appContext, depPlan)
         advanceQueue(appContext)
@@ -2563,9 +2564,9 @@ internal object TaskCoordinator {
             return true
         }
 
-        if (result && pausedTransitionTask != null && pausedTransitionRow != null) {
-            val task = pausedTransitionTask!!
-            val row = pausedTransitionRow!!
+        val task = pausedTransitionTask
+        val row = pausedTransitionRow
+        if (result && task != null && row != null) {
             if (fromState == TaskState.scheduled) {
                 TransferDispatcher.cancelDelayedWakeWork(appContext, taskId)
             }

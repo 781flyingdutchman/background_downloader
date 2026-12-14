@@ -57,14 +57,15 @@ func scheduleParallelDownload(
                 request = updatedRequest
             }
         }
-        let parallelDownload = ParallelDownloader(task: effectiveTask)
+        let finalTask = effectiveTask
+        let parallelDownload = ParallelDownloader(task: finalTask)
         let session = UrlSessionDelegate.createConfiguredForegroundSession()
         return await withCheckedContinuation { continuation in
             let dataTask = session.dataTask(with: request) { (data, response, error) in
                 _Concurrency.Task {
                     if let httpResponse = response as? HTTPURLResponse, error == nil {
                         if httpResponse.statusCode == 404 {
-                            os_log("URL not found for taskId %@", log: log, type: .info, effectiveTask.taskId)
+                            os_log("URL not found for taskId %@", log: log, type: .info, finalTask.taskId)
                         } else if !(await parallelDownload.start(
                             responseStatusCode: httpResponse.statusCode,
                             contentLengthFromHeader: Int64(httpResponse.value(forHTTPHeaderField: "Content-Length") ?? "-1") ?? -1,
@@ -73,18 +74,18 @@ func scheduleParallelDownload(
                             os_log("Cannot chunk or enqueue download", log: log, type: .info)
                         } else {
                             if !skipEnqueuedStatusUpdate {
-                                processStatusUpdate(task: effectiveTask, status: TaskStatus.enqueued)
+                                processStatusUpdate(task: finalTask, status: TaskStatus.enqueued)
                             }
                             continuation.resume(returning: true)
                             return
                         }
                     } else {
-                        os_log("Error making HEAD request for taskId %@", log: log, type: .info, effectiveTask.taskId)
+                        os_log("Error making HEAD request for taskId %@", log: log, type: .info, finalTask.taskId)
                     }
                     continuation.resume(returning: false)
                 }
             }
-            dataTask.priority = 1 - Float(effectiveTask.priority) / 10
+            dataTask.priority = 1 - Float(finalTask.priority) / 10
             dataTask.resume()
             session.finishTasksAndInvalidate()
         }
@@ -116,7 +117,7 @@ func scheduleParallelDownload(
  / Similarly, pause and cancel commands are sent to all chunk tasks before
  / updating the status of the parent ParallelDownloadTask
  */
-public class ParallelDownloader: NSObject {
+public class ParallelDownloader: NSObject, @unchecked Sendable {
     // downloads is the list of active parallel downloads, used to route child
     // status and progress updates
     private static let downloadsLock = NSLock()
@@ -581,7 +582,7 @@ public class ParallelDownloader: NSObject {
         let chunkTasks = stateLock.withLock { chunks.map { $0.task } }
         let chunkIds = chunkTasks.map { $0.taskId }
         _Concurrency.Task {
-            await BDPlugin.instance.cancelTasksNatively(taskIds: chunkIds)
+            _ = await BDPlugin.instance.cancelTasksNatively(taskIds: chunkIds)
             for chunkTask in chunkTasks {
                 TaskCoordinator.shared.deleteResumeDataSync(taskId: chunkTask.taskId)
                 if let chunkPath = getFilePath(for: chunkTask) {

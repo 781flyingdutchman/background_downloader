@@ -157,7 +157,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             case "enqueue":
                 await methodEnqueue(call: call, result: result)
             case "enqueueAll":
-                await methodEnqueueAll(call: call, result: result)
+                methodEnqueueAll(call: call, result: result)
             case "resume":
                 await methodResume(call: call, result: result)
             case "taskCanResume":
