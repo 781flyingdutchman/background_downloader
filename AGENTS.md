@@ -17,6 +17,7 @@ The plugin's architecture separates the public API from the internal implementat
     - `BaseDownloader`: An abstract class that defines the platform-specific downloader interface.
 - **Platform-Specific Code:** Platform-specific code is located in the `android`, `ios`, `linux`, `macos`, and `windows` directories. Communication between the Dart layer and the native platform code is handled using `MethodChannel`.
 - **State Management:** Task state and progress are managed through streams and callbacks. The `FileDownloader.updates` stream provides `TaskUpdate` objects for all tasks that do not have a registered callback.
+- **Internal Architecture & Design Doc:** See [ARCHITECTURE.md](ARCHITECTURE.md) for the authoritative guide to the native SQLite `TaskStore` schema, `TaskState` lifecycle, generation fencing, `TaskCoordinator` orchestration pipeline, composite tasks, notifications, and Dart `Database` backing. Keep `ARCHITECTURE.md` updated whenever those designs or module boundaries change.
 
 ## Coding Conventions
 
