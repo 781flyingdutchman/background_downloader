@@ -12,6 +12,7 @@ import 'package:path_provider/path_provider.dart';
 
 import 'base_downloader.dart';
 import 'database.dart';
+import 'exceptions.dart';
 import 'localstore/localstore.dart';
 import 'models.dart';
 import 'task.dart';
@@ -551,14 +552,12 @@ class _LocalStorePersistentStorageExecutor {
 
   Future<TaskRecord?> retrieveTaskRecord(String taskId) async {
     final json = await retrieve(taskRecordsPath, _safeId(taskId));
-    return json != null ? TaskRecord.fromJson(json) : null;
+    return _decodeSingle(json, TaskRecord.fromJson, 'TaskRecord', taskId);
   }
 
   Future<List<TaskRecord>> retrieveAllTaskRecords() async {
     final jsonMaps = await retrieveAll(taskRecordsPath);
-    return jsonMaps.values
-        .map((e) => TaskRecord.fromJson(e as Map<String, dynamic>))
-        .toList();
+    return _decodeEntries(jsonMaps, TaskRecord.fromJson, 'TaskRecord');
   }
 
   Future<void> removeTaskRecord(String? taskId) =>
@@ -571,14 +570,12 @@ class _LocalStorePersistentStorageExecutor {
 
   Future<Task?> retrievePausedTask(String taskId) async {
     final json = await retrieve(pausedTasksPath, _safeId(taskId));
-    return json != null ? Task.createFromJson(json) : null;
+    return _decodeSingle(json, Task.createFromJson, 'paused Task', taskId);
   }
 
   Future<List<Task>> retrieveAllPausedTasks() async {
     final jsonMaps = await retrieveAll(pausedTasksPath);
-    return jsonMaps.values
-        .map((e) => Task.createFromJson(e as Map<String, dynamic>))
-        .toList();
+    return _decodeEntries(jsonMaps, Task.createFromJson, 'paused Task');
   }
 
   Future<void> removePausedTask(String? taskId) =>
@@ -592,14 +589,52 @@ class _LocalStorePersistentStorageExecutor {
 
   Future<ResumeData?> retrieveResumeData(String taskId) async {
     final json = await retrieve(resumeDataPath, _safeId(taskId));
-    return json != null ? ResumeData.fromJson(json) : null;
+    return _decodeSingle(json, ResumeData.fromJson, 'ResumeData', taskId);
   }
 
   Future<List<ResumeData>> retrieveAllResumeData() async {
     final jsonMaps = await retrieveAll(resumeDataPath);
-    return jsonMaps.values
-        .map((e) => ResumeData.fromJson(e as Map<String, dynamic>))
-        .toList();
+    return _decodeEntries(jsonMaps, ResumeData.fromJson, 'ResumeData');
+  }
+
+  T? _decodeSingle<T>(
+    Map<String, dynamic>? json,
+    T Function(Map<String, dynamic>) decode,
+    String label,
+    String identifier,
+  ) {
+    if (json == null) return null;
+    try {
+      return decode(json);
+    } catch (e) {
+      log.warning('Ignoring corrupt LocalStore $label ($identifier): $e');
+      return null;
+    }
+  }
+
+  List<T> _decodeEntries<T>(
+    Map<String, dynamic> jsonMaps,
+    T Function(Map<String, dynamic>) decode,
+    String label,
+  ) {
+    final results = <T>[];
+    for (final entry in jsonMaps.entries) {
+      try {
+        switch (entry.value) {
+          case final Map<String, dynamic> map:
+            results.add(decode(map));
+          case final Map rawMap:
+            results.add(decode(Map<String, dynamic>.from(rawMap)));
+          default:
+            log.warning(
+              'Ignoring non-map LocalStore $label (${entry.key}): ${entry.value.runtimeType}',
+            );
+        }
+      } catch (e) {
+        log.warning('Skipping corrupt LocalStore $label (${entry.key}): $e');
+      }
+    }
+    return results;
   }
 
   Future<void> removeResumeData(String? taskId) =>
@@ -735,10 +770,18 @@ class NativePersistentStorage() implements PersistentStorage {
   static const _methodChannel = MethodChannel(
     'com.bbflight.background_downloader',
   );
+  static final _inMigrationZoneKey = Object();
 
   final log = Logger('NativePersistentStorage');
   bool _initialized = false;
   Future<void>? _initializationFuture;
+
+  Future<void> _ensureInitialized() async {
+    if (_initialized || Zone.current[_inMigrationZoneKey] == true) {
+      return;
+    }
+    await initialize();
+  }
 
   @override
   (String, int) get currentDatabaseVersion => ('NativeSqlite', 1);
@@ -782,10 +825,26 @@ class NativePersistentStorage() implements PersistentStorage {
           versionInfo.length < 3 ||
           versionInfo[2] != false;
       if (!alreadyMigrated) {
+        var migrationSucceeded = true;
         if (await _hasLegacyLocalStoreFiles()) {
-          await BasePersistentStorageMigrator().migrateFromLocalStore(this);
+          try {
+            await runZoned(
+              () => BasePersistentStorageMigrator().migrateFromLocalStore(this),
+              zoneValues: {_inMigrationZoneKey: true},
+            );
+          } catch (e, st) {
+            migrationSucceeded = false;
+            log.warning(
+              'Legacy LocalStore migration failed; keeping legacy files intact for retry: $e\n$st',
+            );
+          }
         }
-        await _methodChannel.invokeMethod<bool>('taskRecordSetMigrated', true);
+        if (migrationSucceeded) {
+          await _methodChannel.invokeMethod<bool>(
+            'taskRecordSetMigrated',
+            true,
+          );
+        }
       }
       _initialized = true;
     } finally {
@@ -801,6 +860,8 @@ class NativePersistentStorage() implements PersistentStorage {
     final relativeDirs = [
       _LocalStorePersistentStorageExecutor.taskRecordsPath,
       _LocalStorePersistentStorageExecutor.metaDataCollection,
+      _LocalStorePersistentStorageExecutor.resumeDataPath,
+      _LocalStorePersistentStorageExecutor.pausedTasksPath,
     ];
     for (final getDir in [
       getApplicationSupportDirectory,
@@ -810,7 +871,10 @@ class NativePersistentStorage() implements PersistentStorage {
         final baseDir = await getDir();
         for (final rel in relativeDirs) {
           final dir = Directory(join(baseDir.path, rel));
-          if (await dir.exists() && await dir.list().isEmpty == false) {
+          if (await dir.exists() &&
+              await dir.list().any(
+                (entity) => !basename(entity.path).startsWith('.'),
+              )) {
             return true;
           }
         }
@@ -845,7 +909,8 @@ class NativePersistentStorage() implements PersistentStorage {
 
   @override
   Future<void> storeTaskRecord(TaskRecord record) async {
-    await _methodChannel.invokeMethod<bool>('taskRecordStore', [
+    await _ensureInitialized();
+    final ok = await _methodChannel.invokeMethod<bool>('taskRecordStore', [
       record.taskId,
       record.group,
       record.status.index,
@@ -854,10 +919,14 @@ class NativePersistentStorage() implements PersistentStorage {
       record.task.creationTime.millisecondsSinceEpoch,
       jsonEncode(record.toJson()),
     ]);
+    if (ok == false) {
+      throw StateError('Native taskRecordStore failed for ${record.taskId}');
+    }
   }
 
   @override
   Future<TaskRecord?> retrieveTaskRecord(String taskId) async {
+    await _ensureInitialized();
     final jsonString = await _methodChannel.invokeMethod<String?>(
       'taskRecordGet',
       taskId,
@@ -877,6 +946,7 @@ class NativePersistentStorage() implements PersistentStorage {
     String? group,
     TaskStatus? status,
   }) async {
+    await _ensureInitialized();
     final rawList = await _methodChannel.invokeMethod<List<dynamic>?>(
       'taskRecordGetAll',
       [group, status?.index],
@@ -901,11 +971,15 @@ class NativePersistentStorage() implements PersistentStorage {
     String? group,
     List<String>? taskIds,
   }) async {
-    await _methodChannel.invokeMethod<bool>('taskRecordDelete', [
+    await _ensureInitialized();
+    final ok = await _methodChannel.invokeMethod<bool>('taskRecordDelete', [
       taskId,
       group,
       taskIds,
     ]);
+    if (ok == false) {
+      throw StateError('Native taskRecordDelete failed');
+    }
   }
 
   @override
@@ -1053,8 +1127,31 @@ class BasePersistentStorageMigrator() implements PersistentStorageMigrator {
     PersistentStorage fromStorage,
     PersistentStorage toStorage,
   ) async {
-    bool migratedSomething = false;
     await fromStorage.initialize();
+    if (toStorage is NativePersistentStorage) {
+      final taskRecords = await fromStorage.retrieveAllTaskRecords();
+      if (taskRecords.isEmpty) {
+        return false;
+      }
+      final upgradedRecords = taskRecords
+          .map(
+            (record) => switch (record.status) {
+              .enqueued || .running || .waitingToRetry || .paused => TaskRecord(
+                record.task,
+                .failed,
+                progressFailed,
+                record.expectedFileSize,
+                TaskException('Task failed due to storage upgrade'),
+              ),
+              _ => record,
+            },
+          )
+          .toList(growable: false);
+      await Future.wait(upgradedRecords.map(toStorage.storeTaskRecord));
+      return true;
+    }
+
+    bool migratedSomething = false;
     final pausedTasks = await fromStorage.retrieveAllPausedTasks();
     if (pausedTasks.isNotEmpty) {
       await Future.wait(pausedTasks.map((e) => toStorage.storePausedTask(e)));
@@ -1093,28 +1190,45 @@ class BasePersistentStorageMigrator() implements PersistentStorageMigrator {
         ? _InProcessLocalStorePersistentStorage()
         : LocalStorePersistentStorage();
     try {
-      if (await migrateFromPersistentStorage(localStore, toStorage)) {
-        // delete all paths related to LocalStore
-        final supportDir = await getApplicationSupportDirectory();
-        await Future.wait(
-          [
-            _LocalStorePersistentStorageExecutor.resumeDataPath,
-            _LocalStorePersistentStorageExecutor.pausedTasksPath,
-            _LocalStorePersistentStorageExecutor.taskRecordsPath,
-            _LocalStorePersistentStorageExecutor.metaDataCollection,
-          ].map((collectionPath) async {
-            try {
-              final path = join(supportDir.path, collectionPath);
-              if (await Directory(path).exists()) {
-                log.finest('Removing directory $path for LocalStore');
-                await Directory(path).delete(recursive: true);
-              }
-            } catch (e) {
-              log.fine('Error deleting collection path $collectionPath: $e');
-            }
-          }),
-        );
-        return true; // we migrated a database
+      final migrated = await migrateFromPersistentStorage(
+        localStore,
+        toStorage,
+      );
+      if (migrated || toStorage is NativePersistentStorage) {
+        // Delete all legacy LocalStore paths only after migration succeeded cleanly
+        for (final getDir in [
+          getApplicationSupportDirectory,
+          getApplicationDocumentsDirectory,
+        ]) {
+          try {
+            final baseDir = await getDir();
+            await Future.wait(
+              [
+                _LocalStorePersistentStorageExecutor.resumeDataPath,
+                _LocalStorePersistentStorageExecutor.pausedTasksPath,
+                _LocalStorePersistentStorageExecutor.taskRecordsPath,
+                _LocalStorePersistentStorageExecutor.metaDataCollection,
+              ].map((collectionPath) async {
+                try {
+                  final path = join(baseDir.path, collectionPath);
+                  if (await Directory(path).exists()) {
+                    log.finest('Removing directory $path for LocalStore');
+                    await Directory(path).delete(recursive: true);
+                  }
+                } catch (e) {
+                  log.fine(
+                    'Error deleting collection path $collectionPath: $e',
+                  );
+                }
+              }),
+            );
+          } catch (e) {
+            log.fine('Skipping LocalStore directory cleanup: $e');
+          }
+        }
+        if (migrated) {
+          return true; // we migrated a database
+        }
       }
       if (!kIsWeb &&
           (defaultTargetPlatform == .android ||
@@ -1130,16 +1244,18 @@ class BasePersistentStorageMigrator() implements PersistentStorageMigrator {
     }
   }
 
-  /// Migrate task records (and any paused/resume state) from
-  /// [NativePersistentStorage] into [toStorage], removing the records from
-  /// [NativePersistentStorage] afterwards.
+  /// Migrate task records from [NativePersistentStorage] into [toStorage],
+  /// removing the records from [NativePersistentStorage] afterwards.
   Future<bool> migrateFromNativeSqlite(PersistentStorage toStorage) async {
     final nativeStorage = NativePersistentStorage();
-    if (await migrateFromPersistentStorage(nativeStorage, toStorage)) {
-      await nativeStorage.removeTaskRecord(null);
-      return true;
+    await nativeStorage.initialize();
+    final taskRecords = await nativeStorage.retrieveAllTaskRecords();
+    if (taskRecords.isEmpty) {
+      return false;
     }
-    return false;
+    await Future.wait(taskRecords.map(toStorage.storeTaskRecord));
+    await nativeStorage.removeTaskRecord(null);
+    return true;
   }
 }
 

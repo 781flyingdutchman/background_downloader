@@ -589,12 +589,15 @@ internal class SqliteTaskStore(
                 put("value", value)
                 put("updated_at_ms", updatedAtMs)
             }
-            nativeStore.writableDatabase.insertWithOnConflict(
+            val rowId = nativeStore.writableDatabase.insertWithOnConflict(
                 "settings",
                 null,
                 values,
                 SQLiteDatabase.CONFLICT_REPLACE
             )
+            if (rowId == -1L) {
+                throw IllegalStateException("Failed to write setting $key")
+            }
         }
 
     override fun getSetting(key: String): String? =
@@ -628,12 +631,15 @@ internal class SqliteTaskStore(
                 put("record_json", row.recordJson)
                 put("updated_at_ms", row.updatedAtMs)
             }
-            nativeStore.writableDatabase.insertWithOnConflict(
+            val rowId = nativeStore.writableDatabase.insertWithOnConflict(
                 "task_records",
                 null,
                 values,
                 SQLiteDatabase.CONFLICT_REPLACE
             )
+            if (rowId == -1L) {
+                throw IllegalStateException("Failed to upsert task_record for ${row.taskId}")
+            }
         }
 
     override fun getTaskRecord(taskId: String): StoredTaskRecordRow? =

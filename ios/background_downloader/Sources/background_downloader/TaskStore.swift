@@ -904,9 +904,10 @@ final class TaskStore {
 
     // MARK: - Settings
 
-    func putSetting(key: String, value: String, updatedAtMs: Int64) {
+    @discardableResult
+    func putSetting(key: String, value: String, updatedAtMs: Int64) -> Bool {
         nativeStore.withDatabase { db in
-            guard let db else { return }
+            guard let db else { return false }
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(
                 db,
@@ -916,15 +917,17 @@ final class TaskStore {
                 nil
             ) == SQLITE_OK else {
                 nativeStore.logError(db, context: "prepare putSetting")
-                return
+                return false
             }
             defer { sqlite3_finalize(stmt) }
             bindText(stmt, index: 1, value: key)
             bindText(stmt, index: 2, value: value)
             sqlite3_bind_int64(stmt, 3, updatedAtMs)
-            if sqlite3_step(stmt) != SQLITE_DONE {
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
                 nativeStore.logError(db, context: "step putSetting")
+                return false
             }
+            return true
         }
     }
 
@@ -959,9 +962,10 @@ final class TaskStore {
 
     // MARK: - Task records
 
-    func upsertTaskRecord(_ row: StoredTaskRecordRow) {
+    @discardableResult
+    func upsertTaskRecord(_ row: StoredTaskRecordRow) -> Bool {
         nativeStore.withDatabase { db in
-            guard let db else { return }
+            guard let db else { return false }
             let sql = """
                 INSERT OR REPLACE INTO task_records \
                 (task_id, task_group, status_ordinal, progress, expected_file_size, creation_time, record_json, updated_at_ms) \
@@ -970,7 +974,7 @@ final class TaskStore {
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
                 nativeStore.logError(db, context: "prepare upsertTaskRecord")
-                return
+                return false
             }
             defer { sqlite3_finalize(stmt) }
             bindText(stmt, index: 1, value: row.taskId)
@@ -981,9 +985,11 @@ final class TaskStore {
             sqlite3_bind_int64(stmt, 6, row.creationTime)
             bindText(stmt, index: 7, value: row.recordJson)
             sqlite3_bind_int64(stmt, 8, row.updatedAtMs)
-            if sqlite3_step(stmt) != SQLITE_DONE {
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
                 nativeStore.logError(db, context: "step upsertTaskRecord")
+                return false
             }
+            return true
         }
     }
 

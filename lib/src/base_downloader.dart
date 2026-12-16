@@ -143,15 +143,10 @@ abstract base class BaseDownloader {
       >();
   Future<void> _lastDatabaseUpdate = Future.value();
 
-  /// Wait for all pending database updates to complete
+  /// Wait for all pending database updates queued at the time of the call
   Future<void> flushDatabaseUpdates() async {
-    while (true) {
-      final pending = _lastDatabaseUpdate;
-      await pending;
-      if (identical(pending, _lastDatabaseUpdate)) {
-        return;
-      }
-    }
+    final pending = _lastDatabaseUpdate;
+    await pending;
   }
 
   BaseDownloader();
@@ -204,11 +199,22 @@ abstract base class BaseDownloader {
                 data.$5,
               ),
             );
+          } catch (e, st) {
+            log.warning(
+              'Failed to update database for ${data.$1.taskId}: $e\n$st',
+            );
           } finally {
-            data.$6.complete();
+            if (!data.$6.isCompleted) {
+              data.$6.complete();
+            }
           }
         })
-        .listen((_) {});
+        .listen(
+          (_) {},
+          onError: (Object e, StackTrace st) {
+            log.warning('Unexpected error in database update stream: $e\n$st');
+          },
+        );
     _initConnectivity();
     _readyCompleter.complete(true);
   }

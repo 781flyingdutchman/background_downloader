@@ -923,18 +923,20 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                     null
                 )
             }
-            TaskStoreProvider.getInstance(applicationContext).upsertTaskRecord(
-                StoredTaskRecordRow(
-                    taskId = taskId,
-                    group = group,
-                    statusOrdinal = statusOrdinal,
-                    progress = progress,
-                    expectedFileSize = expectedFileSize,
-                    creationTime = creationTimeMs,
-                    recordJson = recordJson,
-                    updatedAtMs = System.currentTimeMillis()
+            runCatching {
+                TaskStoreProvider.getInstance(applicationContext).upsertTaskRecord(
+                    StoredTaskRecordRow(
+                        taskId = taskId,
+                        group = group,
+                        statusOrdinal = statusOrdinal,
+                        progress = progress,
+                        expectedFileSize = expectedFileSize,
+                        creationTime = creationTimeMs,
+                        recordJson = recordJson,
+                        updatedAtMs = System.currentTimeMillis()
+                    )
                 )
-            )
+            }.getOrElse { throw MethodCallException("SQLITE_ERROR", it.message, null) }
             true
         }
 
@@ -974,11 +976,13 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                     null
                 )
             val store = TaskStoreProvider.getInstance(applicationContext)
-            when {
-                req.taskIds != null -> store.deleteTaskRecordsByIds(req.taskIds)
-                req.taskId != null -> store.deleteTaskRecord(req.taskId)
-                else -> store.deleteAllTaskRecords(group = req.group)
-            }
+            runCatching {
+                when {
+                    req.taskIds != null -> store.deleteTaskRecordsByIds(req.taskIds)
+                    req.taskId != null -> store.deleteTaskRecord(req.taskId)
+                    else -> store.deleteAllTaskRecords(group = req.group)
+                }
+            }.getOrElse { throw MethodCallException("SQLITE_ERROR", it.message, null) }
             true
         }
 
@@ -1001,15 +1005,17 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                 )
             }
             val store = TaskStoreProvider.getInstance(applicationContext)
-            if (migrated) {
-                store.putSetting(
-                    TaskStoreConstants.SETTING_MIGRATED_LOCALSTORE_TASK_RECORDS,
-                    "1",
-                    System.currentTimeMillis()
-                )
-            } else {
-                store.deleteSetting(TaskStoreConstants.SETTING_MIGRATED_LOCALSTORE_TASK_RECORDS)
-            }
+            runCatching {
+                if (migrated) {
+                    store.putSetting(
+                        TaskStoreConstants.SETTING_MIGRATED_LOCALSTORE_TASK_RECORDS,
+                        "1",
+                        System.currentTimeMillis()
+                    )
+                } else {
+                    store.deleteSetting(TaskStoreConstants.SETTING_MIGRATED_LOCALSTORE_TASK_RECORDS)
+                }
+            }.getOrElse { throw MethodCallException("SQLITE_ERROR", it.message, null) }
             true
         }
 

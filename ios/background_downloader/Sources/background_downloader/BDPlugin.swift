@@ -747,7 +747,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
             return
         }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        TaskStore.shared.upsertTaskRecord(
+        guard TaskStore.shared.upsertTaskRecord(
             StoredTaskRecordRow(
                 taskId: taskId,
                 group: group,
@@ -758,7 +758,10 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 recordJson: recordJson,
                 updatedAtMs: nowMs
             )
-        )
+        ) else {
+            result(FlutterError(code: "SQLITE_ERROR", message: "Failed to persist task record", details: nil))
+            return
+        }
         result(true)
     }
 
@@ -834,11 +837,14 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         }
         #endif
         if migrated {
-            TaskStore.shared.putSetting(
+            guard TaskStore.shared.putSetting(
                 key: TaskStoreConstants.settingMigratedLocalStoreTaskRecords,
                 value: "1",
                 updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
-            )
+            ) else {
+                result(FlutterError(code: "SQLITE_ERROR", message: "Failed to persist migration setting", details: nil))
+                return
+            }
         } else {
             _ = TaskStore.shared.deleteSetting(key: TaskStoreConstants.settingMigratedLocalStoreTaskRecords)
         }

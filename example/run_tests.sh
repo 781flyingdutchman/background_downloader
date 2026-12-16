@@ -428,10 +428,18 @@ for i in "${!RESOLVED_DEVICE_IDS[@]}"; do
       if [ -x "$ADB_BIN" ] && { [ "$device_label" = "Android" ] || "$ADB_BIN" -s "$device_id" get-state >/dev/null 2>&1; }; then
         APK_PATH="build/app/outputs/flutter-apk/app-debug.apk"
         if [ ! -f "$APK_PATH" ]; then
-          flutter build apk --debug -t "$test_file" > /dev/null 2>&1 || true
+          if ! flutter build apk --debug -t "$test_file" > /dev/null; then
+            echo "Warning: failed to pre-build APK for $test_name; flutter test will build it" >&2
+          fi
         fi
-        "$ADB_BIN" -s "$device_id" install -r -g "$APK_PATH" > /dev/null 2>&1 || true
-        "$ADB_BIN" -s "$device_id" shell pm grant com.bbflight.background_downloader_example android.permission.POST_NOTIFICATIONS > /dev/null 2>&1 || true
+        if [ -f "$APK_PATH" ]; then
+          if ! "$ADB_BIN" -s "$device_id" install -r -g "$APK_PATH" > /dev/null; then
+            echo "Warning: failed to pre-install $APK_PATH on $device_id" >&2
+          fi
+          if ! "$ADB_BIN" -s "$device_id" shell pm grant com.bbflight.background_downloader_example android.permission.POST_NOTIFICATIONS > /dev/null; then
+            echo "Warning: failed to pre-grant POST_NOTIFICATIONS on $device_id" >&2
+          fi
+        fi
       fi
     fi
 

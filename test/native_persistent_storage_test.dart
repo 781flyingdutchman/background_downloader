@@ -75,6 +75,7 @@ void main() {
 
   late Map<String, Map<String, Object?>> fakeRows;
   late bool fakeMigrated;
+  late bool failTaskRecordStore;
   late List<MethodCall> recordedCalls;
   late Duration storeDelay;
   late Directory tempRoot;
@@ -116,6 +117,7 @@ void main() {
   setUp(() async {
     fakeRows = {};
     fakeMigrated = true;
+    failTaskRecordStore = false;
     recordedCalls = [];
     storeDelay = Duration.zero;
     LocalStorePersistentStorage.testClearCache();
@@ -132,6 +134,9 @@ void main() {
         case 'taskRecordStore':
           if (storeDelay > Duration.zero) {
             await Future<void>.delayed(storeDelay);
+          }
+          if (failTaskRecordStore) {
+            return false;
           }
           final args = call.arguments as List<dynamic>;
           final taskId = args[0] as String;
@@ -457,8 +462,145 @@ void main() {
       final byId = await db.recordForId(task.taskId);
       expect(byId?.status, equals(TaskStatus.complete));
 
+      // M13: database update error does not break subsequent updates and flush completes
+      storeDelay = Duration.zero;
+      final failTask = DownloadTask(
+        taskId: 'err-task',
+        url: 'https://example.com/err',
+      );
+      final okTask = DownloadTask(
+        taskId: 'ok-task',
+        url: 'https://example.com/ok',
+      );
+
+      failTaskRecordStore = true;
+      downloader.processStatusUpdate(
+        TaskStatusUpdate(failTask, TaskStatus.complete),
+      );
+      await downloader.flushDatabaseUpdates();
+
+      failTaskRecordStore = false;
+      downloader.processStatusUpdate(
+        TaskStatusUpdate(okTask, TaskStatus.complete),
+      );
+      final updatedRecords = await db.allRecords();
+      expect(
+        updatedRecords.map((r) => r.taskId),
+        containsAll(['flush-barrier-1', 'ok-task']),
+      );
+      expect(updatedRecords.map((r) => r.taskId), isNot(contains('err-task')));
+
       downloader.destroy();
       db.destroy();
     });
+
+    test('P1: storeTaskRecord false throws StateError and preserves legacy files on migration failure', () async {
+      await LocalStorePersistentStorage.testInitializeExecutor();
+      final legacyTask = DownloadTask(
+        taskId: 'legacy-fail-write',
+        url: 'https://example.com/legacy',
+      );
+      await LocalStorePersistentStorage.testStoreTaskRecord(
+        TaskRecord(legacyTask, TaskStatus.complete, 1.0, 128),
+      );
+      final legacyDir = Directory(
+        p.join(supportDir.path, LocalStorePersistentStorage.taskRecordsPath),
+      );
+      expect(await legacyDir.exists(), isTrue);
+
+      fakeMigrated = false;
+      failTaskRecordStore = true;
+      final storage = NativePersistentStorage();
+      await storage.initialize();
+
+      // Legacy files and migration flag remain intact so next launch retries,
+      // while CRUD still rejects direct failing writes.
+      expect(fakeMigrated, isFalse);
+      expect(await legacyDir.exists(), isTrue);
+      await expectLater(
+        storage.storeTaskRecord(
+          TaskRecord(legacyTask, TaskStatus.complete, 1.0, 128),
+        ),
+        throwsA(isA<StateError>()),
+      );
+    });
+
+    test('P2/P4: migration skips corrupt LocalStore JSON and fails non-final records', () async {
+      await LocalStorePersistentStorage.testInitializeExecutor();
+      final runningTask = DownloadTask(
+        taskId: 'legacy-running',
+        url: 'https://example.com/running',
+      );
+      final pausedTask = DownloadTask(
+        taskId: 'legacy-paused',
+        url: 'https://example.com/paused',
+      );
+      final doneTask = DownloadTask(
+        taskId: 'legacy-done',
+        url: 'https://example.com/done',
+      );
+      await LocalStorePersistentStorage.testStoreTaskRecord(
+        TaskRecord(runningTask, TaskStatus.running, 0.4, 500),
+      );
+      await LocalStorePersistentStorage.testStoreTaskRecord(
+        TaskRecord(pausedTask, TaskStatus.paused, 0.6, 800),
+      );
+      await LocalStorePersistentStorage.testStoreTaskRecord(
+        TaskRecord(doneTask, TaskStatus.complete, 1.0, 900),
+      );
+
+      // Inject a corrupt JSON file into the LocalStore records directory
+      final legacyDir = Directory(
+        p.join(supportDir.path, LocalStorePersistentStorage.taskRecordsPath),
+      );
+      await File(p.join(legacyDir.path, 'corrupt-doc'))
+          .writeAsString('{bad json');
+
+      fakeMigrated = false;
+      final storage = NativePersistentStorage();
+      await storage.initialize();
+
+      expect(fakeMigrated, isTrue);
+      expect(await legacyDir.exists(), isFalse);
+
+      final runningMigrated = await storage.retrieveTaskRecord(
+        'legacy-running',
+      );
+      expect(runningMigrated?.status, equals(TaskStatus.failed));
+      expect(runningMigrated?.progress, equals(progressFailed));
+      expect(
+        runningMigrated?.exception?.description,
+        equals('Task failed due to storage upgrade'),
+      );
+
+      final pausedMigrated = await storage.retrieveTaskRecord('legacy-paused');
+      expect(pausedMigrated?.status, equals(TaskStatus.failed));
+      expect(pausedMigrated?.progress, equals(progressFailed));
+
+      final doneMigrated = await storage.retrieveTaskRecord('legacy-done');
+      expect(doneMigrated?.status, equals(TaskStatus.complete));
+      expect(doneMigrated?.progress, equals(1.0));
+    });
+
+    test(
+      'P3: CRUD auto-initializes without deadlocking during migration',
+      () async {
+        await LocalStorePersistentStorage.testInitializeExecutor();
+        await LocalStorePersistentStorage.testStoreTaskRecord(
+          TaskRecord(
+            DownloadTask(taskId: 'auto-init-1', url: 'https://example.com/a'),
+            TaskStatus.enqueued,
+            0.0,
+            100,
+          ),
+        );
+        fakeMigrated = false;
+        final storage = NativePersistentStorage();
+        // Do not call initialize() explicitly; retrieveTaskRecord triggers it.
+        final rec = await storage.retrieveTaskRecord('auto-init-1');
+        expect(fakeMigrated, isTrue);
+        expect(rec?.status, equals(TaskStatus.failed));
+      },
+    );
   });
 }
