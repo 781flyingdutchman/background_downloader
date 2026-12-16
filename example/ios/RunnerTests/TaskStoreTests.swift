@@ -233,126 +233,113 @@ class TaskStoreTests: XCTestCase {
         XCTAssertTrue(taskStore.queryTaskRecords().isEmpty)
     }
 
-    func testMigratorImportsAllV1NamespacesIsolatesCorruptRowsAndIsIdempotent() throws {
-        let encoder = JSONEncoder()
+    func testCleanupLegacyV1StorageFailsTopLevelTasksDropsTablesAndIsIdempotent() throws {
+        // Seed legacy v1 kv_store and holding_queue tables directly in SQLite
+        try nativeStore.inTransaction { db in
+            _ = nativeStore.execLocked(db, """
+                CREATE TABLE IF NOT EXISTS kv_store (
+                    namespace TEXT NOT NULL,
+                    item_key TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (namespace, item_key)
+                );
+                CREATE TABLE IF NOT EXISTS holding_queue (
+                    task_id TEXT PRIMARY KEY NOT NULL,
+                    priority INTEGER NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    group_name TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                );
+                """)
+        }
 
-        // 1. logical_tasks (also in paused_tasks -> logical_tasks wins)
-        let logicalTask = makeTask(id: "log-1", group: "hls", taskType: "LogicalTask", protocolName: "hls")
-        let logicalJson = jsonStringFor(task: logicalTask)!
-        let logicalDict: [String: Any] = [
-            "taskId": "log-1",
-            "protocol": "hls",
-            "group": "hls",
-            "logicalTaskJsonString": logicalJson,
-            "notificationConfigJsonString": "{\"running\":{\"title\":\"L\",\"body\":\"B\"}}",
-            "workingDirectoryRelativePath": "background_downloader/logical_tasks/log-1/work",
-            "state": ["phase": 2],
-            "status": TaskStatus.paused.rawValue
-        ]
-        let logicalPayload = String(data: try JSONSerialization.data(withJSONObject: logicalDict), encoding: .utf8)!
-        nativeStore.put(namespace: .logicalTasks, key: "log-1", payload: logicalPayload)
-        nativeStore.put(namespace: .pausedTasks, key: "log-1", payload: logicalJson)
-        nativeStore.put(namespace: .logicalTasks, key: "corrupt-logical", payload: "{bad")
+        func insertKv(namespace: String, key: String, payload: String) throws {
+            let escapedNs = namespace.replacingOccurrences(of: "'", with: "''")
+            let escapedKey = key.replacingOccurrences(of: "'", with: "''")
+            let escapedPayload = payload.replacingOccurrences(of: "'", with: "''")
+            try nativeStore.inTransaction { db in
+                _ = nativeStore.execLocked(
+                    db,
+                    "INSERT INTO kv_store (namespace, item_key, payload, updated_at_ms) VALUES ('\(escapedNs)', '\(escapedKey)', '\(escapedPayload)', 1000);"
+                )
+            }
+        }
 
-        // 2. dependent_tasks
-        let depTask = makeTask(id: "dep-1", group: "chain")
-        let depItem = DependentItem(
-            task: depTask,
-            rawTaskJsonString: jsonStringFor(task: depTask)!,
-            notificationConfigJsonString: nil,
-            remainingDependencyIds: ["pre-1", "pre-2"],
-            startAfterRequires: TaskStatus.complete.rawValue,
-            createdAtMs: 1234,
-            matchedAny: false
-        )
-        nativeStore.put(namespace: .dependentTasks, key: "dep-1", payload: String(data: try encoder.encode(depItem), encoding: .utf8)!)
-        nativeStore.put(namespace: .dependentTasks, key: "corrupt-dep", payload: "bad")
-
-        // 3. scheduled_tasks
-        let schedTask = makeTask(id: "sched-1", group: "sched")
-        let schedItem = ScheduledItem(
-            task: schedTask,
-            rawTaskJsonString: jsonStringFor(task: schedTask)!,
-            notificationConfigJsonString: nil,
-            scheduledAtMs: 2000,
-            earliestStartTimeMs: 9000,
-            isLogicalTask: false,
-            scheduleToken: 1
-        )
-        nativeStore.put(namespace: .scheduledTasks, key: "sched-1", payload: String(data: try encoder.encode(schedItem), encoding: .utf8)!)
-
-        // 4. retry_tasks + retry_state
-        let retryTask = makeTask(id: "retry-1", group: "net").copyWith(retries: 5, retriesRemaining: 3)
-        let retryItem = RetryItem(
-            task: retryTask,
-            notificationConfigJsonString: "{\"error\":{\"title\":\"E\",\"body\":\"B\"}}",
-            resumeDataAsBase64String: "cmVzdW1l",
-            scheduledAtMs: 3000,
-            retryAtMs: 7000,
-            scheduleToken: 2
-        )
-        nativeStore.put(namespace: .retryTasks, key: "retry-1", payload: String(data: try encoder.encode(retryItem), encoding: .utf8)!)
-        nativeStore.put(namespace: .retryState, key: "retry-1", payload: String(data: try encoder.encode(RetryProgressState(highWaterMarkBytes: 4096, totalRetriesUsed: 2)), encoding: .utf8)!)
-        nativeStore.put(namespace: .retryState, key: "corrupt-rs", payload: "{oops")
-
-        // 5. holding_queue + temp_upload_files
-        let hqTask = makeTask(id: "hq-1", group: "batch", priority: 2, creationTime: 500)
-        nativeStore.put(EnqueueItem(task: hqTask, notificationConfigJsonString: nil, resumeDataAsBase64String: ""))
-        nativeStore.put(namespace: .tempUploadFiles, key: "hq-1", payload: "/tmp/upload_hq1.bin")
-
-        // 6. paused_tasks + resume_data
         let pausedTask = makeTask(id: "paused-1", group: "dl").copyWith(allowPause: true)
-        nativeStore.put(namespace: .pausedTasks, key: "paused-1", payload: jsonStringFor(task: pausedTask)!)
-        nativeStore.put(namespace: .resumeData, key: "paused-1", payload: String(data: try encoder.encode(ResumeData(task: pausedTask, data: "cGF1c2Vk")), encoding: .utf8)!)
-        nativeStore.put(namespace: .resumeData, key: "corrupt-rd", payload: "{bad")
+        try insertKv(namespace: "paused_tasks", key: "paused-1", payload: jsonStringFor(task: pausedTask)!)
 
-        // 7. recent_completions + updates
-        nativeStore.put(namespace: .recentCompletions, key: "pre-0", payload: String(data: try encoder.encode(RecentCompletion(taskId: "pre-0", statusRawValue: TaskStatus.complete.rawValue, finishedAtMs: 8888)), encoding: .utf8)!)
-        nativeStore.put(namespace: .statusUpdates, key: "u1", payload: "{\"status\":2}")
-        nativeStore.put(namespace: .progressUpdates, key: "u1", payload: "{\"progress\":0.75}")
+        let depTask = makeTask(id: "dep-1", group: "chain")
+        let depPayload = String(data: try JSONSerialization.data(withJSONObject: [
+            "task": try JSONSerialization.jsonObject(with: jsonStringFor(task: depTask)!.data(using: .utf8)!)
+        ]), encoding: .utf8)!
+        try insertKv(namespace: "dependent_tasks", key: "dep-1", payload: depPayload)
 
-        let migrated = TaskStoreMigrator.migrateV1ToV2(nativeStore: nativeStore, taskStore: taskStore, nowMs: 10_000)
-        XCTAssertTrue(migrated)
+        let activeLogical = makeTask(id: "log-active", group: "hls", taskType: "LogicalTask", protocolName: "hls")
+        let activeLogicalPayload = String(data: try JSONSerialization.data(withJSONObject: [
+            "logicalTaskJsonString": jsonStringFor(task: activeLogical)!,
+            "status": TaskStatus.running.rawValue
+        ]), encoding: .utf8)!
+        try insertKv(namespace: "logical_tasks", key: "log-active", payload: activeLogicalPayload)
+
+        let completeLogical = makeTask(id: "log-done", group: "hls", taskType: "LogicalTask", protocolName: "hls")
+        let completeLogicalPayload = String(data: try JSONSerialization.data(withJSONObject: [
+            "logicalTaskJsonString": jsonStringFor(task: completeLogical)!,
+            "status": TaskStatus.complete.rawValue
+        ]), encoding: .utf8)!
+        try insertKv(namespace: "logical_tasks", key: "log-done", payload: completeLogicalPayload)
+
+        let childChunkTask = makeTask(id: "chunk-1", group: chunkGroup)
+        try insertKv(namespace: "paused_tasks", key: "chunk-1", payload: jsonStringFor(task: childChunkTask)!)
+        let childSubTask = makeTask(id: "sub-1", group: "hls", parentTaskId: "log-active")
+        try insertKv(namespace: "paused_tasks", key: "sub-1", payload: jsonStringFor(task: childSubTask)!)
+        try insertKv(namespace: "paused_tasks", key: "corrupt-task", payload: "{not valid json")
+
+        let hqTask = makeTask(id: "hq-1", group: "batch", priority: 2, creationTime: 500)
+        let hqPayload = String(data: try JSONSerialization.data(withJSONObject: [
+            "task": try JSONSerialization.jsonObject(with: jsonStringFor(task: hqTask)!.data(using: .utf8)!)
+        ]), encoding: .utf8)!
+        let escapedHq = hqPayload.replacingOccurrences(of: "'", with: "''")
+        try nativeStore.inTransaction { db in
+            _ = nativeStore.execLocked(
+                db,
+                "INSERT INTO holding_queue (task_id, priority, created_at_ms, group_name, host, payload) VALUES ('hq-1', 2, 500, 'batch', 'example.com', '\(escapedHq)');"
+            )
+        }
+
+        let cleaned = nativeStore.cleanupLegacyV1StorageIfNeeded(taskStore: taskStore, nowMs: 10_000)
+        XCTAssertTrue(cleaned)
         XCTAssertEqual(taskStore.getSetting(key: TaskStoreConstants.settingMigratedV1ToV2), "1")
 
-        let mLog = taskStore.getTask(taskId: "log-1")
-        XCTAssertNotNil(mLog)
-        XCTAssertEqual(mLog?.state, .paused)
-        XCTAssertTrue(mLog?.compositeStateJson?.contains("phase") == true)
+        let events = taskStore.popAllUndeliveredEvents(eventType: TaskStoreConstants.eventTypeStatus)
+        XCTAssertEqual(Set(events.keys), Set(["paused-1", "dep-1", "log-active", "hq-1"]))
+        let decoder = JSONDecoder()
+        for (taskId, rawUpdate) in events {
+            let update = try decoder.decode(TaskStatusUpdate.self, from: rawUpdate.data(using: .utf8)!)
+            XCTAssertEqual(update.task.taskId, taskId)
+            XCTAssertEqual(update.taskStatus, .failed)
+            XCTAssertEqual(update.exception?.description, "Task failed due to storage upgrade")
+        }
 
-        let mDep = taskStore.getTask(taskId: "dep-1")
-        XCTAssertEqual(mDep?.state, .dependent)
-        XCTAssertEqual(mDep?.depRequiresStatus, TaskStatus.complete.rawValue)
-        XCTAssertEqual(taskStore.getDependencies(taskId: "dep-1"), ["pre-1", "pre-2"])
-        XCTAssertEqual(taskStore.findDependentTaskIds(dependsOnId: "pre-2"), ["dep-1"])
-
-        let mSched = taskStore.getTask(taskId: "sched-1")
-        XCTAssertEqual(mSched?.state, .scheduled)
-        XCTAssertEqual(mSched?.nextRunAtMs, 9000)
-
-        let mRetry = taskStore.getTask(taskId: "retry-1")
-        XCTAssertEqual(mRetry?.state, .retrying)
-        XCTAssertEqual(mRetry?.nextRunAtMs, 7000)
-        XCTAssertEqual(mRetry?.retryHighWaterBytes, 4096)
-        XCTAssertEqual(mRetry?.retryTotalUsed, 2)
-        XCTAssertNotNil(mRetry?.resumeDataJson)
-
-        let mHq = taskStore.getTask(taskId: "hq-1")
-        XCTAssertEqual(mHq?.state, .queued)
-        XCTAssertEqual(mHq?.priority, 2)
-        XCTAssertEqual(mHq?.tempFilePath, "/tmp/upload_hq1.bin")
-
-        let mPaused = taskStore.getTask(taskId: "paused-1")
-        XCTAssertEqual(mPaused?.state, .paused)
-        XCTAssertEqual(mPaused?.canResume, true)
-        XCTAssertTrue(mPaused?.resumeDataJson?.contains("cGF1c2Vk") == true)
-
-        XCTAssertEqual(taskStore.getRecentCompletion(taskId: "pre-0", minFinishedAtMs: 8000)?.statusOrdinal, TaskStatus.complete.rawValue)
-        XCTAssertEqual(taskStore.popAllUndeliveredEvents(eventType: TaskStoreConstants.eventTypeStatus), ["u1": "{\"status\":2}"])
-        XCTAssertEqual(taskStore.popAllUndeliveredEvents(eventType: TaskStoreConstants.eventTypeProgress), ["u1": "{\"progress\":0.75}"])
+        // Legacy tables were dropped
+        let hasKv = nativeStore.withDatabase { db -> Bool in
+            guard let db else { return false }
+            var exists = false
+            // sqlite_master lookup
+            let err = sqlite3_exec(db, "SELECT 1 FROM kv_store LIMIT 1;", nil, nil, nil)
+            exists = (err == SQLITE_OK)
+            return exists
+        }
+        let hasHq = nativeStore.withDatabase { db -> Bool in
+            guard let db else { return false }
+            return sqlite3_exec(db, "SELECT 1 FROM holding_queue LIMIT 1;", nil, nil, nil) == SQLITE_OK
+        }
+        XCTAssertFalse(hasKv)
+        XCTAssertFalse(hasHq)
 
         // Idempotent second call
-        XCTAssertFalse(TaskStoreMigrator.migrateV1ToV2(nativeStore: nativeStore, taskStore: taskStore, nowMs: 20_000))
+        XCTAssertFalse(nativeStore.cleanupLegacyV1StorageIfNeeded(taskStore: taskStore, nowMs: 20_000))
     }
 
     func testFailedResumableCascadeDeletesAndStateFilteredDeletion() {
@@ -381,49 +368,6 @@ class TaskStoreTests: XCTestCase {
         XCTAssertTrue(taskStore.findDependentTaskIds(dependsOnId: "run-1").isEmpty)
     }
 
-    func testMigratorSkipsLogicalTasksWhenDisabledAndImportsOrphanResumeData() throws {
-        let encoder = JSONEncoder()
-        let logicalTask = makeTask(id: "log-only", group: "hls", taskType: "LogicalTask", protocolName: "hls")
-        let logicalDict: [String: Any] = [
-            "taskId": "log-only",
-            "protocol": "hls",
-            "group": "hls",
-            "logicalTaskJsonString": jsonStringFor(task: logicalTask)!,
-            "status": TaskStatus.enqueued.rawValue
-        ]
-        nativeStore.put(
-            namespace: .logicalTasks,
-            key: "log-only",
-            payload: String(data: try JSONSerialization.data(withJSONObject: logicalDict), encoding: .utf8)!
-        )
-        nativeStore.put(
-            namespace: .pausedTasks,
-            key: "log-only",
-            payload: jsonStringFor(task: logicalTask)!
-        )
-
-        let orphanTask = makeTask(id: "orphan-failed", group: "net")
-        let orphanResume = ResumeData(task: orphanTask, data: "b3JwaGFu")
-        nativeStore.put(
-            namespace: .resumeData,
-            key: "orphan-failed",
-            payload: String(data: try encoder.encode(orphanResume), encoding: .utf8)!
-        )
-
-        let migrated = TaskStoreMigrator.migrateV1ToV2(
-            nativeStore: nativeStore,
-            taskStore: taskStore,
-            nowMs: 5000,
-            includeLogicalTasks: false
-        )
-        XCTAssertTrue(migrated)
-        XCTAssertNil(taskStore.getTask(taskId: "log-only"))
-        let orphanRow = taskStore.getTask(taskId: "orphan-failed")
-        XCTAssertEqual(orphanRow?.state, .failedResumable)
-        XCTAssertEqual(orphanRow?.canResume, true)
-        XCTAssertTrue(orphanRow?.resumeDataJson?.contains("b3JwaGFu") == true)
-    }
-
     func testTwoIndependentNativeStoreInstancesDoNotCollideOnQueueSpecificKey() {
         let secondPath = (NSTemporaryDirectory() as NSString).appendingPathComponent("bd_task_store_2_\(UUID().uuidString).sqlite")
         let secondNative = NativeStore(databasePath: secondPath)
@@ -445,85 +389,5 @@ class TaskStoreTests: XCTestCase {
         }
         XCTAssertEqual(taskStore.getSetting(key: "one"), "1")
         XCTAssertEqual(secondStore.getSetting(key: "two"), "2")
-    }
-
-    func testMigrateLogicalTasksIfNeededRunsAfterV1ToV2AndCleansNativeStore() throws {
-        let runningLogical = makeTask(id: "log-run", group: "hls", taskType: "LogicalTask", protocolName: "hls")
-        let pausedLogical = makeTask(id: "log-pause", group: "s3", taskType: "LogicalTask", protocolName: "s3")
-        let legacyPausedLogical = makeTask(id: "log-legacy-paused", group: "tus", taskType: "LogicalTask", protocolName: "tus")
-
-        let runningDict: [String: Any] = [
-            "taskId": "log-run",
-            "protocol": "hls",
-            "group": "hls",
-            "logicalTaskJsonString": jsonStringFor(task: runningLogical)!,
-            "notificationConfigJsonString": "{\"running\":{\"title\":\"Running\"}}",
-            "status": TaskStatus.running.rawValue
-        ]
-        let pausedDict: [String: Any] = [
-            "taskId": "log-pause",
-            "protocol": "s3",
-            "group": "s3",
-            "logicalTaskJsonString": jsonStringFor(task: pausedLogical)!,
-            "status": TaskStatus.paused.rawValue
-        ]
-        nativeStore.put(
-            namespace: .logicalTasks,
-            key: "log-run",
-            payload: String(data: try JSONSerialization.data(withJSONObject: runningDict), encoding: .utf8)!
-        )
-        nativeStore.put(
-            namespace: .logicalTasks,
-            key: "log-pause",
-            payload: String(data: try JSONSerialization.data(withJSONObject: pausedDict), encoding: .utf8)!
-        )
-        nativeStore.put(
-            namespace: .pausedTasks,
-            key: "log-legacy-paused",
-            payload: jsonStringFor(task: legacyPausedLogical)!
-        )
-
-        // Simulate Phase 2B upgrade where migrated_v1_to_v2 is already "1"
-        XCTAssertTrue(
-            TaskStoreMigrator.migrateV1ToV2(
-                nativeStore: nativeStore,
-                taskStore: taskStore,
-                nowMs: 1000,
-                includeLogicalTasks: false
-            )
-        )
-        XCTAssertNil(taskStore.getTask(taskId: "log-run"))
-        XCTAssertNil(taskStore.getTask(taskId: "log-pause"))
-
-        // Phase 3 migration imports all logical records & cleans legacy keys idempotently
-        XCTAssertTrue(
-            TaskStoreMigrator.migrateLogicalTasksIfNeeded(
-                nativeStore: nativeStore,
-                taskStore: taskStore,
-                nowMs: 2000
-            )
-        )
-        XCTAssertFalse(
-            TaskStoreMigrator.migrateLogicalTasksIfNeeded(
-                nativeStore: nativeStore,
-                taskStore: taskStore,
-                nowMs: 3000
-            )
-        )
-
-        let rowRun = taskStore.getTask(taskId: "log-run")
-        XCTAssertEqual(rowRun?.state, .running)
-        XCTAssertNotNil(rowRun?.compositeStateJson)
-        XCTAssertTrue(rowRun?.notificationConfigJson?.contains("Running") == true)
-
-        let rowPause = taskStore.getTask(taskId: "log-pause")
-        XCTAssertEqual(rowPause?.state, .paused)
-        XCTAssertNotNil(rowPause?.compositeStateJson)
-
-        let rowLegacy = taskStore.getTask(taskId: "log-legacy-paused")
-        XCTAssertEqual(rowLegacy?.state, .paused)
-
-        XCTAssertTrue(nativeStore.getAll(namespace: .logicalTasks).isEmpty)
-        XCTAssertNil(nativeStore.get(namespace: .pausedTasks, key: "log-legacy-paused"))
     }
 }

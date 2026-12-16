@@ -190,8 +190,6 @@ actor TaskCoordinator {
         if !bypassHoldingQueue && holdingQueueConfig.isActive {
             os_log("Enqueueing task with id %@ to the HoldingQueue", log: log, type: .info, decodedTask.taskId)
             registry.clearCanResume(taskId: decodedTask.taskId, completeWaitersWith: false)
-            NativeStore.shared.deletePausedTask(taskId: decodedTask.taskId)
-            NativeStore.shared.deleteResumeData(taskId: decodedTask.taskId)
 
             let existingRow = taskStore.getTask(taskId: decodedTask.taskId)
             let generation = (existingRow?.generation ?? 0) + 1
@@ -568,8 +566,6 @@ actor TaskCoordinator {
         os_log("%@ task with id %@", log: log, type: .info, verb, task.taskId)
 
         registry.clearCanResume(taskId: task.taskId, completeWaitersWith: false)
-        NativeStore.shared.deletePausedTask(taskId: task.taskId)
-        NativeStore.shared.deleteResumeData(taskId: task.taskId)
 
         let row = StoredTaskRow(
             taskId: task.taskId,

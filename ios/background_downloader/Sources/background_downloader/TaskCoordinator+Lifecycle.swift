@@ -545,8 +545,6 @@ extension TaskCoordinator {
             } else {
                 _ = taskStore.deleteTask(taskId: task.taskId)
             }
-            NativeStore.shared.deletePausedTask(taskId: task.taskId)
-            NativeStore.shared.deleteResumeData(taskId: task.taskId)
             registry.setCanResume(taskId: task.taskId, canResume: false)
         }
 

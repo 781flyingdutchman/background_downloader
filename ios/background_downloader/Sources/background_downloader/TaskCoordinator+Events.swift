@@ -46,8 +46,8 @@ extension TaskCoordinator {
     }
 
     nonisolated func cleanTempUploadFile(taskId: String, storedPath: String?) {
-        let legacyPath = NativeStore.shared.delete(namespace: .tempUploadFiles, key: taskId)
-        for path in Set([storedPath, legacyPath].compactMap { $0 }) where !path.isEmpty {
+        let fallbackPath = registry.removeTempUploadFilePath(taskId: taskId)
+        for path in Set([storedPath, fallbackPath].compactMap { $0 }) where !path.isEmpty {
             try? FileManager.default.removeItem(atPath: path)
         }
     }

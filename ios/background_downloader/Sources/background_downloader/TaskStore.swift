@@ -15,15 +15,7 @@ private let taskStoreSqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_
 final class TaskStore {
     static let shared: TaskStore = {
         let store = TaskStore(nativeStore: NativeStore.shared)
-        TaskStoreMigrator.migrateV1ToV2(
-            nativeStore: NativeStore.shared,
-            taskStore: store,
-            includeLogicalTasks: false
-        )
-        TaskStoreMigrator.migrateLogicalTasksIfNeeded(
-            nativeStore: NativeStore.shared,
-            taskStore: store
-        )
+        NativeStore.shared.cleanupLegacyV1StorageIfNeeded(taskStore: store)
         return store
     }()
 

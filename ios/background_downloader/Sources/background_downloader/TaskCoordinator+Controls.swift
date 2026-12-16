@@ -282,8 +282,6 @@ extension TaskCoordinator {
             cleanTempUploadFile(taskId: row.taskId, storedPath: row.tempFilePath)
             registry.removeState(taskId: row.taskId)
             registry.clearCanResume(taskId: row.taskId, completeWaitersWith: false)
-            NativeStore.shared.deletePausedTask(taskId: row.taskId)
-            NativeStore.shared.deleteResumeData(taskId: row.taskId)
 
             if let task {
                 let storedResume: ResumeData? = row.resumeDataJson
@@ -372,8 +370,6 @@ extension TaskCoordinator {
             cleanTempUploadFile(taskId: row.taskId, storedPath: row.tempFilePath)
             registry.removeState(taskId: row.taskId)
             registry.clearCanResume(taskId: row.taskId, completeWaitersWith: false)
-            NativeStore.shared.deletePausedTask(taskId: row.taskId)
-            NativeStore.shared.deleteResumeData(taskId: row.taskId)
 
             let storedResume: ResumeData? = row.resumeDataJson
                 .flatMap { $0.data(using: .utf8) }
@@ -413,12 +409,6 @@ extension TaskCoordinator {
                 }
             }
         }
-
-        // Clean any legacy resumeData in NativeStore for this group
-        for rd in NativeStore.shared.deleteResumeDataForGroup(group) {
-            BDPlugin.instance.deleteChunkFilesIfParallel(task: rd.task, resumeData: rd)
-        }
-        NativeStore.shared.deletePausedTasksForGroup(group)
 
         // Cancel matching URLSessionTasks in group (and count any legacy pre-upgrade ones without TaskStore rows)
         let deletedIds = Set(deletedRows.map { $0.taskId }).union(childDeletedIds)
@@ -525,12 +515,6 @@ extension TaskCoordinator {
                 result.append(row.taskJson)
             }
         }
-        for legacyPaused in NativeStore.shared.getAllPausedTasks(group: group) where legacyPaused.group != chunkGroup {
-            if seenIds.insert(legacyPaused.taskId).inserted,
-               let json = jsonStringFor(task: legacyPaused) {
-                result.append(json)
-            }
-        }
         return result
     }
 
@@ -541,7 +525,7 @@ extension TaskCoordinator {
            let decoded = try? JSONDecoder().decode(ResumeData.self, from: data) {
             return decoded
         }
-        return NativeStore.shared.getResumeData(taskId: taskId)
+        return nil
     }
 
     nonisolated func popResumeData(taskId: String) -> ResumeData? {
@@ -562,7 +546,7 @@ extension TaskCoordinator {
             }
             return decoded
         }
-        return NativeStore.shared.popResumeData(taskId: taskId)
+        return nil
     }
 
     nonisolated func saveResumeDataSync(task: Task, base64: String) {
@@ -604,8 +588,6 @@ extension TaskCoordinator {
                     updatedAtMs: nowMs
                 )
             )
-        } else {
-            NativeStore.shared.putResumeData(resumeData)
         }
     }
 
@@ -624,7 +606,6 @@ extension TaskCoordinator {
                     }
                 }
             }
-            NativeStore.shared.deleteResumeData(taskId: taskId)
         } else {
             let resumableIds = taskStore.queryTasks(states: [.failedResumable], includeChildren: true).map { $0.taskId }
             _ = taskStore.deleteTasksByIds(resumableIds, states: [.failedResumable])
@@ -641,7 +622,6 @@ extension TaskCoordinator {
                     }
                 }
             }
-            NativeStore.shared.clearResumeData()
         }
     }
 
@@ -731,14 +711,14 @@ extension TaskCoordinator {
                 return copy
             }
         } else {
-            NativeStore.shared.put(namespace: .tempUploadFiles, key: taskId, payload: path)
+            registry.setTempUploadFilePath(taskId: taskId, path: path)
         }
     }
 
     nonisolated func removeTempUploadFile(taskId: String) {
         let rowPath = taskStore.getTask(taskId: taskId)?.tempFilePath
-        let legacyPath = NativeStore.shared.delete(namespace: .tempUploadFiles, key: taskId)
-        cleanTempUploadFile(taskId: taskId, storedPath: rowPath ?? legacyPath)
+        let fallbackPath = registry.removeTempUploadFilePath(taskId: taskId)
+        cleanTempUploadFile(taskId: taskId, storedPath: rowPath ?? fallbackPath)
     }
 
     func cancelMatchingSessionTasks(taskIds: Set<String>) async {

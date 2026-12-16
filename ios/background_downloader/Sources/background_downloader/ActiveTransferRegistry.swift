@@ -37,6 +37,7 @@ final class ActiveTransferRegistry {
     private var canResumeWaiters = [String: [CheckedContinuation<Bool, Never>]]()
     private var uploaderBySessionTaskId = [Int: Uploader]()
     private var sessionTaskCompletionCallbacks = [Int: [() -> Void]]()
+    private var tempUploadFilePaths = [String: String]()
 
     private func state(for taskId: String, generation: Int64?) -> ActiveTransferState {
         if let existing = states[taskId], existing.generation == generation {
@@ -292,6 +293,18 @@ final class ActiveTransferRegistry {
                 sessionTaskCompletionCallbacks[taskIdentifier, default: []].append(onDone)
             }
             cancelAction()
+        }
+    }
+
+    func setTempUploadFilePath(taskId: String, path: String) {
+        lock.withLock {
+            tempUploadFilePaths[taskId] = path
+        }
+    }
+
+    func removeTempUploadFilePath(taskId: String) -> String? {
+        lock.withLock {
+            tempUploadFilePaths.removeValue(forKey: taskId)
         }
     }
 }

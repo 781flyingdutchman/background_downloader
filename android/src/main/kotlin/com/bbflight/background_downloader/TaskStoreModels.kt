@@ -170,18 +170,9 @@ internal object TaskStoreProvider {
                 val appContext = context.applicationContext
                 val nativeStore = NativeStore.getInstance(appContext)
                 val store = SqliteTaskStore(nativeStore)
-                TaskStoreMigrator.migrateV1ToV2(
-                    kvStore = nativeStore,
-                    hqStore = nativeStore,
-                    taskStore = store,
-                    includeLogicalTasks = false
-                )
-                TaskStoreMigrator.migrateLogicalTasksIfNeeded(
-                    kvStore = nativeStore,
-                    taskStore = store
-                )
-                TaskStoreMigrator.migrateNotificationTapsIfNeeded(
-                    kvStore = nativeStore,
+                NativeStore.cleanupLegacyV1StorageIfNeeded(
+                    context = appContext,
+                    nativeStore = nativeStore,
                     taskStore = store
                 )
                 instance = store

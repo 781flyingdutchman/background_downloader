@@ -35,7 +35,7 @@ The architecture is built around four principles:
 | Downloader abstraction | `base_downloader.dart` | — | — |
 | Platform bridge | `native_downloader.dart`, `desktop/`, `web_downloader.dart` | `BDPlugin.kt` | `BDPlugin.swift`, `BackgroundDownloaderPlugin.swift` |
 | Unified SQLite models & repo | — | `TaskStoreModels.kt`, `TaskStore.kt` | `TaskStoreModels.swift`, `TaskStore.swift` |
-| Legacy v1→v2 bridge & migrator | — | `NativeStore.kt`, `TaskStoreMigrator.kt` | `NativeStore.swift`, `TaskStoreMigrator.swift` |
+| Legacy v1→v2 upgrade cleanup | — | `NativeStore.kt` | `NativeStore.swift` |
 | Core orchestrator & queues | — | `TaskCoordinator.kt`, `TaskCoordinatorLifecycle.kt`, `TaskCoordinatorControls.kt`, `TaskCoordinatorEvents.kt` | `TaskCoordinator.swift`, `TaskCoordinator+Lifecycle.swift`, `TaskCoordinator+Controls.swift`, `TaskCoordinator+Events.swift` |
 | Pure policies & registries | `queue/` (desktop) | `RetryPolicy.kt`, `DependencyEvaluator.kt`, `SlotScheduler.kt`, `ActiveTransferRegistry.kt`, `TransferDispatcher.kt` | `RetryPolicy.swift`, `DependencyEvaluator.swift`, `SlotScheduler.swift`, `ActiveTransferRegistry.swift`, `TransferDispatcher.swift` |
 | Reliable event delivery | — | `QueueService.kt` | `EventOutbox.swift` |
@@ -108,9 +108,9 @@ stateDiagram-v2
 
 Note on composite tasks: `ParallelDownloadTask` and `LogicalTask` parents are stored in `tasks` with `composite_state_json`, and child tasks are linked via `parent_task_id`. Both parents and children participate in unified cleanup on `cancel` and `reset`.
 
-### Legacy v1→v2 Migration & Eventual Cleanup
+### Legacy v1→v2 Fail-and-Drop Upgrade
 
-`TaskStoreMigrator` runs once idempotently at initialization (guarded by `settings` flags) to import v1 `kv_store` / `holding_queue` rows (Android `NativeStore.kt`, iOS `NativeStore.swift`), notification taps, and legacy `logical_tasks`. Once support for upgrading pre-v2 installations is no longer needed in a future major release, `NativeStore.*`, `TaskStoreMigrator.*`, and the legacy WorkManager worker classes (`DownloadTaskWorker.kt`, `UploadTaskWorker.kt`, `DataTaskWorker.kt`, `ParallelDownloadTaskWorker.kt`, `UpdateNotificationWorker.kt`) can be removed cleanly without affecting v2 behavior.
+On first startup of v2 storage (guarded by `settings["migrated_v1_to_v2"] = "1"`), `NativeStore.cleanupLegacyV1StorageIfNeeded` (Android `NativeStore.kt`, iOS `NativeStore.swift`) performs a one-time fail-and-drop cleanup: any unfinished top-level tasks found in legacy `SharedPreferences` / `UserDefaults` or legacy v1 `kv_store` / `holding_queue` SQLite tables are recorded as failed (`TaskStatus.failed`, `"Task failed due to storage upgrade"`) in `undelivered_events`, legacy v1 tables are dropped, and legacy key-value preference maps are cleared once the SQLite transaction commits. Once support for upgrading pre-v2 installations is no longer needed in a future major release, the legacy cleanup helpers and the legacy WorkManager worker classes (`DownloadTaskWorker.kt`, `UploadTaskWorker.kt`, `DataTaskWorker.kt`, `ParallelDownloadTaskWorker.kt`, `UpdateNotificationWorker.kt`) can be removed cleanly without affecting v2 behavior.
 
 ---
 

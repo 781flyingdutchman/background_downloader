@@ -516,13 +516,10 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
     private suspend fun methodRemoveResumeData(call: MethodCall): Any? =
         withContext(defaultScope.coroutineContext) {
             val taskId = call.arguments as String?
-            val legacyStore = NativeStore.getInstance(applicationContext)
             if (taskId == null) {
                 TaskCoordinator.clearAllResumeData(applicationContext)
-                legacyStore.clearResumeData()
             } else {
                 TaskCoordinator.deleteResumeData(applicationContext, taskId)
-                legacyStore.deleteResumeData(taskId)
             }
             null
         }
