@@ -264,16 +264,10 @@ extension TaskCoordinator {
             registry.removeState(taskId: childRow.taskId)
             registry.clearCanResume(taskId: childRow.taskId, completeWaitersWith: false)
             childTaskIdsToCancel.insert(childRow.taskId)
-            if let childTask = taskFrom(jsonString: childRow.taskJson) {
-                let storedResume: ResumeData? = childRow.resumeDataJson
-                    .flatMap { $0.data(using: .utf8) }
-                    .flatMap { try? JSONDecoder().decode(ResumeData.self, from: $0) }
-                if let dataStr = storedResume?.data, !dataStr.isEmpty {
-                    try? FileManager.default.removeItem(atPath: dataStr)
-                }
-                if childTask.group == chunkGroup, let path = getFilePath(for: childTask) {
-                    try? FileManager.default.removeItem(atPath: path)
-                }
+            if let childTask = taskFrom(jsonString: childRow.taskJson),
+               childTask.group == chunkGroup,
+               let path = getFilePath(for: childTask) {
+                try? FileManager.default.removeItem(atPath: path)
             }
         }
 

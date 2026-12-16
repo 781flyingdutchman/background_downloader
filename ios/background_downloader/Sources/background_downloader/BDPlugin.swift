@@ -242,14 +242,26 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                 storeInUserDefaults(key: BDPlugin.keyConfigSkipExistingFiles, value: call.arguments as? Int, result: result)
             case "platformVersion":
                 result(UIDevice.current.systemVersion)
-            case "forceFailPostOnBackgroundChannel":
-                methodForceFailPostOnBackgroundChannel(call: call, result: result)
-            case "testSuggestedFilename":
-                methodTestSuggestedFilename(call: call, result: result)
-            case "testActiveNotifications":
-                await methodTestActiveNotifications(result: result)
-            case "testCancelAllNotifications":
-                methodTestCancelAllNotifications(result: result)
+            case "forceFailPostOnBackgroundChannel",
+                 "testSuggestedFilename",
+                 "testActiveNotifications",
+                 "testCancelAllNotifications":
+                #if DEBUG
+                switch call.method {
+                case "forceFailPostOnBackgroundChannel":
+                    methodForceFailPostOnBackgroundChannel(call: call, result: result)
+                case "testSuggestedFilename":
+                    methodTestSuggestedFilename(call: call, result: result)
+                case "testActiveNotifications":
+                    await methodTestActiveNotifications(result: result)
+                case "testCancelAllNotifications":
+                    methodTestCancelAllNotifications(result: result)
+                default:
+                    result(FlutterMethodNotImplemented)
+                }
+                #else
+                result(FlutterMethodNotImplemented)
+                #endif
             default:
                 os_log("Invalid method: %@", log: log, type: .error, call.method)
                 result(FlutterMethodNotImplemented)
@@ -579,25 +591,28 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         defer {
             result(success)
         }
-        let args = call.arguments as! [Any]
+        guard let args = call.arguments as? [Any?], args.count >= 3 else {
+            return
+        }
         let taskJsonMapString = args[0] as? String
         var filePath = args[1] as? String
         var securityScopedUrl: URL? = nil
         if filePath == nil {
-            guard let task = taskFrom(jsonString: taskJsonMapString!)
-            else {
+            guard let taskJsonMapString,
+                  let task = taskFrom(jsonString: taskJsonMapString) else {
                 return
             }
             if isUriTask(task: task) {
                 let unpacked = unpack(packedString: task.filename)
                 if let uri = unpacked.uri {
                     let resolvedFileUrl = decodeToFileUrl(uri: uri)
-                    if let directoryUri = uriFromStringValue(maybePacked: task.directory),
-                       let resolvedDirUrl = decodeToFileUrl(uri: directoryUri),
-                       let resolvedFileUrl = resolvedFileUrl,
-                       !isFileURL(resolvedFileUrl, within: resolvedDirUrl) {
-                        os_log("Refusing to open file outside task directoryUri: %@", log: log, type: .error, resolvedFileUrl.path)
-                        return
+                    if let directoryUri = uriFromStringValue(maybePacked: task.directory) {
+                        guard let resolvedDirUrl = decodeToFileUrl(uri: directoryUri),
+                              let resolvedFileUrl = resolvedFileUrl,
+                              isFileURL(resolvedFileUrl, within: resolvedDirUrl) else {
+                            os_log("Refusing to open file outside task directoryUri", log: log, type: .error)
+                            return
+                        }
                     }
                     securityScopedUrl = uri.scheme == "urlbookmark" ? resolvedFileUrl : nil
                     filePath = resolvedFileUrl?.path
@@ -665,8 +680,61 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     /// Arguments are the parent TaskId, chunk taskId, taskStatusOrdinal, exceptionJsonString, responseBody
     // MARK: - Native task_records SQLite backing for Dart Database / NativePersistentStorage
 
+    enum TaskRecordDeleteTarget: Equatable {
+        case all
+        case byGroup(String)
+        case byId(String)
+        case byIds([String])
+    }
+
+    static func parseTaskRecordDeleteArgs(_ arguments: Any?) -> TaskRecordDeleteTarget? {
+        guard let args = arguments as? [Any?], args.count == 3 else {
+            return nil
+        }
+        let rawTaskId = args[0]
+        let taskId: String?
+        if rawTaskId == nil || rawTaskId is NSNull {
+            taskId = nil
+        } else if let str = rawTaskId as? String {
+            taskId = str
+        } else {
+            return nil
+        }
+
+        let rawGroup = args[1]
+        let group: String?
+        if rawGroup == nil || rawGroup is NSNull {
+            group = nil
+        } else if let str = rawGroup as? String {
+            group = str
+        } else {
+            return nil
+        }
+
+        let rawTaskIds = args[2]
+        let taskIds: [String]?
+        if rawTaskIds == nil || rawTaskIds is NSNull {
+            taskIds = nil
+        } else if let list = rawTaskIds as? [Any?] {
+            var parsed = [String]()
+            parsed.reserveCapacity(list.count)
+            for item in list {
+                guard let str = item as? String else { return nil }
+                parsed.append(str)
+            }
+            taskIds = parsed
+        } else {
+            return nil
+        }
+
+        if let taskIds { return .byIds(taskIds) }
+        if let taskId { return .byId(taskId) }
+        if let group { return .byGroup(group) }
+        return .all
+    }
+
     private func methodTaskRecordStore(call: FlutterMethodCall, result: @escaping FlutterResult) {
-        guard let args = call.arguments as? [Any],
+        guard let args = call.arguments as? [Any?],
               args.count >= 7,
               let taskId = args[0] as? String,
               let group = args[1] as? String,
@@ -675,7 +743,7 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
               let expectedFileSize = (args[4] as? NSNumber)?.int64Value,
               let creationTimeMs = (args[5] as? NSNumber)?.int64Value,
               let recordJson = args[6] as? String else {
-            result(false)
+            result(FlutterError(code: "INVALID_ARGUMENTS", message: "Invalid arguments for taskRecordStore", details: nil))
             return
         }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
@@ -696,31 +764,55 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
 
     private func methodTaskRecordGet(call: FlutterMethodCall, result: @escaping FlutterResult) {
         guard let taskId = call.arguments as? String else {
-            result(nil)
+            result(FlutterError(code: "INVALID_ARGUMENTS", message: "Expected String taskId", details: nil))
             return
         }
         result(TaskStore.shared.getTaskRecord(taskId: taskId)?.recordJson)
     }
 
     private func methodTaskRecordGetAll(call: FlutterMethodCall, result: @escaping FlutterResult) {
-        let args = call.arguments as? [Any?]
-        let group = args?.first as? String
-        let statusOrdinal = (args != nil && args!.count > 1) ? (args![1] as? NSNumber)?.intValue : nil
+        guard let args = call.arguments as? [Any?], args.count >= 2 else {
+            result(FlutterError(code: "INVALID_ARGUMENTS", message: "Invalid arguments for taskRecordGetAll", details: nil))
+            return
+        }
+        let rawGroup = args[0]
+        let group: String?
+        if rawGroup == nil || rawGroup is NSNull {
+            group = nil
+        } else if let str = rawGroup as? String {
+            group = str
+        } else {
+            result(FlutterError(code: "INVALID_ARGUMENTS", message: "Expected String? group", details: nil))
+            return
+        }
+        let rawStatus = args[1]
+        let statusOrdinal: Int?
+        if rawStatus == nil || rawStatus is NSNull {
+            statusOrdinal = nil
+        } else if let num = rawStatus as? NSNumber {
+            statusOrdinal = num.intValue
+        } else {
+            result(FlutterError(code: "INVALID_ARGUMENTS", message: "Expected Int? statusOrdinal", details: nil))
+            return
+        }
         let rows = TaskStore.shared.queryTaskRecords(group: group, statusOrdinal: statusOrdinal)
         result(rows.map { $0.recordJson })
     }
 
     private func methodTaskRecordDelete(call: FlutterMethodCall, result: @escaping FlutterResult) {
-        let args = call.arguments as? [Any?]
-        let taskId = args?.first as? String
-        let group = (args != nil && args!.count > 1) ? args![1] as? String : nil
-        let taskIds = (args != nil && args!.count > 2) ? args![2] as? [String] : nil
-        if let taskIds {
+        guard let target = Self.parseTaskRecordDeleteArgs(call.arguments) else {
+            result(FlutterError(code: "INVALID_ARGUMENTS", message: "Invalid arguments for taskRecordDelete", details: nil))
+            return
+        }
+        switch target {
+        case .byIds(let taskIds):
             _ = TaskStore.shared.deleteTaskRecordsByIds(taskIds)
-        } else if let taskId {
+        case .byId(let taskId):
             _ = TaskStore.shared.deleteTaskRecord(taskId: taskId)
-        } else {
+        case .byGroup(let group):
             _ = TaskStore.shared.deleteAllTaskRecords(group: group)
+        case .all:
+            _ = TaskStore.shared.deleteAllTaskRecords(group: nil)
         }
         result(true)
     }
@@ -731,7 +823,16 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     }
 
     private func methodTaskRecordSetMigrated(call: FlutterMethodCall, result: @escaping FlutterResult) {
-        let migrated = call.arguments as? Bool == true
+        guard let migrated = call.arguments as? Bool else {
+            result(FlutterError(code: "INVALID_ARGUMENTS", message: "Expected Bool argument", details: nil))
+            return
+        }
+        #if !DEBUG
+        if !migrated {
+            result(FlutterMethodNotImplemented)
+            return
+        }
+        #endif
         if migrated {
             TaskStore.shared.putSetting(
                 key: TaskStoreConstants.settingMigratedLocalStoreTaskRecords,
@@ -747,14 +848,22 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     /// Return the authorization status of a permission, passed as the rawValue of the
     /// [Permissionequest] enum
     private func methodPermissionStatus(call: FlutterMethodCall, result: @escaping FlutterResult) async {
-        let permissionType = PermissionType(rawValue: call.arguments as! Int)!
+        guard let rawValue = call.arguments as? Int,
+              let permissionType = PermissionType(rawValue: rawValue) else {
+            result(FlutterError(code: "INVALID_ARGUMENTS", message: "Invalid PermissionType", details: nil))
+            return
+        }
         let status = await getPermissionStatus(for: permissionType)
         result(status.rawValue)
     }
     
     /// Request this permission, passed as the rawValue of the [Permissionequest] enum
     private func methodRequestPermission(call: FlutterMethodCall, result: @escaping FlutterResult) async {
-        let permissionType = PermissionType(rawValue: call.arguments as! Int)!
+        guard let rawValue = call.arguments as? Int,
+              let permissionType = PermissionType(rawValue: rawValue) else {
+            result(FlutterError(code: "INVALID_ARGUMENTS", message: "Invalid PermissionType", details: nil))
+            return
+        }
         let status = await requestPermission(for: permissionType)
         result(status.rawValue)
     }
@@ -794,7 +903,11 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     ///
     /// For testing only
     private func methodForceFailPostOnBackgroundChannel(call: FlutterMethodCall, result: @escaping FlutterResult) {
-        BDPlugin.forceFailPostOnBackgroundChannel = call.arguments as! Bool
+        guard let value = call.arguments as? Bool else {
+            result(FlutterError(code: "INVALID_ARGUMENTS", message: "Expected Bool argument", details: nil))
+            return
+        }
+        BDPlugin.forceFailPostOnBackgroundChannel = value
         result(nil)
     }
     
@@ -802,8 +915,9 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     ///
     /// For testing only
     private func methodTestSuggestedFilename(call: FlutterMethodCall, result: @escaping FlutterResult) {
-        let args = call.arguments as! [Any]
-        guard let taskJsonString = args[0] as? String,
+        guard let args = call.arguments as? [Any?],
+              args.count >= 2,
+              let taskJsonString = args[0] as? String,
               let contentDisposition = args[1] as? String,
               let task = taskFrom(jsonString: taskJsonString) else {
             result("")
@@ -1034,11 +1148,15 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
                             let unpacked = unpack(packedString: task.filename)
                             if let uri = unpacked.uri {
                                 let resolvedFileUrl = decodeToFileUrl(uri: uri)
-                                if let directoryUri = uriFromStringValue(maybePacked: task.directory),
-                                   let resolvedDirUrl = decodeToFileUrl(uri: directoryUri),
-                                   let resolvedFileUrl = resolvedFileUrl,
-                                   !isFileURL(resolvedFileUrl, within: resolvedDirUrl) {
-                                    os_log("Refusing to open notification file outside task directoryUri: %@", log: log, type: .error, resolvedFileUrl.path)
+                                if let directoryUri = uriFromStringValue(maybePacked: task.directory) {
+                                    if let resolvedDirUrl = decodeToFileUrl(uri: directoryUri),
+                                       let resolvedFileUrl = resolvedFileUrl,
+                                       isFileURL(resolvedFileUrl, within: resolvedDirUrl) {
+                                        securityScopedUrl = uri.scheme == "urlbookmark" ? resolvedFileUrl : nil
+                                        filePath = resolvedFileUrl.path
+                                    } else {
+                                        os_log("Refusing to open notification file outside task directoryUri", log: log, type: .error)
+                                    }
                                 } else {
                                     securityScopedUrl = uri.scheme == "urlbookmark" ? resolvedFileUrl : nil
                                     filePath = resolvedFileUrl?.path

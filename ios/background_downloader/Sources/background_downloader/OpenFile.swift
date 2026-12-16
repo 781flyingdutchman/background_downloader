@@ -32,6 +32,13 @@ func isProtectedContainerPath(_ filePath: String) -> Bool {
             return true
         }
     }
+    if let appSupportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+        let sqliteDirUrl = appSupportDir.appendingPathComponent("background_downloader", isDirectory: true)
+        let fileUrl = URL(fileURLWithPath: resolved)
+        if isDirectoryURL(fileUrl, withinOrEqual: sqliteDirUrl) {
+            return true
+        }
+    }
     return false
 }
 

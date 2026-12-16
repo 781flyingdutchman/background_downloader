@@ -279,17 +279,35 @@ class NotificationResumeTest {
 
     @Test
     fun deleteTempFilesForResumeDataDeletesSingleDownloadTempFile() {
-        val tempFile = java.io.File.createTempFile("bd_resume_cleanup_", ".tmp")
-        tempFile.writeText("partial-bytes")
-        assertTrue(tempFile.exists())
-        val task = makeTask("t-cleanup-single")
-        val resumeData = ResumeData(task, tempFile.absolutePath, 13L, null)
+        val tempRoot = kotlin.io.path.createTempDirectory("bd_resume_root_").toFile()
+        try {
+            val cacheDir = java.io.File(tempRoot, "cache").apply { mkdirs() }
+            val tempFile = java.io.File(cacheDir, "bd_resume_cleanup.tmp")
+            tempFile.writeText("partial-bytes")
+            val outsideFile = java.io.File(tempRoot, "outside.tmp")
+            outsideFile.writeText("keep-me")
+            assertTrue(tempFile.exists())
+            assertTrue(outsideFile.exists())
 
-        BDPlugin.deleteTempFilesForResumeData(
-            android.content.ContextWrapper(null),
-            task,
-            resumeData
-        )
-        assertFalse(tempFile.exists())
+            val fakeContext = object : android.content.ContextWrapper(null) {
+                override fun getCacheDir(): java.io.File = cacheDir
+                override fun getFilesDir(): java.io.File = cacheDir
+            }
+            val task = makeTask("t-cleanup-single")
+            BDPlugin.deleteTempFilesForResumeData(
+                fakeContext,
+                task,
+                ResumeData(task, tempFile.absolutePath, 13L, null)
+            )
+            BDPlugin.deleteTempFilesForResumeData(
+                fakeContext,
+                task,
+                ResumeData(task, outsideFile.absolutePath, 13L, null)
+            )
+            assertFalse(tempFile.exists())
+            assertTrue(outsideFile.exists())
+        } finally {
+            tempRoot.deleteRecursively()
+        }
     }
 }

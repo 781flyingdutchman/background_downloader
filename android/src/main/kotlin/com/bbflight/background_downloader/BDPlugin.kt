@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.job.JobScheduler
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.net.NetworkRequest
 import android.os.Build
 import android.util.Log
@@ -39,6 +40,39 @@ import java.util.concurrent.ConcurrentHashMap
  */
 class MethodCallException(val errorCode: String, val errorMessage: String?, val errorDetails: Any?) :
     Exception(errorMessage)
+
+internal data class ParsedTaskRecordDelete(
+    val taskId: String?,
+    val group: String?,
+    val taskIds: List<String>?
+)
+
+internal fun parseTaskRecordDeleteArgs(arguments: Any?): ParsedTaskRecordDelete? {
+    val args = arguments as? List<*> ?: return null
+    if (args.size != 3) return null
+    val rawTaskId = args[0]
+    if (rawTaskId != null && rawTaskId !is String) return null
+    val rawGroup = args[1]
+    if (rawGroup != null && rawGroup !is String) return null
+    val rawTaskIds = args[2]
+    val taskIds: List<String>? = when (rawTaskIds) {
+        null -> null
+        is List<*> -> {
+            val parsed = ArrayList<String>(rawTaskIds.size)
+            for (item in rawTaskIds) {
+                val str = item as? String ?: return null
+                parsed.add(str)
+            }
+            parsed
+        }
+        else -> return null
+    }
+    return ParsedTaskRecordDelete(
+        taskId = rawTaskId,
+        group = rawGroup,
+        taskIds = taskIds
+    )
+}
 
 /**
  * Entry-point for Android native side of the plugin
@@ -396,13 +430,23 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                     "configSkipExistingFiles" -> methodConfigSkipExistingFiles(call)
                     "configTempFilePath" -> methodConfigTempFilePath(call)
                     "platformVersion" -> methodPlatformVersion()
-                    "forceFailPostOnBackgroundChannel" -> methodForceFailPostOnBackgroundChannel(
-                        call
-                    )
+                    "forceFailPostOnBackgroundChannel",
+                    "testSuggestedFilename",
+                    "testActiveNotifications",
+                    "testCancelAllNotifications" -> {
+                        if (!isDebuggableBuild()) {
+                            result.notImplemented()
+                            return@launch
+                        }
+                        when (call.method) {
+                            "forceFailPostOnBackgroundChannel" ->
+                                methodForceFailPostOnBackgroundChannel(call)
 
-                    "testSuggestedFilename" -> methodTestSuggestedFilename(call)
-                    "testActiveNotifications" -> methodTestActiveNotifications()
-                    "testCancelAllNotifications" -> methodTestCancelAllNotifications()
+                            "testSuggestedFilename" -> methodTestSuggestedFilename(call)
+                            "testActiveNotifications" -> methodTestActiveNotifications()
+                            else -> methodTestCancelAllNotifications()
+                        }
+                    }
 
                     else -> throw MethodCallException(
                         "notImplemented",
@@ -785,11 +829,18 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
      * task or filename is not null
      */
     private fun methodOpenFile(call: MethodCall): Boolean {
-        val args = call.arguments as List<*>
-        val taskJsonMapString = args[0] as String?
+        val args = call.arguments as? List<*> ?: throw MethodCallException(
+            "INVALID_ARGUMENTS",
+            "Expected list arguments for openFile",
+            null
+        )
+        if (args.size < 3) {
+            throw MethodCallException("INVALID_ARGUMENTS", "Expected 3 arguments for openFile", null)
+        }
+        val taskJsonMapString = args[0] as? String
         val task =
             if (taskJsonMapString != null) bdJson.decodeFromString<Task>(taskJsonMapString) else null
-        val explicitFilePath = args[1] as String?
+        val explicitFilePath = args[1] as? String
         val filePath = explicitFilePath ?: run {
             val t = task ?: return false
             if (t.isUriTask()) {
@@ -799,10 +850,9 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                 t.filePath(applicationContext)
             }
         }
-        val mimeType = args[2] as String? ?: getMimeType(filePath)
-        return if (activity != null) {
-            doOpenFile(activity!!, filePath, mimeType, if (explicitFilePath == null) task else null)
-        } else false
+        val mimeType = args[2] as? String ?: getMimeType(filePath)
+        val currentActivity = activity ?: return false
+        return doOpenFile(currentActivity, filePath, mimeType, if (explicitFilePath == null) task else null)
     }
 
     /**
@@ -849,14 +899,30 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
 
     private suspend fun methodTaskRecordStore(call: MethodCall): Boolean =
         withContext(defaultScope.coroutineContext) {
-            val args = call.arguments as List<*>
-            val taskId = args[0] as String
-            val group = args[1] as String
-            val statusOrdinal = (args[2] as Number).toInt()
-            val progress = (args[3] as Number).toDouble()
-            val expectedFileSize = (args[4] as Number).toLong()
-            val creationTimeMs = (args[5] as Number).toLong()
-            val recordJson = args[6] as String
+            val args = call.arguments as? List<*>
+            if (args == null || args.size < 7) {
+                throw MethodCallException(
+                    "INVALID_ARGUMENTS",
+                    "Expected 7 arguments for taskRecordStore",
+                    null
+                )
+            }
+            val taskId = args[0] as? String
+            val group = args[1] as? String
+            val statusOrdinal = (args[2] as? Number)?.toInt()
+            val progress = (args[3] as? Number)?.toDouble()
+            val expectedFileSize = (args[4] as? Number)?.toLong()
+            val creationTimeMs = (args[5] as? Number)?.toLong()
+            val recordJson = args[6] as? String
+            if (taskId == null || group == null || statusOrdinal == null || progress == null ||
+                expectedFileSize == null || creationTimeMs == null || recordJson == null
+            ) {
+                throw MethodCallException(
+                    "INVALID_ARGUMENTS",
+                    "Invalid argument types for taskRecordStore",
+                    null
+                )
+            }
             TaskStoreProvider.getInstance(applicationContext).upsertTaskRecord(
                 StoredTaskRecordRow(
                     taskId = taskId,
@@ -874,15 +940,26 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
 
     private suspend fun methodTaskRecordGet(call: MethodCall): String? =
         withContext(defaultScope.coroutineContext) {
-            val taskId = call.arguments as String
+            val taskId = call.arguments as? String
+                ?: throw MethodCallException("INVALID_ARGUMENTS", "Expected String taskId", null)
             TaskStoreProvider.getInstance(applicationContext).getTaskRecord(taskId)?.recordJson
         }
 
     private suspend fun methodTaskRecordGetAll(call: MethodCall): List<String> =
         withContext(defaultScope.coroutineContext) {
             val args = call.arguments as? List<*>
-            val group = args?.getOrNull(0) as? String
-            val statusOrdinal = (args?.getOrNull(1) as? Number)?.toInt()
+                ?: throw MethodCallException("INVALID_ARGUMENTS", "Expected list arguments", null)
+            if (args.size < 2 || (args[0] != null && args[0] !is String) ||
+                (args[1] != null && args[1] !is Number)
+            ) {
+                throw MethodCallException(
+                    "INVALID_ARGUMENTS",
+                    "Invalid arguments for taskRecordGetAll",
+                    null
+                )
+            }
+            val group = args[0] as String?
+            val statusOrdinal = (args[1] as Number?)?.toInt()
             TaskStoreProvider.getInstance(applicationContext)
                 .queryTaskRecords(group = group, statusOrdinal = statusOrdinal)
                 .map { it.recordJson }
@@ -890,15 +967,17 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
 
     private suspend fun methodTaskRecordDelete(call: MethodCall): Boolean =
         withContext(defaultScope.coroutineContext) {
-            val args = call.arguments as? List<*>
-            val taskId = args?.getOrNull(0) as? String
-            val group = args?.getOrNull(1) as? String
-            val taskIds = (args?.getOrNull(2) as? List<*>)?.filterIsInstance<String>()
+            val req = parseTaskRecordDeleteArgs(call.arguments)
+                ?: throw MethodCallException(
+                    "INVALID_ARGUMENTS",
+                    "Invalid arguments for taskRecordDelete",
+                    null
+                )
             val store = TaskStoreProvider.getInstance(applicationContext)
             when {
-                taskIds != null -> store.deleteTaskRecordsByIds(taskIds)
-                taskId != null -> store.deleteTaskRecord(taskId)
-                else -> store.deleteAllTaskRecords(group = group)
+                req.taskIds != null -> store.deleteTaskRecordsByIds(req.taskIds)
+                req.taskId != null -> store.deleteTaskRecord(req.taskId)
+                else -> store.deleteAllTaskRecords(group = req.group)
             }
             true
         }
@@ -912,7 +991,15 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
 
     private suspend fun methodTaskRecordSetMigrated(call: MethodCall): Boolean =
         withContext(defaultScope.coroutineContext) {
-            val migrated = call.arguments as? Boolean == true
+            val migrated = call.arguments as? Boolean
+                ?: throw MethodCallException("INVALID_ARGUMENTS", "Expected Boolean argument", null)
+            if (!migrated && !isDebuggableBuild()) {
+                throw MethodCallException(
+                    "notImplemented",
+                    "Resetting migration flag is only supported in debug builds",
+                    null
+                )
+            }
             val store = TaskStoreProvider.getInstance(applicationContext)
             if (migrated) {
                 store.putSetting(
@@ -1155,8 +1242,12 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
      *
      * Returns suggested filename for this task, based on the task & content disposition
      */
+    private fun isDebuggableBuild(): Boolean =
+        (applicationContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+
     private fun methodForceFailPostOnBackgroundChannel(call: MethodCall): Any? {
-        forceFailPostOnBackgroundChannel = call.arguments as Boolean
+        forceFailPostOnBackgroundChannel = call.arguments as? Boolean
+            ?: throw MethodCallException("INVALID_ARGUMENTS", "Expected Boolean argument", null)
         return null
     }
 
@@ -1167,9 +1258,16 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
      *
      */
     private fun methodTestSuggestedFilename(call: MethodCall): String {
-        val args = call.arguments as List<*>
-        val taskJsonMapString = args[0] as String
-        val contentDisposition = args[1] as String
+        val args = call.arguments as? List<*>
+        val taskJsonMapString = args?.getOrNull(0) as? String
+        val contentDisposition = args?.getOrNull(1) as? String
+        if (taskJsonMapString == null || contentDisposition == null) {
+            throw MethodCallException(
+                "INVALID_ARGUMENTS",
+                "Expected [String, String] arguments",
+                null
+            )
+        }
         val task = bdJson.decodeFromString<Task>(taskJsonMapString)
         val h = if (contentDisposition.isNotEmpty()) mutableMapOf(
             "Content-Disposition" to mutableListOf(contentDisposition)

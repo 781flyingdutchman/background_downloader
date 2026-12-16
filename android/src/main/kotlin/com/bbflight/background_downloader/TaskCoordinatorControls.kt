@@ -721,7 +721,7 @@ internal fun TaskCoordinator.decodeResumeData(raw: String?): ResumeData? {
 
 /**
  * Deletes local temp files referenced by [resumeData], including chunk temp files when [task]
- * is a `ParallelDownloadTask`.
+ * is a `ParallelDownloadTask`, restricting deletion to approved app-owned storage locations.
  */
 internal fun TaskCoordinator.deleteTempFilesForResumeData(
     context: Context,
@@ -735,15 +735,69 @@ internal fun TaskCoordinator.deleteTempFilesForResumeData(
         if (chunks != null) {
             for (chunk in chunks) {
                 runCatching {
-                    val file = File(chunk.task.filePath(context))
-                    if (file.exists()) file.delete()
+                    val chunkPath = chunk.task.filePath(context)
+                    if (isAllowedTempFilePath(context, chunkPath)) {
+                        val file = File(chunkPath)
+                        if (file.exists()) file.delete()
+                    }
                 }
             }
         }
-    } else if (resumeData.data.isNotEmpty()) {
+    } else if (resumeData.data.isNotEmpty() && isAllowedTempFilePath(context, resumeData.data)) {
         runCatching {
             val file = File(resumeData.data)
             if (file.exists()) file.delete()
         }
     }
+}
+
+internal fun isAllowedTempFilePath(
+    context: Context,
+    path: String
+): Boolean {
+    val appContext = context.applicationContext ?: context
+    val allowedRoots = ArrayList<File>()
+    appContext.cacheDir?.let { allowedRoots.add(it) }
+    appContext.filesDir?.let { allowedRoots.add(it) }
+    appContext.externalCacheDir?.let { allowedRoots.add(it) }
+    appContext.getExternalFilesDir(null)?.let { allowedRoots.add(it) }
+    runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            appContext.dataDir?.let { allowedRoots.add(File(it, "app_flutter")) }
+        }
+    }
+    runCatching {
+        PreferenceManager.getDefaultSharedPreferences(appContext)
+            .getString(BDPlugin.keyConfigTempFilePath, null)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { allowedRoots.add(File(it)) }
+    }
+    return isPathContainedInRoots(path, allowedRoots)
+}
+
+internal fun isPathContainedInRoots(
+    path: String,
+    allowedRoots: List<File>
+): Boolean {
+    if (path.isBlank() || path.indexOf('\u0000') >= 0) return false
+    val candidate = runCatching { File(path).canonicalFile }.getOrNull() ?: return false
+    val candidatePath = candidate.path
+    val segments = candidatePath.split(File.separatorChar).filter { it.isNotEmpty() }
+    if (segments.any {
+            it == "databases" ||
+                it == "shared_prefs" ||
+                it == "no_backup" ||
+                it.startsWith("backgroundDownloader")
+        }
+    ) {
+        return false
+    }
+    for (root in allowedRoots) {
+        val canonicalRoot = runCatching { root.canonicalFile }.getOrNull() ?: continue
+        val rootPath = canonicalRoot.path
+        if (candidatePath.startsWith("$rootPath${File.separator}")) {
+            return true
+        }
+    }
+    return false
 }

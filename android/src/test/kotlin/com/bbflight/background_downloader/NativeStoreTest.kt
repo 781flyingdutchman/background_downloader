@@ -3,6 +3,7 @@ package com.bbflight.background_downloader
 import android.content.ContextWrapper
 import android.content.SharedPreferences
 import kotlinx.serialization.encodeToString
+import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -264,5 +265,50 @@ class NativeStoreTest {
         )
         assertFalse(secondRun)
         assertTrue(store.popAllUndeliveredEvents(TaskStoreConstants.EVENT_TYPE_STATUS).isEmpty())
+    }
+
+    @Test
+    fun isPathContainedInRootsRejectsTraversalAndProtectedDirs() {
+        val tempRoot = kotlin.io.path.createTempDirectory("bd_temp_test").toFile()
+        try {
+            val cacheDir = File(tempRoot, "cache").apply { mkdirs() }
+            val filesDir = File(tempRoot, "files").apply { mkdirs() }
+            val allowedFile = File(cacheDir, "com.bbflight.background_downloader123")
+            val protectedDb = File(filesDir, "databases/store.db")
+            val protectedLocalStore = File(filesDir, "backgroundDownloaderTaskRecords/abc")
+            val outsideFile = File(tempRoot, "outside.txt")
+            val traversal = File(cacheDir, "../outside.txt")
+
+            val roots = listOf(cacheDir, filesDir)
+            assertTrue(isPathContainedInRoots(allowedFile.path, roots))
+            assertFalse(isPathContainedInRoots(cacheDir.path, roots))
+            assertFalse(isPathContainedInRoots(protectedDb.path, roots))
+            assertFalse(isPathContainedInRoots(protectedLocalStore.path, roots))
+            assertFalse(isPathContainedInRoots(outsideFile.path, roots))
+            assertFalse(isPathContainedInRoots(traversal.path, roots))
+            assertFalse(isPathContainedInRoots("", roots))
+            assertFalse(isPathContainedInRoots("${allowedFile.path}\u0000.png", roots))
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun parseTaskRecordDeleteArgsRejectsMalformedInputs() {
+        assertEquals(ParsedTaskRecordDelete(null, null, null), parseTaskRecordDeleteArgs(listOf(null, null, null)))
+        assertEquals(ParsedTaskRecordDelete("id1", null, null), parseTaskRecordDeleteArgs(listOf("id1", null, null)))
+        assertEquals(ParsedTaskRecordDelete(null, "g1", null), parseTaskRecordDeleteArgs(listOf(null, "g1", null)))
+        assertEquals(
+            ParsedTaskRecordDelete(null, null, listOf("a", "b")),
+            parseTaskRecordDeleteArgs(listOf(null, null, listOf("a", "b")))
+        )
+
+        assertNull(parseTaskRecordDeleteArgs(null))
+        assertNull(parseTaskRecordDeleteArgs("not-a-list"))
+        assertNull(parseTaskRecordDeleteArgs(listOf(null, null)))
+        assertNull(parseTaskRecordDeleteArgs(listOf(123, null, null)))
+        assertNull(parseTaskRecordDeleteArgs(listOf(null, 456, null)))
+        assertNull(parseTaskRecordDeleteArgs(listOf(null, null, "not-a-list")))
+        assertNull(parseTaskRecordDeleteArgs(listOf(null, null, listOf("ok", 2))))
     }
 }

@@ -29,12 +29,18 @@ enum RetryPolicy {
            let bytes = plist["NSURLSessionResumeBytesReceived"] as? NSNumber {
             return bytes.int64Value
         }
-        if let unarchiver = try? NSKeyedUnarchiver(forReadingFrom: data) {
-            unarchiver.requiresSecureCoding = false
-            if let dict = unarchiver.decodeObject(forKey: NSKeyedArchiveRootObjectKey) as? [String: Any],
-               let bytes = dict["NSURLSessionResumeBytesReceived"] as? NSNumber {
-                return bytes.int64Value
-            }
+        let allowedClasses: [AnyClass] = [
+            NSDictionary.self,
+            NSString.self,
+            NSNumber.self,
+            NSData.self,
+            NSURL.self,
+            NSArray.self,
+            NSDate.self
+        ]
+        if let dict = (try? NSKeyedUnarchiver.unarchivedObject(ofClasses: allowedClasses, from: data)) as? [String: Any],
+           let bytes = dict["NSURLSessionResumeBytesReceived"] as? NSNumber {
+            return bytes.int64Value
         }
         return nil
     }

@@ -390,4 +390,57 @@ class TaskStoreTests: XCTestCase {
         XCTAssertEqual(taskStore.getSetting(key: "one"), "1")
         XCTAssertEqual(secondStore.getSetting(key: "two"), "2")
     }
+
+    func testExtractResumeBytesSupportsPlistAndSecureArchive() throws {
+        let plistDict: [String: Any] = ["NSURLSessionResumeBytesReceived": NSNumber(value: 4096)]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: plistDict, format: .binary, options: 0)
+        XCTAssertEqual(RetryPolicy.extractResumeBytes(from: plistData), 4096)
+
+        let archivedData = try NSKeyedArchiver.archivedData(
+            withRootObject: plistDict as NSDictionary,
+            requiringSecureCoding: true
+        )
+        XCTAssertEqual(RetryPolicy.extractResumeBytes(from: archivedData), 4096)
+        XCTAssertNil(RetryPolicy.extractResumeBytes(from: Data("not-a-plist".utf8)))
+        XCTAssertNil(RetryPolicy.extractResumeBytes(from: nil))
+    }
+
+    func testParseTaskRecordDeleteArgsRejectsMalformedInputs() {
+        XCTAssertEqual(
+            BDPlugin.parseTaskRecordDeleteArgs([NSNull(), NSNull(), NSNull()]),
+            .all
+        )
+        XCTAssertEqual(
+            BDPlugin.parseTaskRecordDeleteArgs(["id1", NSNull(), NSNull()]),
+            .byId("id1")
+        )
+        XCTAssertEqual(
+            BDPlugin.parseTaskRecordDeleteArgs([NSNull(), "g1", NSNull()]),
+            .byGroup("g1")
+        )
+        XCTAssertEqual(
+            BDPlugin.parseTaskRecordDeleteArgs([NSNull(), NSNull(), ["a", "b"]]),
+            .byIds(["a", "b"])
+        )
+
+        XCTAssertNil(BDPlugin.parseTaskRecordDeleteArgs(nil))
+        XCTAssertNil(BDPlugin.parseTaskRecordDeleteArgs("bad"))
+        XCTAssertNil(BDPlugin.parseTaskRecordDeleteArgs([NSNull(), NSNull()]))
+        XCTAssertNil(BDPlugin.parseTaskRecordDeleteArgs([123, NSNull(), NSNull()]))
+        XCTAssertNil(BDPlugin.parseTaskRecordDeleteArgs([NSNull(), 456, NSNull()]))
+        XCTAssertNil(BDPlugin.parseTaskRecordDeleteArgs([NSNull(), NSNull(), "bad"]))
+        XCTAssertNil(BDPlugin.parseTaskRecordDeleteArgs([NSNull(), NSNull(), ["ok", 2]]))
+    }
+
+    func testIsProtectedContainerPathBlocksSqliteDir() {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let dbPath = appSupport
+            .appendingPathComponent("background_downloader", isDirectory: true)
+            .appendingPathComponent("background_downloader.sqlite")
+            .path
+        XCTAssertTrue(isProtectedContainerPath(dbPath))
+
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        XCTAssertFalse(isProtectedContainerPath(docs.appendingPathComponent("file.bin").path))
+    }
 }
