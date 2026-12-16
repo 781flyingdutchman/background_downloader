@@ -32,7 +32,8 @@ internal suspend fun TaskCoordinator.onTransferFinished(
     val chunkParentId = task.chunkParentId()
 
     // 1. Intercept WiFi re-enqueue transitions before modifying retry/terminal state
-    if ((status.isFinalState() || status == TaskStatus.paused) && tasksToReEnqueue.remove(task)) {
+    if ((status.isFinalState() || status == TaskStatus.paused) && isPendingReEnqueue(task)) {
+        var matchedGeneration = false
         var reEnqueueResumeData: ResumeData? = null
         var tempResumeToDelete: ResumeData? = null
         var effectiveNotifConfig = notificationConfigJsonString ?: BDPlugin.notificationConfigJsonStrings[task.taskId]
@@ -42,6 +43,8 @@ internal suspend fun TaskCoordinator.onTransferFinished(
                 val matching = existing != null &&
                     (generation == 0L || existing.generation == generation)
                 if (matching) {
+                    matchedGeneration = true
+                    tasksToReEnqueue.remove(task)
                     if (effectiveNotifConfig == null) {
                         effectiveNotifConfig = existing.notificationConfigJson
                     }
@@ -54,46 +57,48 @@ internal suspend fun TaskCoordinator.onTransferFinished(
                 }
             }
         }
-        ActiveTransferRegistry.unregister(task.taskId, generation)
-        if (status != TaskStatus.paused && tempResumeToDelete != null) {
-            deleteTempFilesForResumeData(appContext, task, tempResumeToDelete)
-        }
-        if (status == TaskStatus.paused || status == TaskStatus.canceled || status == TaskStatus.failed) {
-            WiFi.reEnqueue(
-                EnqueueItem(
-                    context = appContext,
-                    task = task,
-                    notificationConfigJsonString = effectiveNotifConfig,
-                    resumeData = reEnqueueResumeData
+        if (matchedGeneration) {
+            ActiveTransferRegistry.unregister(task.taskId, generation)
+            if (status != TaskStatus.paused && tempResumeToDelete != null) {
+                deleteTempFilesForResumeData(appContext, task, tempResumeToDelete)
+            }
+            if (status == TaskStatus.paused || status == TaskStatus.canceled || status == TaskStatus.failed) {
+                WiFi.reEnqueue(
+                    EnqueueItem(
+                        context = appContext,
+                        task = task,
+                        notificationConfigJsonString = effectiveNotifConfig,
+                        resumeData = reEnqueueResumeData
+                    )
                 )
+            }
+            if (tasksToReEnqueue.isEmpty()) {
+                WiFi.reEnqueue(null)
+            }
+            if ((status == TaskStatus.paused || status == TaskStatus.canceled || status == TaskStatus.failed) &&
+                isHoldingQueueActive(appContext) &&
+                task.providesStatusUpdates()
+            ) {
+                val enqueuedUpdate = TaskStatusUpdate(
+                    task = task,
+                    taskStatus = TaskStatus.enqueued,
+                    exception = null,
+                    responseBody = null,
+                    responseStatusCode = null,
+                    responseHeaders = null,
+                    mimeType = null,
+                    charSet = null
+                )
+                postStatusUpdate(store, task, enqueuedUpdate, persistIfFinal = false)
+            }
+            advanceQueue(appContext)
+            return TransferFinishedOutcome(
+                stale = false,
+                willRetry = false,
+                finalStatus = status,
+                reEnqueued = true
             )
         }
-        if (tasksToReEnqueue.isEmpty()) {
-            WiFi.reEnqueue(null)
-        }
-        if ((status == TaskStatus.paused || status == TaskStatus.canceled || status == TaskStatus.failed) &&
-            isHoldingQueueActive(appContext) &&
-            task.providesStatusUpdates()
-        ) {
-            val enqueuedUpdate = TaskStatusUpdate(
-                task = task,
-                taskStatus = TaskStatus.enqueued,
-                exception = null,
-                responseBody = null,
-                responseStatusCode = null,
-                responseHeaders = null,
-                mimeType = null,
-                charSet = null
-            )
-            postStatusUpdate(store, task, enqueuedUpdate, persistIfFinal = false)
-        }
-        advanceQueue(appContext)
-        return TransferFinishedOutcome(
-            stale = false,
-            willRetry = false,
-            finalStatus = status,
-            reEnqueued = true
-        )
     }
 
     // Legacy compatibility path for direct callers with generation == 0L outside TaskStore
@@ -440,7 +445,7 @@ internal suspend fun TaskCoordinator.onTransferFinished(
         postStatusUpdate(store, task, update, persistIfFinal = true)
     }
     if (status == TaskStatus.failed) {
-        TransferDispatcher.cancelWorkManagerByTag(appContext, "taskId=${task.taskId}")
+        TransferDispatcher.cancelWorkManagerByTag(appContext, "gen=${task.taskId}:$generation")
     }
     QueueService.cleanupTaskId(task.taskId)
     val finishUpdate = statusUpdateToSend
@@ -578,7 +583,7 @@ internal suspend fun TaskCoordinator.onDelayedWake(
         if (!stillValid) {
             if (ok) {
                 TransferDispatcher.cancelUidtJob(appContext, task.taskId, row.platformRef)
-                TransferDispatcher.cancelWorkManagerByTag(appContext, "taskId=${task.taskId}")
+                TransferDispatcher.cancelWorkManagerByTag(appContext, "gen=${task.taskId}:${row.generation}")
             }
             return true
         }

@@ -212,6 +212,7 @@ internal object TransferDispatcher {
             .addTag(DelayedWakeWorker.TAG_WAKE)
             .addTag("wakeTaskId=${task.taskId}")
             .addTag("wakeGroup=${task.group}")
+            .addTag("gen=${task.taskId}:$generation")
         if (task.isLogicalTask() && requireWifiForLogicalTask) {
             val constraintsBuilder = Constraints.Builder()
             if (Build.VERSION.SDK_INT >= 28) {
@@ -303,6 +304,7 @@ internal object TransferDispatcher {
                 .setConstraints(constraints)
                 .addTag(BDPlugin.TAG)
                 .addTag("taskId=${task.taskId}")
+                .addTag("gen=${task.taskId}:$generation")
                 .addTag("group=${task.group}")
             if (actualDelayMillis != 0L) {
                 builder.setInitialDelay(actualDelayMillis, TimeUnit.MILLISECONDS)

@@ -715,17 +715,22 @@ extension TaskCoordinator {
         cleanTempUploadFile(taskId: taskId, storedPath: rowPath ?? fallbackPath)
     }
 
-    func cancelMatchingSessionTasks(taskIds: Set<String>) async {
+    func cancelMatchingSessionTasks(taskIds: Set<String>, expectedGeneration: Int64? = nil) async {
         guard !taskIds.isEmpty else { return }
         for urlTask in await dispatcher.allSessionTasks() {
             guard let parsed = TaskDescriptionCodec.parse(urlTask.taskDescription) else { continue }
             switch parsed {
-            case .v2(let taskId, _, _), .legacySentinel(let taskId):
-                if taskIds.contains(taskId) {
+            case .v2(let taskId, let generation, _):
+                if taskIds.contains(taskId),
+                   expectedGeneration == nil || expectedGeneration == generation {
+                    urlTask.cancel()
+                }
+            case .legacySentinel(let taskId):
+                if taskIds.contains(taskId), expectedGeneration == nil {
                     urlTask.cancel()
                 }
             case .legacyTask(let legacyTask, _):
-                if taskIds.contains(legacyTask.taskId) {
+                if taskIds.contains(legacyTask.taskId), expectedGeneration == nil {
                     urlTask.cancel()
                 }
             }

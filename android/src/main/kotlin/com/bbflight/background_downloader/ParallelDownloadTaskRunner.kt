@@ -180,7 +180,8 @@ class ParallelDownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) 
                             val chunksJson = bdJson.encodeToString<List<Chunk>>(chunksSnapshot)
                             TaskCoordinator.putResumeData(
                                 context.appContext,
-                                ResumeData(task, chunksJson, -1L, null)
+                                ResumeData(task, chunksJson, -1L, null),
+                                expectedGeneration = context.generation
                             )
                             parallelTaskStatusUpdateCompleter.complete(TaskStatus.paused)
                             break

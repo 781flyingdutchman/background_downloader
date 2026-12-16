@@ -240,53 +240,70 @@ final class DependencyEvaluator {
                     }
                 }
 
-                let dependentIds = taskStore.findDependentTaskIds(dependsOnId: taskId)
-                guard !dependentIds.isEmpty else {
-                    return DependencyResolutionResult(toLaunch: [], toCancel: [], expired: expired)
-                }
-
-                let dependentRows = taskStore.queryTasksByIds(dependentIds)
+                var queue: [(id: String, finalStatus: TaskStatus, isInitial: Bool)] = [(taskId, status, true)]
+                var visited = Set<String>()
                 var toLaunch = [StoredTaskRow]()
                 var toCancel = [StoredTaskRow]()
 
-                for var row in dependentRows where row.state == .dependent {
-                    if Self.isAnyMatchMode(rawValue: row.depRequiresStatus) {
-                        if let reqRaw = row.depRequiresStatus, reqRaw == status.rawValue {
-                            row.depMatchedAny = true
+                while !queue.isEmpty {
+                    let item = queue.removeFirst()
+                    guard visited.insert(item.id).inserted else { continue }
+
+                    if !item.isInitial {
+                        taskStore.putRecentCompletion(
+                            RecentCompletionRow(
+                                taskId: item.id,
+                                statusOrdinal: item.finalStatus.rawValue,
+                                finishedAtMs: nowMs
+                            )
+                        )
+                    }
+
+                    let dependentIds = taskStore.findDependentTaskIds(dependsOnId: item.id)
+                    guard !dependentIds.isEmpty else { continue }
+
+                    let dependentRows = taskStore.queryTasksByIds(dependentIds)
+                    for var row in dependentRows where row.state == .dependent {
+                        if Self.isAnyMatchMode(rawValue: row.depRequiresStatus) {
+                            if let reqRaw = row.depRequiresStatus, reqRaw == item.finalStatus.rawValue {
+                                row.depMatchedAny = true
+                            }
+                            taskStore.removeDependency(taskId: row.taskId, dependsOnId: item.id)
+                            let remaining = taskStore.getDependencies(taskId: row.taskId)
+                            if remaining.isEmpty {
+                                if row.depMatchedAny {
+                                    var updated = row
+                                    updated.depMatchedAny = true
+                                    updated.updatedAtMs = nowMs
+                                    taskStore.upsertTask(updated)
+                                    toLaunch.append(updated)
+                                } else {
+                                    if let deleted = taskStore.deleteTask(taskId: row.taskId) {
+                                        toCancel.append(deleted)
+                                        queue.append((deleted.taskId, .canceled, false))
+                                    }
+                                }
+                            } else {
+                                row.updatedAtMs = nowMs
+                                taskStore.upsertTask(row)
+                            }
+                            continue
                         }
-                        taskStore.removeDependency(taskId: row.taskId, dependsOnId: taskId)
+
+                        // All-match mode (nil or .complete)
+                        if let reqRaw = row.depRequiresStatus, reqRaw != item.finalStatus.rawValue {
+                            if let deleted = taskStore.deleteTask(taskId: row.taskId) {
+                                toCancel.append(deleted)
+                                queue.append((deleted.taskId, .canceled, false))
+                            }
+                            continue
+                        }
+
+                        taskStore.removeDependency(taskId: row.taskId, dependsOnId: item.id)
                         let remaining = taskStore.getDependencies(taskId: row.taskId)
                         if remaining.isEmpty {
-                            if row.depMatchedAny {
-                                var updated = row
-                                updated.depMatchedAny = true
-                                updated.updatedAtMs = nowMs
-                                taskStore.upsertTask(updated)
-                                toLaunch.append(updated)
-                            } else {
-                                if let deleted = taskStore.deleteTask(taskId: row.taskId) {
-                                    toCancel.append(deleted)
-                                }
-                            }
-                        } else {
-                            row.updatedAtMs = nowMs
-                            taskStore.upsertTask(row)
+                            toLaunch.append(row)
                         }
-                        continue
-                    }
-
-                    // All-match mode (nil or .complete)
-                    if let reqRaw = row.depRequiresStatus, reqRaw != status.rawValue {
-                        if let deleted = taskStore.deleteTask(taskId: row.taskId) {
-                            toCancel.append(deleted)
-                        }
-                        continue
-                    }
-
-                    taskStore.removeDependency(taskId: row.taskId, dependsOnId: taskId)
-                    let remaining = taskStore.getDependencies(taskId: row.taskId)
-                    if remaining.isEmpty {
-                        toLaunch.append(row)
                     }
                 }
 

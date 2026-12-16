@@ -346,6 +346,10 @@ internal suspend fun TaskCoordinator.resume(
             plugin = plugin
         )
     }
+    val currentRow = store.getTask(task.taskId)
+    if (currentRow != null && currentRow.state in TaskStoreConstants.activeStates) {
+        return false
+    }
     val storedResumeData = getResumeData(appContext, task.taskId) ?: return false
     val updatedResumeData = storedResumeData.copy(task = task)
     return submit(
@@ -612,7 +616,11 @@ internal fun TaskCoordinator.getResumeData(context: Context, taskId: String): Re
     return decodeResumeData(row.resumeDataJson)
 }
 
-internal suspend fun TaskCoordinator.putResumeData(context: Context, resumeData: ResumeData) {
+internal suspend fun TaskCoordinator.putResumeData(
+    context: Context,
+    resumeData: ResumeData,
+    expectedGeneration: Long? = null
+) {
     val appContext = context.applicationContext
     val store = TaskStoreProvider.getInstance(appContext)
     val encoded = bdJson.encodeToString(resumeData)
@@ -621,6 +629,9 @@ internal suspend fun TaskCoordinator.putResumeData(context: Context, resumeData:
             val now = clock()
             val existing = store.getTask(resumeData.task.taskId)
             if (existing != null) {
+                if (expectedGeneration != null && expectedGeneration != 0L && existing.generation != expectedGeneration) {
+                    return@inTransaction
+                }
                 store.upsertTask(
                     existing.copy(
                         resumeDataJson = encoded,

@@ -442,7 +442,7 @@ final class TaskStore {
         bindText(stmt, index: 3, value: row.host)
         bindText(stmt, index: 4, value: row.taskType)
         bindOptionalText(stmt, index: 5, value: row.parentTaskId)
-        sqlite3_bind_int(stmt, 6, Int32(row.priority))
+        sqlite3_bind_int64(stmt, 6, Int64(row.priority))
         sqlite3_bind_int64(stmt, 7, row.creationTime)
         bindText(stmt, index: 8, value: row.state.rawValue)
         sqlite3_bind_int64(stmt, 9, row.generation)
@@ -450,7 +450,7 @@ final class TaskStore {
         bindOptionalText(stmt, index: 11, value: row.notificationConfigJson)
         bindOptionalText(stmt, index: 12, value: row.resumeDataJson)
         if let canResume = row.canResume {
-            sqlite3_bind_int(stmt, 13, canResume ? 1 : 0)
+            sqlite3_bind_int64(stmt, 13, canResume ? 1 : 0)
         } else {
             sqlite3_bind_null(stmt, 13)
         }
@@ -460,13 +460,13 @@ final class TaskStore {
             sqlite3_bind_null(stmt, 14)
         }
         sqlite3_bind_int64(stmt, 15, row.retryHighWaterBytes)
-        sqlite3_bind_int(stmt, 16, Int32(row.retryTotalUsed))
+        sqlite3_bind_int64(stmt, 16, Int64(row.retryTotalUsed))
         if let depReq = row.depRequiresStatus {
-            sqlite3_bind_int(stmt, 17, Int32(depReq))
+            sqlite3_bind_int64(stmt, 17, Int64(depReq))
         } else {
             sqlite3_bind_null(stmt, 17)
         }
-        sqlite3_bind_int(stmt, 18, row.depMatchedAny ? 1 : 0)
+        sqlite3_bind_int64(stmt, 18, row.depMatchedAny ? 1 : 0)
         bindOptionalText(stmt, index: 19, value: row.compositeStateJson)
         bindOptionalText(stmt, index: 20, value: row.platformRef)
         bindOptionalText(stmt, index: 21, value: row.tempFilePath)
@@ -672,7 +672,7 @@ final class TaskStore {
             }
             defer { sqlite3_finalize(stmt) }
             bindText(stmt, index: 1, value: row.taskId)
-            sqlite3_bind_int(stmt, 2, Int32(row.statusOrdinal))
+            sqlite3_bind_int64(stmt, 2, Int64(row.statusOrdinal))
             sqlite3_bind_int64(stmt, 3, row.finishedAtMs)
             if sqlite3_step(stmt) != SQLITE_DONE {
                 nativeStore.logError(db, context: "step putRecentCompletion")
@@ -816,11 +816,11 @@ final class TaskStore {
                 return
             }
             defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_int(stmt, 1, Int32(row.notificationId))
+            sqlite3_bind_int64(stmt, 1, Int64(row.notificationId))
             bindText(stmt, index: 2, value: row.token)
             bindText(stmt, index: 3, value: row.taskJson)
             bindOptionalText(stmt, index: 4, value: row.notificationConfigJson)
-            sqlite3_bind_int(stmt, 5, Int32(row.notificationType))
+            sqlite3_bind_int64(stmt, 5, Int64(row.notificationType))
             sqlite3_bind_int64(stmt, 6, row.updatedAtMs)
             if sqlite3_step(stmt) != SQLITE_DONE {
                 nativeStore.logError(db, context: "step putNotificationTap")
@@ -842,7 +842,7 @@ final class TaskStore {
                 return nil
             }
             defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_int(stmt, 1, Int32(notificationId))
+            sqlite3_bind_int64(stmt, 1, Int64(notificationId))
             guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
             return readTapRow(stmt)
         }
@@ -881,7 +881,7 @@ final class TaskStore {
                 return false
             }
             defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_int(stmt, 1, Int32(notificationId))
+            sqlite3_bind_int64(stmt, 1, Int64(notificationId))
             _ = sqlite3_step(stmt)
             return sqlite3_changes(db) > 0
         }
@@ -979,7 +979,7 @@ final class TaskStore {
             defer { sqlite3_finalize(stmt) }
             bindText(stmt, index: 1, value: row.taskId)
             bindText(stmt, index: 2, value: row.group)
-            sqlite3_bind_int(stmt, 3, Int32(row.statusOrdinal))
+            sqlite3_bind_int64(stmt, 3, Int64(row.statusOrdinal))
             sqlite3_bind_double(stmt, 4, row.progress)
             sqlite3_bind_int64(stmt, 5, row.expectedFileSize)
             sqlite3_bind_int64(stmt, 6, row.creationTime)
@@ -1040,7 +1040,7 @@ final class TaskStore {
                 case .text(let s):
                     bindText(stmt, index: Int32(idx + 1), value: s)
                 case .int(let n):
-                    sqlite3_bind_int(stmt, Int32(idx + 1), Int32(n))
+                    sqlite3_bind_int64(stmt, Int32(idx + 1), Int64(n))
                 }
             }
             var result = [StoredTaskRecordRow]()
@@ -1150,7 +1150,7 @@ final class TaskStore {
                             WHERE task_id NOT IN (SELECT task_id FROM task_records ORDER BY creation_time DESC, task_id ASC LIMIT ?);
                             """
                         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-                            sqlite3_bind_int(stmt, 1, Int32(maxCount))
+                            sqlite3_bind_int64(stmt, 1, Int64(maxCount))
                             _ = sqlite3_step(stmt)
                             deleted += Int(sqlite3_changes(db))
                             sqlite3_finalize(stmt)

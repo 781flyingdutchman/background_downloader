@@ -312,28 +312,34 @@ open class TaskRunner(
                 } catch (e: CancellationException) {
                     timeoutJob.cancel()
                     throw e
+                } catch (t: Throwable) {
+                    timeoutJob.cancel()
+                    throw t
                 }
                 if (statusUpdate != null) {
                     Log.i(
                         TAG,
                         "TaskId ${task.taskId} interrupted by beforeTaskStart callback"
                     )
-                    TaskCoordinator.onTransferFinished(
-                        context = context.appContext,
-                        task = task,
-                        generation = context.generation,
-                        status = statusUpdate.taskStatus,
-                        taskException = statusUpdate.exception,
-                        responseBody = statusUpdate.responseBody,
-                        responseHeaders = statusUpdate.responseHeaders,
-                        responseStatusCode = statusUpdate.responseStatusCode,
-                        mimeType = statusUpdate.mimeType,
-                        charSet = statusUpdate.charSet,
-                        notificationConfigJsonString = context.notificationConfigJsonString
-                            ?: BDPlugin.notificationConfigJsonStrings[task.taskId],
-                        retryResumeData = pendingRetryResumeData
-                    )
-                    timeoutJob.cancel()
+                    try {
+                        TaskCoordinator.onTransferFinished(
+                            context = context.appContext,
+                            task = task,
+                            generation = context.generation,
+                            status = statusUpdate.taskStatus,
+                            taskException = statusUpdate.exception,
+                            responseBody = statusUpdate.responseBody,
+                            responseHeaders = statusUpdate.responseHeaders,
+                            responseStatusCode = statusUpdate.responseStatusCode,
+                            mimeType = statusUpdate.mimeType,
+                            charSet = statusUpdate.charSet,
+                            notificationConfigJsonString = context.notificationConfigJsonString
+                                ?: BDPlugin.notificationConfigJsonStrings[task.taskId],
+                            retryResumeData = pendingRetryResumeData
+                        )
+                    } finally {
+                        timeoutJob.cancel()
+                    }
                     return@withContext // task interrupted
                 }
             }

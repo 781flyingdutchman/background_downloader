@@ -864,8 +864,7 @@ object LogicalTaskManager {
         resumeData: ResumeData?
     ) {
         suppressedSubTaskCancelIds.remove(subTask.taskId)
-        val hqActive = TaskCoordinator.isHoldingQueueActive(context)
-        if (!hqActive || delayMillis <= 0L) {
+        if (delayMillis <= 0L) {
             TaskCoordinator.submit(
                 context = context,
                 task = subTask,
@@ -874,8 +873,7 @@ object LogicalTaskManager {
                 isResume = resumeData != null,
                 bypassHoldingQueue = false,
                 bypassGates = true,
-                skipEnqueuedStatusUpdate = true,
-                initialDelayMillis = delayMillis
+                skipEnqueuedStatusUpdate = true
             )
             return
         }
@@ -921,7 +919,6 @@ object LogicalTaskManager {
         record.pausedSubTaskIds.clear()
         if (remaining.isNotEmpty()) {
             suppressedSubTaskCancelIds.addAll(remaining)
-            BDPlugin.cancelTasksWithIds(context, remaining)
         }
         val prefs = PreferenceManager.getDefaultSharedPreferences(context)
         if (emitProgressSentinel) {
@@ -956,6 +953,12 @@ object LogicalTaskManager {
             charSet = finalUpdate.charSet,
             context = context
         )
+        if (remaining.isNotEmpty()) {
+            val appCtx = context.applicationContext ?: context
+            scope.launch {
+                BDPlugin.cancelTasksWithIds(appCtx, remaining)
+            }
+        }
     }
 
     private suspend fun updateParentNotification(

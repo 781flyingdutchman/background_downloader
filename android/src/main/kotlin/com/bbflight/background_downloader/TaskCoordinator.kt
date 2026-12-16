@@ -11,6 +11,7 @@ import androidx.work.WorkManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -177,7 +178,7 @@ internal object TaskCoordinator {
             }
         }
         if (active) {
-            ensureWatchdogLocked(appContext, store)
+            coordinatorMutex.withLock { ensureWatchdogLocked(appContext, store) }
             advanceQueue(appContext)
         } else {
             for ((row, task) in drainedRows) {
@@ -249,7 +250,7 @@ internal object TaskCoordinator {
                 }
             }
         }
-        val activeIds = ActiveTransferRegistry.activeSlotsSnapshot().keys
+        val activeIds = ActiveTransferRegistry.activeTaskIds()
         val now = clock()
         var releasedAny = false
         coordinatorMutex.withLock {
@@ -257,7 +258,7 @@ internal object TaskCoordinator {
                 val runningRows = store.queryTasks(states = setOf(TaskState.running), includeChildren = true)
                 for (row in runningRows) {
                     if (row.taskType == "LogicalTask") continue
-                    if (row.taskId in activeIds) continue
+                    if (row.taskId in activeIds || ActiveTransferRegistry.isActive(row.taskId)) continue
                     val hasWm = row.taskId in unfinishedWmTaskIds
                     val uidtId = TransferDispatcher.parseUidtJobId(row.platformRef)
                     val hasUidt = (uidtId != null && uidtId in pendingUidtJobIds) ||
@@ -737,21 +738,22 @@ internal object TaskCoordinator {
                     )
                 }
 
-                val again = coordinatorMutex.withLock {
-                    if (needsReAdvance || promoted.isNotEmpty()) {
-                        // Loop again if new completions or failures freed slots
-                        val shouldLoop = needsReAdvance
+                val shouldContinue = coordinatorMutex.withLock {
+                    if (needsReAdvance) {
                         needsReAdvance = false
-                        shouldLoop
+                        true
                     } else {
+                        isAdvancing = false
                         false
                     }
                 }
-                if (!again) break
+                if (!shouldContinue) break
             }
         } finally {
-            coordinatorMutex.withLock {
-                isAdvancing = false
+            withContext(NonCancellable) {
+                coordinatorMutex.withLock {
+                    isAdvancing = false
+                }
             }
         }
     }
@@ -779,7 +781,7 @@ internal object TaskCoordinator {
         if (postCheck == null || postCheck.state != TaskState.running || postCheck.generation != row.generation) {
             if (ok) {
                 TransferDispatcher.cancelUidtJob(context, task.taskId, row.platformRef)
-                TransferDispatcher.cancelWorkManagerByTag(context, "taskId=${task.taskId}")
+                TransferDispatcher.cancelWorkManagerByTag(context, "gen=${task.taskId}:${row.generation}")
             }
             return
         }

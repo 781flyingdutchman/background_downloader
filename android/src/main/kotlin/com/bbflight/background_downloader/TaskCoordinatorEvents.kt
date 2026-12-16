@@ -294,8 +294,12 @@ internal suspend fun TaskCoordinator.processDependencyPlan(context: Context, pla
             if (delayMs != null) {
                 val scheduledRow = coordinatorMutex.withLock {
                     store.inTransaction {
-                        val nextGen = depRow.generation + 1L
-                        val row = depRow.copy(
+                        val current = store.getTask(task.taskId) ?: return@inTransaction null
+                        if (current.state != TaskState.dependent || current.generation != depRow.generation) {
+                            return@inTransaction null
+                        }
+                        val nextGen = current.generation + 1L
+                        val row = current.copy(
                             state = TaskState.scheduled,
                             generation = nextGen,
                             nextRunAtMs = now + delayMs,
@@ -307,7 +311,7 @@ internal suspend fun TaskCoordinator.processDependencyPlan(context: Context, pla
                         store.removeAllDependenciesForTask(task.taskId)
                         row
                     }
-                }
+                } ?: continue
                 TransferDispatcher.enqueueDelayedWake(
                     context = appContext,
                     wakeKind = "scheduled",
@@ -321,8 +325,12 @@ internal suspend fun TaskCoordinator.processDependencyPlan(context: Context, pla
             if (task.isLogicalTask()) {
                 val wakeRow = coordinatorMutex.withLock {
                     store.inTransaction {
-                        val nextGen = depRow.generation + 1L
-                        val row = depRow.copy(
+                        val current = store.getTask(task.taskId) ?: return@inTransaction null
+                        if (current.state != TaskState.dependent || current.generation != depRow.generation) {
+                            return@inTransaction null
+                        }
+                        val nextGen = current.generation + 1L
+                        val row = current.copy(
                             state = TaskState.scheduled,
                             generation = nextGen,
                             nextRunAtMs = now,
@@ -334,7 +342,7 @@ internal suspend fun TaskCoordinator.processDependencyPlan(context: Context, pla
                         store.removeAllDependenciesForTask(task.taskId)
                         row
                     }
-                }
+                } ?: continue
                 TransferDispatcher.enqueueDelayedWake(
                     context = appContext,
                     wakeKind = "dependent_launch",
@@ -346,10 +354,14 @@ internal suspend fun TaskCoordinator.processDependencyPlan(context: Context, pla
                 continue
             }
             if (hqActive) {
-                coordinatorMutex.withLock {
+                val queued = coordinatorMutex.withLock {
                     store.inTransaction {
-                        val nextGen = depRow.generation + 1L
-                        val queuedRow = depRow.copy(
+                        val current = store.getTask(task.taskId) ?: return@inTransaction false
+                        if (current.state != TaskState.dependent || current.generation != depRow.generation) {
+                            return@inTransaction false
+                        }
+                        val nextGen = current.generation + 1L
+                        val queuedRow = current.copy(
                             state = TaskState.queued,
                             generation = nextGen,
                             depRequiresStatus = null,
@@ -358,9 +370,10 @@ internal suspend fun TaskCoordinator.processDependencyPlan(context: Context, pla
                         )
                         store.upsertTask(queuedRow)
                         store.removeAllDependenciesForTask(task.taskId)
-                    }
-                    ensureWatchdogLocked(appContext, store)
+                        true
+                    }.also { if (it) ensureWatchdogLocked(appContext, store) }
                 }
+                if (!queued) continue
                 NotificationService.registerEnqueue(
                     EnqueueItem(appContext, task, notifConfig),
                     success = true
@@ -369,7 +382,11 @@ internal suspend fun TaskCoordinator.processDependencyPlan(context: Context, pla
             } else {
                 val runningRow = coordinatorMutex.withLock {
                     store.inTransaction {
-                        val nextGen = depRow.generation + 1L
+                        val current = store.getTask(task.taskId) ?: return@inTransaction null
+                        if (current.state != TaskState.dependent || current.generation != depRow.generation) {
+                            return@inTransaction null
+                        }
+                        val nextGen = current.generation + 1L
                         val uidtJobId = if (TransferDispatcher.shouldUseUidtJobScheduler(
                                 appContext,
                                 task.priority,
@@ -380,7 +397,7 @@ internal suspend fun TaskCoordinator.processDependencyPlan(context: Context, pla
                         } else {
                             null
                         }
-                        val rRow = depRow.copy(
+                        val rRow = current.copy(
                             state = TaskState.running,
                             generation = nextGen,
                             depRequiresStatus = null,
@@ -392,7 +409,7 @@ internal suspend fun TaskCoordinator.processDependencyPlan(context: Context, pla
                         store.removeAllDependenciesForTask(task.taskId)
                         rRow
                     }
-                }
+                } ?: continue
                 val ok = TransferDispatcher.dispatchTransfer(
                     context = appContext,
                     task = task,
@@ -406,7 +423,7 @@ internal suspend fun TaskCoordinator.processDependencyPlan(context: Context, pla
                 if (!stillValid) {
                     if (ok) {
                         TransferDispatcher.cancelUidtJob(appContext, task.taskId, runningRow.platformRef)
-                        TransferDispatcher.cancelWorkManagerByTag(appContext, "taskId=${task.taskId}")
+                        TransferDispatcher.cancelWorkManagerByTag(appContext, "gen=${task.taskId}:${runningRow.generation}")
                     }
                 } else if (!ok) {
                     handleDispatchFailure(appContext, store, runningRow, task)

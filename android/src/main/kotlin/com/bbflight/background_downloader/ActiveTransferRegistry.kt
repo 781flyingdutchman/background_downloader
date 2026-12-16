@@ -35,16 +35,21 @@ internal object ActiveTransferRegistry {
         } else {
             pendingGen == generation && pendingPauseGenerations.remove(taskId, generation)
         }
-        val entry = ActiveTransferEntry(
-            taskId = taskId,
-            generation = generation,
-            host = host,
-            group = group,
-            isUidt = isUidt,
-            pauseRequested = shouldPause
-        )
-        entries[RunKey(taskId, generation)] = entry
-        return entry
+        return entries.compute(RunKey(taskId, generation)) { _, existing ->
+            if (existing != null) {
+                existing.pauseRequested = existing.pauseRequested || shouldPause
+                existing
+            } else {
+                ActiveTransferEntry(
+                    taskId = taskId,
+                    generation = generation,
+                    host = host,
+                    group = group,
+                    isUidt = isUidt,
+                    pauseRequested = shouldPause
+                )
+            }
+        }!!
     }
 
     fun unregister(taskId: String, generation: Long) {
@@ -106,9 +111,12 @@ internal object ActiveTransferRegistry {
 
     fun isUidtActive(taskId: String): Boolean = entries.values.any { it.taskId == taskId && it.isUidt }
 
+    fun activeTaskIds(): Set<String> = entries.values.mapTo(HashSet()) { it.taskId }
+
     fun activeSlotsSnapshot(): Map<String, Pair<String, String>> {
         val snapshot = HashMap<String, Pair<String, String>>()
         for (entry in entries.values) {
+            if (entry.group == TaskRunner.chunkGroup) continue
             snapshot[entry.taskId] = entry.host to entry.group
         }
         return snapshot

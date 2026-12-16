@@ -61,7 +61,7 @@ actor TaskCoordinator {
         let nowMs = Self.nowMs()
 
         // Cancel any pre-existing retrying, scheduled, or dependent entry for the same taskId cleanly.
-        await bumpOrRemoveExistingInactiveRow(taskId: decodedTask.taskId)
+        let bumpedGeneration = await bumpOrRemoveExistingInactiveRow(taskId: decodedTask.taskId)
 
         if !isResume {
             let activeDeps = await collectExternalActiveIds(for: decodedTask)
@@ -90,7 +90,7 @@ actor TaskCoordinator {
                     os_log("Invalid url for dependent task %@: %@", log: log, type: .info, decodedTask.taskId, decodedTask.url)
                     return false
                 }
-                let nextGen = nextGeneration(for: decodedTask.taskId)
+                let nextGen = nextGeneration(for: decodedTask.taskId, minPreviousGeneration: bumpedGeneration)
                 let pendingRow = StoredTaskRow(
                     taskId: decodedTask.taskId,
                     group: decodedTask.group,
@@ -148,7 +148,8 @@ actor TaskCoordinator {
                 notificationConfigJsonString: notificationConfigJsonString,
                 earliestDate: earliestDate,
                 skipEnqueuedStatusUpdate: skipEnqueuedStatusUpdate,
-                nowMs: nowMs
+                nowMs: nowMs,
+                minPreviousGeneration: bumpedGeneration
             )
         }
 
@@ -192,7 +193,7 @@ actor TaskCoordinator {
             registry.clearCanResume(taskId: decodedTask.taskId, completeWaitersWith: false)
 
             let existingRow = taskStore.getTask(taskId: decodedTask.taskId)
-            let generation = (existingRow?.generation ?? 0) + 1
+            let generation = max(existingRow?.generation ?? 0, bumpedGeneration) + 1
             let resumeJson = encodeResumeDataJson(task: decodedTask, base64: resumeDataAsBase64String)
             let queuedRow = StoredTaskRow(
                 taskId: decodedTask.taskId,
@@ -231,11 +232,20 @@ actor TaskCoordinator {
             isResume: isResume,
             earliestBeginDate: earliestBeginDateOverride,
             skipEnqueuedStatusUpdate: skipEnqueuedStatusUpdate,
-            nowMs: nowMs
+            nowMs: nowMs,
+            minPreviousGeneration: bumpedGeneration
         )
     }
 
     func resume(task: Task, taskJsonString: String, notificationConfigJsonString: String?) async -> Bool {
+        if let existing = taskStore.getTask(taskId: task.taskId) {
+            switch existing.state {
+            case .running, .queued, .retrying, .scheduled, .dependent:
+                return false
+            case .paused, .failedResumable:
+                break
+            }
+        }
         if isLogicalTask(task: task) || LogicalTaskManager.shared.hasTask(taskId: task.taskId) {
             registry.clearCanResume(taskId: task.taskId, completeWaitersWith: false)
             return await LogicalTaskManager.shared.resume(
@@ -455,14 +465,18 @@ actor TaskCoordinator {
         // Clean up any stale .running rows whose URLSessionTask & ParallelDownloader vanished
         let runningRows = taskStore.queryTasks(states: [.running], includeChildren: false)
         if !runningRows.isEmpty {
+            let nowMs = Self.nowMs()
+            let gracePeriodMs: Int64 = 5_000
             let liveTasks = await dispatcher.allSessionTasks()
             let liveSessionIds = Set(liveTasks.compactMap { urlTask -> String? in
                 guard urlTask.state != .completed else { return nil }
                 return TaskDescriptionCodec.resolve(urlSessionTask: urlTask, taskStore: taskStore, registry: registry)?.task.taskId
             })
             for row in runningRows where row.taskType != "LogicalTask" {
+                guard (nowMs - row.updatedAtMs) >= gracePeriodMs else { continue }
                 let hasParallel = ParallelDownloader.getDownload(for: row.taskId) != nil
-                if !hasParallel && !liveSessionIds.contains(row.taskId) {
+                let hasActiveRegistry = registry.readState(taskId: row.taskId, generation: row.generation) { $0 != nil }
+                if !hasParallel && !hasActiveRegistry && !liveSessionIds.contains(row.taskId) {
                     _ = deleteTaskIfGenerationMatches(taskId: row.taskId, expectedGeneration: row.generation)
                 }
             }
@@ -478,7 +492,8 @@ actor TaskCoordinator {
         notificationConfigJsonString: String?,
         earliestDate: Date,
         skipEnqueuedStatusUpdate: Bool,
-        nowMs: Int64
+        nowMs: Int64,
+        minPreviousGeneration: Int64 = 0
     ) async -> Bool {
         let isLogical = isLogicalTask(task: task)
         if isLogical {
@@ -494,7 +509,7 @@ actor TaskCoordinator {
         }
 
         let earliestMs = Int64((earliestDate.timeIntervalSince1970 * 1000.0).rounded())
-        let gen = nextGeneration(for: task.taskId)
+        let gen = nextGeneration(for: task.taskId, minPreviousGeneration: minPreviousGeneration)
         let row = StoredTaskRow(
             taskId: task.taskId,
             group: task.group,
@@ -555,10 +570,11 @@ actor TaskCoordinator {
         isResume: Bool,
         earliestBeginDate: Date?,
         skipEnqueuedStatusUpdate: Bool,
-        nowMs: Int64
+        nowMs: Int64,
+        minPreviousGeneration: Int64 = 0
     ) async -> Bool {
         let previousRow = taskStore.getTask(taskId: task.taskId)
-        let generation = (previousRow?.generation ?? 0) + 1
+        let generation = max(previousRow?.generation ?? 0, minPreviousGeneration) + 1
         let isEffectiveResume = isParallelDownloadTask(task: task)
             ? !resumeDataAsBase64String.isEmpty
             : (!resumeDataAsBase64String.isEmpty && Data(base64Encoded: resumeDataAsBase64String) != nil)
@@ -599,6 +615,15 @@ actor TaskCoordinator {
         if let updatedTask = result.updatedTask {
             updateModifiedTaskSync(updatedTask, generation: generation)
         }
+        let stillCurrent = taskStore.getTask(taskId: task.taskId).map {
+            $0.state == .running && $0.generation == generation
+        } ?? false
+        if !stillCurrent {
+            if result.success {
+                await cancelMatchingSessionTasks(taskIds: [task.taskId], expectedGeneration: generation)
+            }
+            return false
+        }
         if !result.success {
             // Rollback: restore previous paused/failedResumable row if applicable, otherwise delete row
             if let previousRow,
@@ -628,19 +653,21 @@ actor TaskCoordinator {
         return true
     }
 
-    func bumpOrRemoveExistingInactiveRow(taskId: String) async {
-        guard let existing = taskStore.getTask(taskId: taskId) else { return }
+    @discardableResult
+    func bumpOrRemoveExistingInactiveRow(taskId: String) async -> Int64 {
+        guard let existing = taskStore.getTask(taskId: taskId) else { return 0 }
         switch existing.state {
         case .retrying, .scheduled, .dependent, .paused, .failedResumable:
             let wasScheduledOrRetrying = (existing.state == .retrying || existing.state == .scheduled)
             _ = taskStore.deleteTask(taskId: taskId)
             cleanTempUploadFile(taskId: taskId, storedPath: existing.tempFilePath)
-            registry.removeState(taskId: taskId)
+            registry.removeState(taskId: taskId, expectedGeneration: existing.generation)
             if wasScheduledOrRetrying {
-                await cancelMatchingSessionTasks(taskIds: [taskId])
+                await cancelMatchingSessionTasks(taskIds: [taskId], expectedGeneration: existing.generation)
             }
+            return existing.generation
         case .queued, .running:
-            break
+            return 0
         }
     }
 
@@ -691,7 +718,7 @@ actor TaskCoordinator {
         return false
     }
 
-    nonisolated func nextGeneration(for taskId: String) -> Int64 {
-        (taskStore.getTask(taskId: taskId)?.generation ?? 0) + 1
+    nonisolated func nextGeneration(for taskId: String, minPreviousGeneration: Int64 = 0) -> Int64 {
+        max(taskStore.getTask(taskId: taskId)?.generation ?? 0, minPreviousGeneration) + 1
     }
 }

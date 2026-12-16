@@ -227,7 +227,7 @@ final class EventOutbox {
         let resumeLock = NSLock()
         var hasResumed = false
         return await withCheckedContinuation { continuation in
-            let resumeOnce: (Bool) -> Void = { ok in
+            let resumeOnce: (Bool) -> Bool = { ok in
                 let shouldResume = resumeLock.withLock { () -> Bool in
                     if hasResumed {
                         return false
@@ -238,13 +238,16 @@ final class EventOutbox {
                 if shouldResume {
                     continuation.resume(returning: ok)
                 }
+                return shouldResume
             }
 
             let timeoutNs = UInt64(max(0.05, timeoutSeconds) * 1_000_000_000.0)
             let timeoutTask = _Concurrency.Task.detached {
                 try? await _Concurrency.Task.sleep(nanoseconds: timeoutNs)
-                let timedOut = resumeLock.withLock { !hasResumed }
-                if timedOut {
+                if _Concurrency.Task.isCancelled {
+                    return
+                }
+                if resumeOnce(false) {
                     os_log(
                         "Timed out posting %{public}@ on background channel for taskId %@",
                         log: log,
@@ -252,7 +255,6 @@ final class EventOutbox {
                         method,
                         taskId
                     )
-                    resumeOnce(false)
                 }
             }
 
@@ -262,7 +264,7 @@ final class EventOutbox {
                 // Preserve forceFailPostOnBackgroundChannel test behavior:
                 // still deliver on channel, while also marking delivery failed so fallback persists.
                 let ok = !initialForceFail && !forceFailCheck() && (result as? Bool) == true
-                resumeOnce(ok)
+                _ = resumeOnce(ok)
             }
         }
     }

@@ -314,39 +314,310 @@ extension TaskCoordinator {
         resumeData: Data? = nil,
         suppressRetry: Bool = false
     ) {
-        // 1. Validate generation fencing (for coordinated tasks) and fetch current row.
-        let currentRow: StoredTaskRow?
-        if let gen = generation {
-            guard let row = taskStore.getTask(taskId: task.taskId), row.generation == gen else {
-                registry.removeState(taskId: task.taskId, expectedGeneration: gen)
-                return
-            }
-            currentRow = row
-        } else {
-            currentRow = taskStore.getTask(taskId: task.taskId)
+        enum CompletionOutcome {
+            case stale
+            case logicalSubTask(tempFilePath: String?, rowGeneration: Int64?, dbNotifConfig: String?)
+            case retry(
+                retryTask: Task,
+                newGen: Int64,
+                decision: RetryDecision,
+                resumeBase64: String,
+                retryAtDate: Date,
+                dbNotifConfig: String?,
+                rowGeneration: Int64?
+            )
+            case parallelChunk(chunkParent: String, tempFilePath: String?, rowGeneration: Int64?)
+            case paused(canResume: Bool, dbNotifConfig: String?, rowGeneration: Int64?)
+            case passThrough(dbNotifConfig: String?, rowGeneration: Int64?)
+            case finalStatus(
+                keepResumable: Bool,
+                tempFilePath: String?,
+                dbNotifConfig: String?,
+                rowGeneration: Int64?,
+                depResult: DependencyResolutionResult
+            )
         }
 
-        let effectiveNotifConfig = notificationConfigJson
-            ?? currentRow?.notificationConfigJson
-            ?? registry.readState(taskId: task.taskId, generation: generation ?? currentRow?.generation) { $0?.notificationConfigJson }
+        let nowMs = Self.nowMs()
+        let preReadLogicalCanResume: Bool? = (status == .paused && isLogicalTask(task: task))
+            ? (registry.getCanResume(taskId: task.taskId) ?? task.allowPause)
+            : nil
 
-        // 2. Logical sub-task routing (migrated in Phase 3)
-        if logicalParentId(task: task) != nil {
-            if isFinalState(status: status) {
+        let outcome: CompletionOutcome
+        do {
+            outcome = try taskStore.inTransaction {
+                // 1. Validate generation fencing and fetch current row atomically.
+                let currentRow: StoredTaskRow?
                 if let gen = generation {
-                    _ = deleteTaskIfGenerationMatches(taskId: task.taskId, expectedGeneration: gen)
+                    guard let row = taskStore.getTask(taskId: task.taskId), row.generation == gen else {
+                        return .stale
+                    }
+                    currentRow = row
                 } else {
-                    _ = taskStore.deleteTask(taskId: task.taskId)
+                    currentRow = taskStore.getTask(taskId: task.taskId)
                 }
-                registry.removeState(taskId: task.taskId, expectedGeneration: generation)
-                cleanTempUploadFile(taskId: task.taskId, storedPath: currentRow?.tempFilePath)
-                if status == .failed && task.retriesRemaining > 0, let resumeData, !resumeData.isEmpty {
-                    let resumeBase64 = resumeData.base64EncodedString()
-                    saveResumeDataSync(task: task, base64: resumeBase64)
-                } else if status != .failed || task.retriesRemaining == 0 {
-                    deleteResumeDataSync(taskId: task.taskId)
+
+                // 2. Logical sub-task routing
+                if logicalParentId(task: task) != nil {
+                    if isFinalState(status: status) {
+                        if let gen = generation {
+                            _ = deleteTaskIfGenerationMatches(taskId: task.taskId, expectedGeneration: gen)
+                        } else {
+                            _ = taskStore.deleteTask(taskId: task.taskId)
+                        }
+                        if status == .failed && task.retriesRemaining > 0, let resumeData, !resumeData.isEmpty {
+                            saveResumeDataSync(task: task, base64: resumeData.base64EncodedString())
+                        } else if status != .failed || task.retriesRemaining == 0 {
+                            deleteResumeDataSync(taskId: task.taskId)
+                        }
+                    }
+                    return .logicalSubTask(
+                        tempFilePath: currentRow?.tempFilePath,
+                        rowGeneration: currentRow?.generation,
+                        dbNotifConfig: currentRow?.notificationConfigJson
+                    )
                 }
+
+                // 3. Evaluate automatic native retry on failure
+                if status == .failed && !suppressRetry {
+                    let durableBytes = RetryPolicy.extractResumeBytes(from: resumeData) ?? 0
+                    let decision = RetryPolicy.evaluateRetry(
+                        task: task,
+                        durableBytes: durableBytes,
+                        highWaterBytes: currentRow?.retryHighWaterBytes ?? 0,
+                        totalRetriesUsed: currentRow?.retryTotalUsed ?? 0
+                    )
+                    if decision.willRetry {
+                        let retryTask = task.copyWith(retriesRemaining: decision.nextRetriesRemaining)
+                        if let retryJson = jsonStringFor(task: retryTask) {
+                            let resumeBase64: String
+                            if let resumeData, !resumeData.isEmpty {
+                                resumeBase64 = resumeData.base64EncodedString()
+                            } else {
+                                resumeBase64 = Self.extractBase64(fromResumeDataJson: currentRow?.resumeDataJson)
+                            }
+                            let resumeJson = encodeResumeDataJson(task: retryTask, base64: resumeBase64)
+                            let newGen = (currentRow?.generation ?? generation ?? 0) + 1
+                            let retryAtMs = nowMs + Int64((decision.delaySeconds * 1000.0).rounded())
+                            let retryAtDate = Date(timeIntervalSince1970: Double(nowMs) / 1000.0 + decision.delaySeconds)
+                            let notifJson = notificationConfigJson ?? currentRow?.notificationConfigJson
+
+                            let retryRow = StoredTaskRow(
+                                taskId: retryTask.taskId,
+                                group: retryTask.group,
+                                host: getHost(retryTask),
+                                taskType: retryTask.taskType,
+                                parentTaskId: compositeParentId(task: retryTask),
+                                priority: retryTask.priority,
+                                creationTime: retryTask.creationTime,
+                                state: .retrying,
+                                generation: newGen,
+                                taskJson: retryJson,
+                                notificationConfigJson: notifJson,
+                                resumeDataJson: resumeJson,
+                                nextRunAtMs: retryAtMs,
+                                retryHighWaterBytes: decision.highWaterMarkBytes,
+                                retryTotalUsed: decision.totalRetriesUsed,
+                                tempFilePath: currentRow?.tempFilePath,
+                                createdAtMs: currentRow?.createdAtMs ?? nowMs,
+                                updatedAtMs: nowMs
+                            )
+                            taskStore.upsertTask(retryRow)
+                            return .retry(
+                                retryTask: retryTask,
+                                newGen: newGen,
+                                decision: decision,
+                                resumeBase64: resumeBase64,
+                                retryAtDate: retryAtDate,
+                                dbNotifConfig: currentRow?.notificationConfigJson,
+                                rowGeneration: currentRow?.generation
+                            )
+                        } else {
+                            os_log("TaskCoordinator: failed to serialize retry task %@", log: log, type: .error, task.taskId)
+                            return .stale
+                        }
+                    }
+                }
+
+                // 3b. Parallel chunk routing (native child interception after RetryPolicy)
+                if let chunkParent = chunkParentId(task: task) {
+                    if status == .paused {
+                        let resolvedResumeJson: String? = {
+                            if let resumeData {
+                                return encodeResumeDataJson(
+                                    task: task,
+                                    base64: resumeData.base64EncodedString(),
+                                    allowEmpty: true
+                                )
+                            }
+                            return currentRow?.resumeDataJson
+                        }()
+                        let newGen = (currentRow?.generation ?? 0) + 1
+                        let pausedRow = StoredTaskRow(
+                            taskId: task.taskId,
+                            group: task.group,
+                            host: getHost(task),
+                            taskType: task.taskType,
+                            parentTaskId: chunkParent,
+                            priority: task.priority,
+                            creationTime: task.creationTime,
+                            state: .paused,
+                            generation: newGen,
+                            taskJson: jsonStringFor(task: task) ?? currentRow?.taskJson ?? "{}",
+                            notificationConfigJson: nil,
+                            resumeDataJson: resolvedResumeJson,
+                            canResume: resolvedResumeJson != nil,
+                            retryHighWaterBytes: currentRow?.retryHighWaterBytes ?? 0,
+                            retryTotalUsed: currentRow?.retryTotalUsed ?? 0,
+                            createdAtMs: currentRow?.createdAtMs ?? nowMs,
+                            updatedAtMs: nowMs
+                        )
+                        taskStore.upsertTask(pausedRow)
+                    } else if isFinalState(status: status) {
+                        if let gen = generation {
+                            _ = deleteTaskIfGenerationMatches(taskId: task.taskId, expectedGeneration: gen)
+                        } else {
+                            _ = taskStore.deleteTask(taskId: task.taskId)
+                        }
+                        deleteResumeDataSync(taskId: task.taskId)
+                    }
+                    return .parallelChunk(
+                        chunkParent: chunkParent,
+                        tempFilePath: currentRow?.tempFilePath,
+                        rowGeneration: currentRow?.generation
+                    )
+                }
+
+                // 4. Handle unexpected `.paused` with resumeData from URLSession cancellation
+                if status == .paused {
+                    var resolvedCanResume = false
+                    if task.group != chunkGroup {
+                        let resolvedResumeJson: String? = {
+                            if let resumeData {
+                                return encodeResumeDataJson(
+                                    task: task,
+                                    base64: resumeData.base64EncodedString(),
+                                    allowEmpty: true
+                                )
+                            }
+                            if let existingResume = currentRow?.resumeDataJson {
+                                return existingResume
+                            }
+                            if let preReadLogicalCanResume, preReadLogicalCanResume {
+                                return encodeResumeDataJson(task: task, base64: "", allowEmpty: true)
+                            }
+                            return nil
+                        }()
+                        resolvedCanResume = preReadLogicalCanResume ?? (resolvedResumeJson != nil)
+                        let newGen = (currentRow?.generation ?? 0) + 1
+                        let notifJson = notificationConfigJson ?? currentRow?.notificationConfigJson
+                        let pausedRow = StoredTaskRow(
+                            taskId: task.taskId,
+                            group: task.group,
+                            host: getHost(task),
+                            taskType: task.taskType,
+                            parentTaskId: nil,
+                            priority: task.priority,
+                            creationTime: task.creationTime,
+                            state: .paused,
+                            generation: newGen,
+                            taskJson: jsonStringFor(task: task) ?? currentRow?.taskJson ?? "{}",
+                            notificationConfigJson: notifJson,
+                            resumeDataJson: resolvedResumeJson,
+                            canResume: resolvedCanResume,
+                            retryHighWaterBytes: currentRow?.retryHighWaterBytes ?? 0,
+                            retryTotalUsed: currentRow?.retryTotalUsed ?? 0,
+                            compositeStateJson: currentRow?.compositeStateJson,
+                            createdAtMs: currentRow?.createdAtMs ?? nowMs,
+                            updatedAtMs: nowMs
+                        )
+                        taskStore.upsertTask(pausedRow)
+                    }
+                    return .paused(
+                        canResume: resolvedCanResume,
+                        dbNotifConfig: currentRow?.notificationConfigJson,
+                        rowGeneration: currentRow?.generation
+                    )
+                }
+
+                // 5. Final state (.complete, .failed, .canceled, .notFound) or non-final pass-through
+                guard isFinalState(status: status) else {
+                    return .passThrough(
+                        dbNotifConfig: currentRow?.notificationConfigJson,
+                        rowGeneration: currentRow?.generation
+                    )
+                }
+
+                let resumeBase64 = resumeData?.base64EncodedString() ?? ""
+                let existingResumeJson: String? = (status == .failed && !resumeBase64.isEmpty)
+                    ? encodeResumeDataJson(task: task, base64: resumeBase64)
+                    : (status == .failed ? currentRow?.resumeDataJson : nil)
+                let keepResumable = status == .failed && existingResumeJson != nil
+
+                if keepResumable, let taskJson = jsonStringFor(task: task) ?? currentRow?.taskJson {
+                    let newGen = (currentRow?.generation ?? 0) + 1
+                    let notifJson = notificationConfigJson ?? currentRow?.notificationConfigJson
+                    let failedRow = StoredTaskRow(
+                        taskId: task.taskId,
+                        group: task.group,
+                        host: getHost(task),
+                        taskType: task.taskType,
+                        parentTaskId: nil,
+                        priority: task.priority,
+                        creationTime: task.creationTime,
+                        state: .failedResumable,
+                        generation: newGen,
+                        taskJson: taskJson,
+                        notificationConfigJson: notifJson,
+                        resumeDataJson: existingResumeJson,
+                        canResume: true,
+                        retryHighWaterBytes: currentRow?.retryHighWaterBytes ?? 0,
+                        retryTotalUsed: currentRow?.retryTotalUsed ?? 0,
+                        createdAtMs: currentRow?.createdAtMs ?? nowMs,
+                        updatedAtMs: nowMs
+                    )
+                    taskStore.upsertTask(failedRow)
+                } else {
+                    if let gen = generation {
+                        _ = deleteTaskIfGenerationMatches(taskId: task.taskId, expectedGeneration: gen)
+                    } else {
+                        _ = taskStore.deleteTask(taskId: task.taskId)
+                    }
+                }
+
+                let depResult = dependencyEvaluator.onTaskFinalStatus(taskId: task.taskId, status: status, nowMs: nowMs)
+                return .finalStatus(
+                    keepResumable: keepResumable,
+                    tempFilePath: currentRow?.tempFilePath,
+                    dbNotifConfig: currentRow?.notificationConfigJson,
+                    rowGeneration: currentRow?.generation,
+                    depResult: depResult
+                )
             }
+        } catch {
+            os_log("completeTransferSync transaction failed for taskId %@: %@", log: log, type: .error, task.taskId, error.localizedDescription)
+            return
+        }
+
+        // Perform all external side effects (registry locks, callbacks, outbox, notifications) outside transaction.
+        func resolveNotifConfig(_ dbNotif: String?, _ rowGen: Int64?) -> String? {
+            notificationConfigJson
+                ?? dbNotif
+                ?? registry.readState(taskId: task.taskId, generation: generation ?? rowGen) { $0?.notificationConfigJson }
+        }
+
+        switch outcome {
+        case .stale:
+            if let gen = generation {
+                registry.removeState(taskId: task.taskId, expectedGeneration: gen)
+            }
+
+        case .logicalSubTask(let tempFilePath, let rowGen, _):
+            if isFinalState(status: status) {
+                registry.removeState(taskId: task.taskId, expectedGeneration: generation)
+                cleanTempUploadFile(taskId: task.taskId, storedPath: tempFilePath)
+            }
+            _ = rowGen
             LogicalTaskManager.shared.onSubTaskStatusUpdate(
                 subTask: task,
                 status: status,
@@ -358,75 +629,47 @@ extension TaskCoordinator {
                 charSet: charSet
             )
             scheduleAdvanceQueue()
-            return
-        }
 
-        // 3. Evaluate automatic native retry on failure
-        if status == .failed && !suppressRetry {
-            let durableBytes = RetryPolicy.extractResumeBytes(from: resumeData) ?? 0
-            let decision = RetryPolicy.evaluateRetry(
-                task: task,
-                durableBytes: durableBytes,
-                highWaterBytes: currentRow?.retryHighWaterBytes ?? 0,
-                totalRetriesUsed: currentRow?.retryTotalUsed ?? 0
+        case .retry(let retryTask, let newGen, let decision, let resumeBase64, let retryAtDate, let dbNotif, let rowGen):
+            let effectiveNotifConfig = resolveNotifConfig(dbNotif, rowGen)
+            registry.clearCanResume(taskId: task.taskId, completeWaitersWith: false)
+            registry.removeState(taskId: task.taskId, expectedGeneration: generation)
+            os_log(
+                "TaskId %@ failed, waiting %.0f seconds before retrying. %d retries remaining",
+                log: log,
+                type: .info,
+                retryTask.taskId,
+                decision.delaySeconds,
+                decision.nextRetriesRemaining
             )
-            if decision.willRetry {
-                scheduleRetryAfterFailureSync(
-                    task: task,
-                    currentRow: currentRow,
-                    expectedGeneration: generation,
-                    decision: decision,
-                    notificationConfigJson: effectiveNotifConfig,
-                    resumeData: resumeData
-                )
-                return
-            }
-        }
-
-        // 3b. Parallel chunk routing (native child interception after RetryPolicy)
-        if let chunkParent = chunkParentId(task: task) {
-            let nowMs = Self.nowMs()
-            if status == .paused {
-                let resolvedResumeJson: String? = {
-                    if let resumeData {
-                        return encodeResumeDataJson(
-                            task: task,
-                            base64: resumeData.base64EncodedString(),
-                            allowEmpty: true
-                        )
-                    }
-                    return currentRow?.resumeDataJson
-                }()
-                let newGen = (currentRow?.generation ?? 0) + 1
-                let pausedRow = StoredTaskRow(
-                    taskId: task.taskId,
-                    group: task.group,
-                    host: getHost(task),
-                    taskType: task.taskType,
-                    parentTaskId: chunkParent,
-                    priority: task.priority,
-                    creationTime: task.creationTime,
-                    state: .paused,
-                    generation: newGen,
-                    taskJson: jsonStringFor(task: task) ?? currentRow?.taskJson ?? "{}",
-                    notificationConfigJson: nil,
-                    resumeDataJson: resolvedResumeJson,
-                    canResume: resolvedResumeJson != nil,
-                    retryHighWaterBytes: currentRow?.retryHighWaterBytes ?? 0,
-                    retryTotalUsed: currentRow?.retryTotalUsed ?? 0,
-                    createdAtMs: currentRow?.createdAtMs ?? nowMs,
-                    updatedAtMs: nowMs
-                )
-                taskStore.upsertTask(pausedRow)
-            } else if isFinalState(status: status) {
-                if let gen = generation {
-                    _ = deleteTaskIfGenerationMatches(taskId: task.taskId, expectedGeneration: gen)
-                } else {
-                    _ = taskStore.deleteTask(taskId: task.taskId)
+            if chunkParentId(task: retryTask) == nil {
+                emitStatus(task: retryTask, status: .waitingToRetry, notificationConfigJson: effectiveNotifConfig)
+                if providesProgressUpdates(task: retryTask) {
+                    outbox.enqueueProgressUpdate(
+                        task: retryTask,
+                        progress: -4.0,
+                        expectedFileSize: -1,
+                        networkSpeed: -1.0,
+                        timeRemainingMillis: -1000
+                    )
                 }
-                deleteResumeDataSync(taskId: task.taskId)
             }
-            cleanTempUploadFile(taskId: task.taskId, storedPath: currentRow?.tempFilePath)
+            UrlSessionDelegate.enterPendingBackgroundCallback()
+            _Concurrency.Task { [weak self] in
+                defer { UrlSessionDelegate.leavePendingBackgroundCallback() }
+                guard let self else { return }
+                await self.dispatchScheduledRetry(
+                    retryTask: retryTask,
+                    expectedGeneration: newGen,
+                    notificationConfigJson: effectiveNotifConfig,
+                    resumeBase64: resumeBase64,
+                    retryAtDate: retryAtDate
+                )
+                await self.advanceQueue()
+            }
+
+        case .parallelChunk(let chunkParent, let tempFilePath, _):
+            cleanTempUploadFile(taskId: task.taskId, storedPath: tempFilePath)
             registry.removeState(taskId: task.taskId, expectedGeneration: generation)
             ParallelDownloader.getDownload(for: chunkParent)?.chunkStatusUpdate(
                 chunkTaskId: task.taskId,
@@ -435,54 +678,10 @@ extension TaskCoordinator {
                 responseBody: responseBody
             )
             scheduleAdvanceQueue()
-            return
-        }
 
-        // 4. Handle unexpected `.paused` with resumeData from URLSession cancellation
-        let nowMs = Self.nowMs()
-        if status == .paused {
+        case .paused(let canResume, let dbNotif, let rowGen):
+            let effectiveNotifConfig = resolveNotifConfig(dbNotif, rowGen)
             if task.group != chunkGroup {
-                let resolvedResumeJson: String? = {
-                    if let resumeData {
-                        return encodeResumeDataJson(
-                            task: task,
-                            base64: resumeData.base64EncodedString(),
-                            allowEmpty: true
-                        )
-                    }
-                    if let existingResume = currentRow?.resumeDataJson {
-                        return existingResume
-                    }
-                    if isLogicalTask(task: task), (registry.getCanResume(taskId: task.taskId) ?? task.allowPause) {
-                        return encodeResumeDataJson(task: task, base64: "", allowEmpty: true)
-                    }
-                    return nil
-                }()
-                let canResume: Bool = isLogicalTask(task: task)
-                    ? (registry.getCanResume(taskId: task.taskId) ?? task.allowPause)
-                    : (resolvedResumeJson != nil)
-                let newGen = (currentRow?.generation ?? 0) + 1
-                let pausedRow = StoredTaskRow(
-                    taskId: task.taskId,
-                    group: task.group,
-                    host: getHost(task),
-                    taskType: task.taskType,
-                    parentTaskId: nil,
-                    priority: task.priority,
-                    creationTime: task.creationTime,
-                    state: .paused,
-                    generation: newGen,
-                    taskJson: jsonStringFor(task: task) ?? currentRow?.taskJson ?? "{}",
-                    notificationConfigJson: effectiveNotifConfig,
-                    resumeDataJson: resolvedResumeJson,
-                    canResume: canResume,
-                    retryHighWaterBytes: currentRow?.retryHighWaterBytes ?? 0,
-                    retryTotalUsed: currentRow?.retryTotalUsed ?? 0,
-                    compositeStateJson: currentRow?.compositeStateJson,
-                    createdAtMs: currentRow?.createdAtMs ?? nowMs,
-                    updatedAtMs: nowMs
-                )
-                taskStore.upsertTask(pausedRow)
                 if canResume {
                     registry.clearCanResume(taskId: task.taskId, completeWaitersWith: true)
                 } else {
@@ -499,172 +698,48 @@ extension TaskCoordinator {
                 }
             }
             scheduleAdvanceQueue()
-            return
-        }
 
-        // 5. Final state (.complete, .failed, .canceled, .notFound)
-        guard isFinalState(status: status) else {
-            // Non-final, non-paused status pass-through (e.g. .running from ParallelDownloader)
+        case .passThrough(let dbNotif, let rowGen):
+            let effectiveNotifConfig = resolveNotifConfig(dbNotif, rowGen)
             emitStatus(task: task, status: status, notificationConfigJson: effectiveNotifConfig)
-            return
-        }
 
-        // Delete row or keep as .failedResumable if failed download produced resumeData
-        let resumeBase64 = resumeData?.base64EncodedString() ?? ""
-        let existingResumeJson: String? = (status == .failed && !resumeBase64.isEmpty)
-            ? encodeResumeDataJson(task: task, base64: resumeBase64)
-            : (status == .failed ? currentRow?.resumeDataJson : nil)
-        let keepResumable = status == .failed && existingResumeJson != nil
-
-        if keepResumable, let taskJson = jsonStringFor(task: task) ?? currentRow?.taskJson {
-            let newGen = (currentRow?.generation ?? 0) + 1
-            let failedRow = StoredTaskRow(
-                taskId: task.taskId,
-                group: task.group,
-                host: getHost(task),
-                taskType: task.taskType,
-                parentTaskId: nil,
-                priority: task.priority,
-                creationTime: task.creationTime,
-                state: .failedResumable,
-                generation: newGen,
-                taskJson: taskJson,
-                notificationConfigJson: effectiveNotifConfig,
-                resumeDataJson: existingResumeJson,
-                canResume: true,
-                retryHighWaterBytes: currentRow?.retryHighWaterBytes ?? 0,
-                retryTotalUsed: currentRow?.retryTotalUsed ?? 0,
-                createdAtMs: currentRow?.createdAtMs ?? nowMs,
-                updatedAtMs: nowMs
-            )
-            taskStore.upsertTask(failedRow)
-            registry.clearCanResume(taskId: task.taskId, completeWaitersWith: true)
-        } else {
-            if let gen = generation {
-                _ = deleteTaskIfGenerationMatches(taskId: task.taskId, expectedGeneration: gen)
+        case .finalStatus(let keepResumable, let tempFilePath, let dbNotif, let rowGen, let depResult):
+            let effectiveNotifConfig = resolveNotifConfig(dbNotif, rowGen)
+            if keepResumable {
+                registry.clearCanResume(taskId: task.taskId, completeWaitersWith: true)
             } else {
-                _ = taskStore.deleteTask(taskId: task.taskId)
+                registry.setCanResume(taskId: task.taskId, canResume: false)
             }
-            registry.setCanResume(taskId: task.taskId, canResume: false)
-        }
+            cleanTempUploadFile(taskId: task.taskId, storedPath: tempFilePath)
+            registry.removeState(taskId: task.taskId, expectedGeneration: generation)
+            emitFinalProgress(task: task, status: status)
 
-        cleanTempUploadFile(taskId: task.taskId, storedPath: currentRow?.tempFilePath)
-        registry.removeState(taskId: task.taskId, expectedGeneration: generation)
-
-        emitFinalProgress(task: task, status: status)
-
-        let statusUpdate = emitStatus(
-            task: task,
-            status: status,
-            taskException: taskException,
-            responseBody: responseBody,
-            responseHeaders: responseHeaders,
-            responseStatusCode: responseStatusCode,
-            mimeType: mimeType,
-            charSet: charSet,
-            notificationConfigJson: effectiveNotifConfig
-        )
-
-        if let notifJson = effectiveNotifConfig,
-           let notifConfig = notificationConfigFrom(jsonString: notifJson) {
-            let notifType = notificationTypeForTaskStatus(status: status)
-            updateNotification(task: task, notificationType: notifType, notificationConfig: notifConfig)
-        }
-
-        let depResult = dependencyEvaluator.onTaskFinalStatus(taskId: task.taskId, status: status, nowMs: nowMs)
-        schedulePostCompletionFollowups(
-            taskId: task.taskId,
-            finalStatus: status,
-            statusUpdateForCallback: statusUpdate,
-            launchDependents: depResult.toLaunch,
-            cancelDependents: depResult.toCancel,
-            expiredDependents: depResult.expired
-        )
-    }
-
-    nonisolated func scheduleRetryAfterFailureSync(
-        task: Task,
-        currentRow: StoredTaskRow?,
-        expectedGeneration: Int64?,
-        decision: RetryDecision,
-        notificationConfigJson: String?,
-        resumeData: Data?
-    ) {
-        let nowMs = Self.nowMs()
-        let retryTask = task.copyWith(retriesRemaining: decision.nextRetriesRemaining)
-        guard let retryJson = jsonStringFor(task: retryTask) else {
-            os_log("TaskCoordinator: failed to serialize retry task %@", log: log, type: .error, task.taskId)
-            return
-        }
-        let resumeBase64: String
-        if let resumeData, !resumeData.isEmpty {
-            resumeBase64 = resumeData.base64EncodedString()
-        } else {
-            resumeBase64 = Self.extractBase64(fromResumeDataJson: currentRow?.resumeDataJson)
-        }
-        let resumeJson = encodeResumeDataJson(task: retryTask, base64: resumeBase64)
-        let newGen = (currentRow?.generation ?? expectedGeneration ?? 0) + 1
-        let retryAtMs = nowMs + Int64((decision.delaySeconds * 1000.0).rounded())
-        let retryAtDate = Date(timeIntervalSince1970: Double(nowMs) / 1000.0 + decision.delaySeconds)
-
-        let retryRow = StoredTaskRow(
-            taskId: retryTask.taskId,
-            group: retryTask.group,
-            host: getHost(retryTask),
-            taskType: retryTask.taskType,
-            parentTaskId: compositeParentId(task: retryTask),
-            priority: retryTask.priority,
-            creationTime: retryTask.creationTime,
-            state: .retrying,
-            generation: newGen,
-            taskJson: retryJson,
-            notificationConfigJson: notificationConfigJson,
-            resumeDataJson: resumeJson,
-            nextRunAtMs: retryAtMs,
-            retryHighWaterBytes: decision.highWaterMarkBytes,
-            retryTotalUsed: decision.totalRetriesUsed,
-            tempFilePath: currentRow?.tempFilePath,
-            createdAtMs: currentRow?.createdAtMs ?? nowMs,
-            updatedAtMs: nowMs
-        )
-        taskStore.upsertTask(retryRow)
-        registry.clearCanResume(taskId: task.taskId, completeWaitersWith: false)
-        registry.removeState(taskId: task.taskId, expectedGeneration: expectedGeneration)
-
-        os_log(
-            "TaskId %@ failed, waiting %.0f seconds before retrying. %d retries remaining",
-            log: log,
-            type: .info,
-            retryTask.taskId,
-            decision.delaySeconds,
-            decision.nextRetriesRemaining
-        )
-
-        if chunkParentId(task: retryTask) == nil {
-            emitStatus(task: retryTask, status: .waitingToRetry, notificationConfigJson: notificationConfigJson)
-            if providesProgressUpdates(task: retryTask) {
-                outbox.enqueueProgressUpdate(
-                    task: retryTask,
-                    progress: -4.0,
-                    expectedFileSize: -1,
-                    networkSpeed: -1.0,
-                    timeRemainingMillis: -1000
-                )
-            }
-        }
-
-        UrlSessionDelegate.enterPendingBackgroundCallback()
-        _Concurrency.Task { [weak self] in
-            defer { UrlSessionDelegate.leavePendingBackgroundCallback() }
-            guard let self else { return }
-            await self.dispatchScheduledRetry(
-                retryTask: retryTask,
-                expectedGeneration: newGen,
-                notificationConfigJson: notificationConfigJson,
-                resumeBase64: resumeBase64,
-                retryAtDate: retryAtDate
+            let statusUpdate = emitStatus(
+                task: task,
+                status: status,
+                taskException: taskException,
+                responseBody: responseBody,
+                responseHeaders: responseHeaders,
+                responseStatusCode: responseStatusCode,
+                mimeType: mimeType,
+                charSet: charSet,
+                notificationConfigJson: effectiveNotifConfig
             )
-            await self.advanceQueue()
+
+            if let notifJson = effectiveNotifConfig,
+               let notifConfig = notificationConfigFrom(jsonString: notifJson) {
+                let notifType = notificationTypeForTaskStatus(status: status)
+                updateNotification(task: task, notificationType: notifType, notificationConfig: notifConfig)
+            }
+
+            schedulePostCompletionFollowups(
+                taskId: task.taskId,
+                finalStatus: status,
+                statusUpdateForCallback: statusUpdate,
+                launchDependents: depResult.toLaunch,
+                cancelDependents: depResult.toCancel,
+                expiredDependents: depResult.expired
+            )
         }
     }
 
@@ -722,9 +797,7 @@ extension TaskCoordinator {
         alsoRestartUploads: Bool
     ) async {
         UserDefaults.standard.setValue(requireWiFi.rawValue, forKey: BDPlugin.keyRequireWiFi)
-        BDPlugin.propertyLock.withLock {
-            BDPlugin.requireWiFi = requireWiFi
-        }
+        BDPlugin.requireWiFi = requireWiFi
 
         let sessionTasks = await dispatcher.allSessionTasks()
         struct Candidate {
@@ -810,8 +883,14 @@ extension TaskCoordinator {
                 }
             }
 
-            // Ensure task was not concurrently canceled while awaiting cancellation
-            if let existing = taskStore.getTask(taskId: task.taskId), existing.generation != newGeneration {
+            // Ensure task was not concurrently canceled or paused while awaiting cancellation
+            if candidate.row != nil {
+                guard let existing = taskStore.getTask(taskId: task.taskId),
+                      existing.state == .running,
+                      existing.generation == newGeneration else {
+                    continue
+                }
+            } else if taskStore.getTask(taskId: task.taskId) != nil {
                 continue
             }
 
@@ -821,50 +900,87 @@ extension TaskCoordinator {
 
             if holdingQueueConfig.isActive {
                 let resumeJson = encodeResumeDataJson(task: task, base64: resumeDataBase64)
-                let queuedRow = StoredTaskRow(
-                    taskId: task.taskId,
-                    group: task.group,
-                    host: getHost(task),
-                    taskType: task.taskType,
-                    parentTaskId: compositeParentId(task: task),
-                    priority: task.priority,
-                    creationTime: task.creationTime,
-                    state: .queued,
-                    generation: newGeneration,
-                    taskJson: taskJson,
-                    notificationConfigJson: notifJson,
-                    resumeDataJson: resumeJson,
-                    retryHighWaterBytes: candidate.row?.retryHighWaterBytes ?? 0,
-                    retryTotalUsed: candidate.row?.retryTotalUsed ?? 0,
-                    tempFilePath: candidate.row?.tempFilePath,
-                    createdAtMs: nowMs,
-                    updatedAtMs: nowMs
-                )
-                taskStore.upsertTask(queuedRow)
+                if candidate.row != nil {
+                    guard taskStore.transitionTask(
+                        taskId: task.taskId,
+                        expectedState: .running,
+                        expectedGeneration: newGeneration,
+                        transform: { existing in
+                            var copy = existing
+                            copy.state = .queued
+                            copy.taskJson = taskJson
+                            copy.notificationConfigJson = notifJson
+                            copy.resumeDataJson = resumeJson
+                            copy.updatedAtMs = nowMs
+                            return copy
+                        }
+                    ) != nil else {
+                        continue
+                    }
+                } else {
+                    let queuedRow = StoredTaskRow(
+                        taskId: task.taskId,
+                        group: task.group,
+                        host: getHost(task),
+                        taskType: task.taskType,
+                        parentTaskId: compositeParentId(task: task),
+                        priority: task.priority,
+                        creationTime: task.creationTime,
+                        state: .queued,
+                        generation: newGeneration,
+                        taskJson: taskJson,
+                        notificationConfigJson: notifJson,
+                        resumeDataJson: resumeJson,
+                        retryHighWaterBytes: candidate.row?.retryHighWaterBytes ?? 0,
+                        retryTotalUsed: candidate.row?.retryTotalUsed ?? 0,
+                        tempFilePath: candidate.row?.tempFilePath,
+                        createdAtMs: nowMs,
+                        updatedAtMs: nowMs
+                    )
+                    taskStore.upsertTask(queuedRow)
+                }
                 if providesStatusUpdates(downloadTask: task) {
                     emitStatus(task: task, status: .enqueued, notificationConfigJson: notifJson)
                 }
             } else {
-                let runningRow = StoredTaskRow(
-                    taskId: task.taskId,
-                    group: task.group,
-                    host: getHost(task),
-                    taskType: task.taskType,
-                    parentTaskId: compositeParentId(task: task),
-                    priority: task.priority,
-                    creationTime: task.creationTime,
-                    state: .running,
-                    generation: newGeneration,
-                    taskJson: taskJson,
-                    notificationConfigJson: notifJson,
-                    resumeDataJson: nil,
-                    retryHighWaterBytes: candidate.row?.retryHighWaterBytes ?? 0,
-                    retryTotalUsed: candidate.row?.retryTotalUsed ?? 0,
-                    tempFilePath: candidate.row?.tempFilePath,
-                    createdAtMs: candidate.row?.createdAtMs ?? nowMs,
-                    updatedAtMs: nowMs
-                )
-                taskStore.upsertTask(runningRow)
+                if candidate.row != nil {
+                    guard taskStore.transitionTask(
+                        taskId: task.taskId,
+                        expectedState: .running,
+                        expectedGeneration: newGeneration,
+                        transform: { existing in
+                            var copy = existing
+                            copy.taskJson = taskJson
+                            copy.notificationConfigJson = notifJson
+                            copy.resumeDataJson = nil
+                            copy.updatedAtMs = nowMs
+                            return copy
+                        }
+                    ) != nil else {
+                        continue
+                    }
+                } else {
+                    let runningRow = StoredTaskRow(
+                        taskId: task.taskId,
+                        group: task.group,
+                        host: getHost(task),
+                        taskType: task.taskType,
+                        parentTaskId: compositeParentId(task: task),
+                        priority: task.priority,
+                        creationTime: task.creationTime,
+                        state: .running,
+                        generation: newGeneration,
+                        taskJson: taskJson,
+                        notificationConfigJson: notifJson,
+                        resumeDataJson: nil,
+                        retryHighWaterBytes: candidate.row?.retryHighWaterBytes ?? 0,
+                        retryTotalUsed: candidate.row?.retryTotalUsed ?? 0,
+                        tempFilePath: candidate.row?.tempFilePath,
+                        createdAtMs: candidate.row?.createdAtMs ?? nowMs,
+                        updatedAtMs: nowMs
+                    )
+                    taskStore.upsertTask(runningRow)
+                }
                 // If resuming a download with resumeData, set earliestBeginDate = Date() so
                 // willBeginDelayedRequest applies the new allowsCellularAccess setting.
                 let earliestDate: Date? = !resumeDataBase64.isEmpty ? Date() : nil

@@ -566,4 +566,129 @@ final class TaskCoordinatorTests: XCTestCase {
         XCTAssertEqual(preserved.0, "application/zip")
         XCTAssertNil(preserved.1)
     }
+
+    func testBumpOrRemoveInactiveRowPreservesGenerationMonotonicity() async {
+        let task = makeTask(id: "re-enqueue-gen")
+        let taskJson = jsonStringFor(task: task)!
+        let nowMs: Int64 = 10_000
+        taskStore.upsertTask(
+            StoredTaskRow(
+                taskId: task.taskId,
+                group: task.group,
+                host: "example.com",
+                taskType: task.taskType,
+                priority: task.priority,
+                creationTime: task.creationTime,
+                state: .paused,
+                generation: 4,
+                taskJson: taskJson,
+                createdAtMs: nowMs,
+                updatedAtMs: nowMs
+            )
+        )
+
+        let ok = await coordinator.enqueue(
+            taskJsonString: taskJson,
+            decodedTask: task,
+            notificationConfigJsonString: nil
+        )
+        XCTAssertTrue(ok)
+        XCTAssertEqual(dispatcher.dispatchedCalls.last?.generation, 5)
+        XCTAssertEqual(taskStore.getTask(taskId: task.taskId)?.generation, 5)
+    }
+
+    func testDependencyEvaluatorCascadesFailuresTransitively() {
+        let eval = DependencyEvaluator(taskStore: taskStore)
+        let taskA = makeTask(id: "chain-a")
+        taskStore.upsertTask(
+            StoredTaskRow(
+                taskId: taskA.taskId,
+                group: "default",
+                host: "example.com",
+                taskType: "DownloadTask",
+                priority: 5,
+                creationTime: 1000,
+                state: .running,
+                generation: 1,
+                taskJson: jsonStringFor(task: taskA)!,
+                createdAtMs: 1000,
+                updatedAtMs: 1000
+            )
+        )
+
+        let taskB = makeTask(
+            id: "chain-b",
+            options: TaskOptions(startAfterTaskIds: ["chain-a"], startAfterRequires: TaskStatus.complete.rawValue)
+        )
+        let rowB = StoredTaskRow(
+            taskId: taskB.taskId,
+            group: "default",
+            host: "example.com",
+            taskType: "DownloadTask",
+            priority: 5,
+            creationTime: 2000,
+            state: .dependent,
+            generation: 1,
+            taskJson: jsonStringFor(task: taskB)!,
+            depRequiresStatus: TaskStatus.complete.rawValue,
+            createdAtMs: 2000,
+            updatedAtMs: 2000
+        )
+        _ = eval.commitDependentIfStillWaiting(row: rowB, remainingIds: ["chain-a"], initialMatchedAny: false, nowMs: 2000)
+
+        let taskC = makeTask(
+            id: "chain-c",
+            options: TaskOptions(startAfterTaskIds: ["chain-b"], startAfterRequires: TaskStatus.complete.rawValue)
+        )
+        let rowC = StoredTaskRow(
+            taskId: taskC.taskId,
+            group: "default",
+            host: "example.com",
+            taskType: "DownloadTask",
+            priority: 5,
+            creationTime: 3000,
+            state: .dependent,
+            generation: 1,
+            taskJson: jsonStringFor(task: taskC)!,
+            depRequiresStatus: TaskStatus.complete.rawValue,
+            createdAtMs: 3000,
+            updatedAtMs: 3000
+        )
+        _ = eval.commitDependentIfStillWaiting(row: rowC, remainingIds: ["chain-b"], initialMatchedAny: false, nowMs: 3000)
+
+        _ = taskStore.deleteTask(taskId: "chain-a")
+        let result = eval.onTaskFinalStatus(taskId: "chain-a", status: .failed, nowMs: 4000)
+        XCTAssertTrue(result.toLaunch.isEmpty)
+        XCTAssertEqual(Set(result.toCancel.map { $0.taskId }), Set(["chain-b", "chain-c"]))
+        XCTAssertNil(taskStore.getTask(taskId: "chain-b"))
+        XCTAssertNil(taskStore.getTask(taskId: "chain-c"))
+        XCTAssertEqual(taskStore.getRecentCompletion(taskId: "chain-b", minFinishedAtMs: 0)?.statusOrdinal, TaskStatus.canceled.rawValue)
+    }
+
+    func testEventOutboxTimeoutDoesNotCrashOnLateCallback() async {
+        var capturedCallback: ((Any?) -> Void)?
+        let timeoutOutbox = EventOutbox(
+            taskStore: taskStore,
+            channelProvider: { nil },
+            channelInvoker: { _, _, callback in
+                capturedCallback = callback
+                return true
+            },
+            forceFailProvider: { false },
+            timeoutSeconds: 0.05,
+            enterBackgroundCallback: {},
+            leaveBackgroundCallback: {}
+        )
+        let task = makeTask(id: "outbox-timeout-1")
+        let statusUpdate = TaskStatusUpdate(task: task, taskStatus: .failed)
+        timeoutOutbox.enqueueStatusUpdate(task: task, statusUpdate: statusUpdate)
+        await timeoutOutbox.flush()
+
+        // Invoke late channel callback after timeout already resumed continuation.
+        XCTAssertNotNil(capturedCallback)
+        capturedCallback?(true)
+
+        let fallbacks = taskStore.popAllUndeliveredEvents(eventType: TaskStoreConstants.eventTypeStatus)
+        XCTAssertEqual(fallbacks.count, 1)
+    }
 }

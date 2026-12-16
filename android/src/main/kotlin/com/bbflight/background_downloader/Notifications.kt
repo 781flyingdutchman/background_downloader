@@ -1013,7 +1013,14 @@ object NotificationService {
                         val groupStillRunning = !groupId.isNullOrEmpty() &&
                             !removedNotificationIds.contains(taskWorker.notificationId) &&
                             mutex.withLock { groupNotifications[groupId]?.isFinished == false }
-                        if (groupStillRunning) {
+                        val logicalParentId = taskWorker.task.logicalParentId()
+                        val logicalParentStillActive = logicalParentId != null &&
+                            !removedNotificationIds.contains(taskWorker.notificationId) &&
+                            LogicalTaskManager.getParentNotificationSnapshot(
+                                taskWorker.appContext,
+                                logicalParentId
+                            ) != null
+                        if (groupStillRunning || logicalParentStillActive) {
                             notify(taskWorker.notificationId, androidNotification)
                         }
                     }
@@ -1280,13 +1287,23 @@ object NotificationService {
     internal suspend fun beforeUIDTJobFinished(jobContext: UIDTJobService.UIDTJobContext) {
         jobContext.isFinishing = true
         val notificationId = jobContext.notificationId
+        val logicalParentId = jobContext.task.logicalParentId()
+        val parentStillActive = logicalParentId != null &&
+            LogicalTaskManager.getParentNotificationSnapshot(
+                jobContext.appContext,
+                logicalParentId
+            ) != null
         val result = mutex.withLock {
-            finalizeUIDTJobNotificationLocked(
-                pendingQueue = pendingNotifications,
-                removedIds = removedNotificationIds,
-                target = jobContext,
-                buildNotification = { it.build() }
-            )
+            if (parentStillActive) {
+                UIDTFinishResult(enqueueFallback = false, shouldRemoveTapStore = false)
+            } else {
+                finalizeUIDTJobNotificationLocked(
+                    pendingQueue = pendingNotifications,
+                    removedIds = removedNotificationIds,
+                    target = jobContext,
+                    buildNotification = { it.build() }
+                )
+            }
         }
         if (result.enqueueFallback) {
             queue.trySend(Unit)
@@ -1302,6 +1319,15 @@ object NotificationService {
      */
     internal fun onUIDTJobFinished(jobContext: UIDTJobService.UIDTJobContext) {
         val notificationId = jobContext.notificationId
+        val logicalParentId = jobContext.task.logicalParentId()
+        if (logicalParentId != null &&
+            LogicalTaskManager.getParentNotificationSnapshot(
+                jobContext.appContext,
+                logicalParentId
+            ) != null
+        ) {
+            return
+        }
         if (notificationId != 0 && removedNotificationIds.contains(notificationId)) {
             scope.launch {
                 // jobFinished posts to the main looper before detaching in system_server

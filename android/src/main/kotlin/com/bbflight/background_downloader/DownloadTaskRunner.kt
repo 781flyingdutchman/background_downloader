@@ -404,7 +404,8 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
             Log.i(TAG, "Task ${task.taskId} paused in order to re-enqueue")
             TaskCoordinator.putResumeData(
                 context.appContext,
-                ResumeData(task, tempFilePath, resumeStart, eTagHeader)
+                ResumeData(task, tempFilePath, resumeStart, eTagHeader),
+                expectedGeneration = context.generation
             )
             return TaskStatus.paused
         }

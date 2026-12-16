@@ -147,6 +147,7 @@ public class ParallelDownloader: NSObject, @unchecked Sendable {
 
     private let stateLock = NSLock()
     private var isFinished = false
+    private var isPausedOrFinishing = false
     var parentTask: Task
     var chunks: [Chunk] = []
     var parallelDownloadContentLength: Int64 = 0
@@ -557,23 +558,37 @@ public class ParallelDownloader: NSObject, @unchecked Sendable {
     ///
     /// Pauses all non-complete chunk tasks natively
     func pauseTask() async -> Bool {
-        let chunksToPause: [Chunk] = stateLock.withLock {
-            chunks.filter { $0.status != .complete }
+        let chunksToPause: [Chunk]? = stateLock.withLock {
+            guard !isFinished && !isPausedOrFinishing else {
+                return nil
+            }
+            isPausedOrFinishing = true
+            return chunks.filter { $0.status != .complete }
+        }
+        guard let chunksToPause else {
+            return false
         }
         for chunk in chunksToPause {
             _ = await BDPlugin.instance.pauseSingleTask(taskId: chunk.task.taskId)
         }
         let chunksData: Data? = stateLock.withLock {
-            try? JSONEncoder().encode(chunks)
+            guard !isFinished else { return nil }
+            return try? JSONEncoder().encode(chunks)
         }
         guard
             let chunksData = chunksData,
             let chunksJsonString = String(data: chunksData, encoding: .utf8)
         else {
+            stateLock.withLock {
+                isPausedOrFinishing = false
+            }
             return false
         }
         TaskCoordinator.shared.saveResumeDataSync(task: parentTask, base64: chunksJsonString)
-        finishTask(status: .paused)
+        if !finishTask(status: .paused) {
+            TaskCoordinator.shared.deleteResumeDataSync(taskId: parentTask.taskId)
+            return false
+        }
         return true
     }
     
@@ -593,7 +608,8 @@ public class ParallelDownloader: NSObject, @unchecked Sendable {
     }
     
     /// Finish the [ParallelDownloadTask] by posting a statusUpdate and clearning up
-    private func finishTask(status: TaskStatus) {
+    @discardableResult
+    private func finishTask(status: TaskStatus) -> Bool {
         let (shouldFinish, capturedException, capturedBody, capturedHeaders) = stateLock.withLock { () -> (Bool, TaskException?, String?, [AnyHashable: Any]?) in
             guard !isFinished else {
                 return (false, nil, nil, nil)
@@ -601,7 +617,7 @@ public class ParallelDownloader: NSObject, @unchecked Sendable {
             isFinished = true
             return (true, taskException, responseBody, responseHeaders)
         }
-        guard shouldFinish else { return }
+        guard shouldFinish else { return false }
         if status != .complete && status != .paused {
             removeChunkFiles()
         }
@@ -625,6 +641,7 @@ public class ParallelDownloader: NSObject, @unchecked Sendable {
         }
         ParallelDownloader.removeDownload(for: taskId)
         TaskCoordinator.shared.onParallelTaskFinished()
+        return true
     }
 }
 

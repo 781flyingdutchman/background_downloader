@@ -11,8 +11,16 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     
     static let instance = BDPlugin()
     
-    public static var defaultResourceTimeout = 4 * 60 * 60.0 // in seconds
-    public static var defaultRequestTimeout = 60.0 // in seconds
+    private static var _defaultResourceTimeout = 4 * 60 * 60.0 // in seconds
+    public static var defaultResourceTimeout: Double {
+        get { propertyLock.withLock { _defaultResourceTimeout } }
+        set { propertyLock.withLock { _defaultResourceTimeout = newValue } }
+    }
+    private static var _defaultRequestTimeout = 60.0 // in seconds
+    public static var defaultRequestTimeout: Double {
+        get { propertyLock.withLock { _defaultRequestTimeout } }
+        set { propertyLock.withLock { _defaultRequestTimeout = newValue } }
+    }
     public static var keyResumeDataMap = "com.bbflight.background_downloader.resumeDataMap.v2"
     public static var keyStatusUpdateMap = "com.bbflight.background_downloader.statusUpdateMap.v2"
     public static var keyProgressUpdateMap = "com.bbflight.background_downloader.progressUpdateMap.v2"
@@ -32,10 +40,22 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
     public static var keyTempUploadFilesMap = "com.bbflight.background_downloader.tempUploadFilesMap"
     public static var keyCallbackDispatcherRawHandle = "com.bbflight.background_downloader.callbackDispatcherRawHandle"
     public static var keyLogicalTaskHandlers = "com.bbflight.background_downloader.logicalTaskHandlers"
-    public static var forceFailPostOnBackgroundChannel = false
+    private static var _forceFailPostOnBackgroundChannel = false
+    public static var forceFailPostOnBackgroundChannel: Bool {
+        get { propertyLock.withLock { _forceFailPostOnBackgroundChannel } }
+        set { propertyLock.withLock { _forceFailPostOnBackgroundChannel = newValue } }
+    }
 
-    static var haveregisteredNotificationCategories = false
-    static var requireWiFi = RequireWiFi.asSetByTask // global setting
+    private static var _haveregisteredNotificationCategories = false
+    static var haveregisteredNotificationCategories: Bool {
+        get { propertyLock.withLock { _haveregisteredNotificationCategories } }
+        set { propertyLock.withLock { _haveregisteredNotificationCategories = newValue } }
+    }
+    private static var _requireWiFi = RequireWiFi.asSetByTask // global setting
+    static var requireWiFi: RequireWiFi {
+        get { propertyLock.withLock { _requireWiFi } }
+        set { propertyLock.withLock { _requireWiFi = newValue } }
+    }
 
     func deleteChunkFilesIfParallel(task: Task, resumeData: ResumeData?) {
         guard isParallelDownloadTask(task: task),

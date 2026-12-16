@@ -317,4 +317,31 @@ class TaskCoordinatorTest {
         store.upsertTask(makeRow(logicalParent, state = TaskState.paused))
         assertTrue(DependencyEvaluator.isTaskActive(store, "log-p") { false })
     }
+
+    @Test
+    fun activeTransferRegistryDoubleRegisterPreservesPauseAndExcludesChunkSlots() {
+        ActiveTransferRegistry.clear()
+        ActiveTransferRegistry.markPendingPause("uidt-task", 3L)
+
+        // Initial registration in UIDTJobService consumes pendingPause and attaches hook
+        val first = ActiveTransferRegistry.register("uidt-task", 3L, "h.com", "dl", isUidt = true)
+        var hookInvoked = false
+        ActiveTransferRegistry.setCancelHook("uidt-task", 3L) { hookInvoked = true }
+        assertTrue(first.pauseRequested)
+
+        // Second registration in TaskRunner.run() must preserve pauseRequested, isUidt, and hook
+        val second = ActiveTransferRegistry.register("uidt-task", 3L, "h.com", "dl", isUidt = false)
+        assertTrue(second.pauseRequested)
+        assertTrue(second.isUidt)
+        assertTrue(ActiveTransferRegistry.isPauseRequested("uidt-task", 3L))
+        ActiveTransferRegistry.cancelActiveHooks("uidt-task")
+        assertTrue(hookInvoked)
+
+        // Chunk child tasks count as active task IDs (for reconciliation) but not top-level slots
+        ActiveTransferRegistry.register("chunk-sub-1", 1L, "h.com", TaskRunner.chunkGroup, isUidt = false)
+        assertEquals(setOf("uidt-task"), ActiveTransferRegistry.activeSlotsSnapshot().keys)
+        assertEquals(setOf("uidt-task", "chunk-sub-1"), ActiveTransferRegistry.activeTaskIds())
+
+        ActiveTransferRegistry.clear()
+    }
 }
