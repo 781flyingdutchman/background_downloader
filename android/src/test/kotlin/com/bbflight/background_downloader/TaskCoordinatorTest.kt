@@ -344,4 +344,41 @@ class TaskCoordinatorTest {
 
         ActiveTransferRegistry.clear()
     }
+
+    @Test
+    fun wakeWorkNameIsGenerationScopedAndPauseRejectsRunningNonPausableTasks() {
+        val nameGen1 = TransferDispatcher.wakeWorkName("t-wake", 1L)
+        val nameGen2 = TransferDispatcher.wakeWorkName("t-wake", 2L)
+        assertFalse(nameGen1 == nameGen2)
+        assertTrue(nameGen1.contains("t-wake") && nameGen1.contains("1"))
+        assertTrue(nameGen2.contains("t-wake") && nameGen2.contains("2"))
+
+        val store = InMemoryTaskStore()
+        val nonPausableDownload = makeTask("non-pause", allowPause = false, taskType = "DownloadTask")
+        store.upsertTask(makeRow(nonPausableDownload, state = TaskState.running, generation = 1L))
+        ActiveTransferRegistry.register("non-pause", 1L, "example.com", "default", isUidt = false)
+        val nonPausableOutcome = TaskCoordinator.pauseInStore(store, "non-pause", 2000L)
+        assertTrue(nonPausableOutcome.handled)
+        assertFalse(nonPausableOutcome.result)
+        assertFalse(nonPausableOutcome.isRunningPause)
+        assertFalse(ActiveTransferRegistry.isPauseRequested("non-pause", 1L))
+
+        val runningUpload = makeTask("up-pause", allowPause = true, taskType = "UploadTask")
+        store.upsertTask(makeRow(runningUpload, state = TaskState.running, generation = 2L))
+        ActiveTransferRegistry.register("up-pause", 2L, "example.com", "default", isUidt = false)
+        val uploadOutcome = TaskCoordinator.pauseInStore(store, "up-pause", 2000L)
+        assertTrue(uploadOutcome.handled)
+        assertFalse(uploadOutcome.result)
+        assertFalse(uploadOutcome.isRunningPause)
+        assertFalse(ActiveTransferRegistry.isPauseRequested("up-pause", 2L))
+
+        val pausableDownload = makeTask("ok-pause", allowPause = true, taskType = "DownloadTask")
+        store.upsertTask(makeRow(pausableDownload, state = TaskState.running, generation = 3L))
+        ActiveTransferRegistry.register("ok-pause", 3L, "example.com", "default", isUidt = false)
+        val okOutcome = TaskCoordinator.pauseInStore(store, "ok-pause", 2000L)
+        assertTrue(okOutcome.handled)
+        assertTrue(okOutcome.result)
+        assertTrue(okOutcome.isRunningPause)
+        assertTrue(ActiveTransferRegistry.isPauseRequested("ok-pause", 3L))
+    }
 }

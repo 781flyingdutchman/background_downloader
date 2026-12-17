@@ -252,6 +252,7 @@ open class TaskRunner(
         get() = context.networkSpeed
         set(value) { context.networkSpeed = value }
     private var isTimedOut = false
+    private var foregroundNotifJob: Job? = null
 
     // properties related to notifications
     var notificationConfigJsonString: String?
@@ -309,11 +310,27 @@ open class TaskRunner(
             if (task.options?.hasBeforeStartCallback() == true) {
                 val statusUpdate = try {
                     Callbacks.invokeBeforeTaskStartCallback(context.appContext, task)
-                } catch (e: CancellationException) {
-                    timeoutJob.cancel()
-                    throw e
                 } catch (t: Throwable) {
                     timeoutJob.cancel()
+                    withContext(NonCancellable) {
+                        val isCanceled = t is CancellationException || isTaskCanceled()
+                        TaskCoordinator.onTransferFinished(
+                            context = context.appContext,
+                            task = task,
+                            generation = context.generation,
+                            status = if (isCanceled) TaskStatus.canceled else TaskStatus.failed,
+                            taskException = if (isCanceled) {
+                                null
+                            } else {
+                                TaskException(
+                                    ExceptionType.general,
+                                    description = t.message ?: "beforeTaskStart callback failed"
+                                )
+                            },
+                            notificationConfigJsonString = context.notificationConfigJsonString
+                                ?: BDPlugin.notificationConfigJsonStrings[task.taskId]
+                        )
+                    }
                     throw t
                 }
                 if (statusUpdate != null) {
@@ -382,6 +399,7 @@ open class TaskRunner(
                 }
             } finally {
                 timeoutJob.cancel()
+                foregroundNotifJob?.cancel()
                 withContext(NonCancellable) {
                     ActiveTransferRegistry.setCancelHook(task.taskId, context.generation, null)
                     val finalStatus = if (status != TaskStatus.complete && isTaskCanceled()) {
@@ -407,10 +425,11 @@ open class TaskRunner(
                     )
                     val rowAfter = TaskStoreProvider.getInstance(context.appContext).getTask(task.taskId)
                     if (!outcome.willRetry &&
+                        !outcome.reEnqueued &&
                         task.logicalParentId() == null &&
                         (!outcome.stale || (finalStatus == TaskStatus.canceled && rowAfter == null))
                     ) {
-                        // Update notification unless retrying, superseded by a newer generation run,
+                        // Update notification unless retrying, re-enqueued, superseded by a newer generation run,
                         // or owned by a parent LogicalTask (which updates/removes the shared notification).
                         context.updateNotification(task, finalStatus)
                     }
@@ -989,7 +1008,8 @@ open class TaskRunner(
         if (runInForeground) {
             Log.i(TAG, "TaskId ${task.taskId} will run in foreground")
             if (!wasRunInForeground) {
-                CoroutineScope(Dispatchers.Default).launch {
+                foregroundNotifJob?.cancel()
+                foregroundNotifJob = TaskCoordinator.scope.launch {
                     context.updateNotification(task, TaskStatus.running)
                 }
             }

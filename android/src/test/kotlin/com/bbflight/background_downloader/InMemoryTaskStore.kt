@@ -9,6 +9,7 @@ internal class InMemoryTaskStore : TaskStore {
     private val dependencies = LinkedHashMap<String, LinkedHashSet<String>>()
     private val recentCompletions = LinkedHashMap<String, RecentCompletionRow>()
     private val undeliveredEvents = LinkedHashMap<String, LinkedHashMap<String, String>>()
+    private val undeliveredEventTimestamps = LinkedHashMap<String, LinkedHashMap<String, Long>>()
     private val notificationTaps = LinkedHashMap<Int, StoredNotificationTapRow>()
     private val settings = LinkedHashMap<String, String>()
     private val taskRecords = LinkedHashMap<String, StoredTaskRecordRow>()
@@ -237,14 +238,27 @@ internal class InMemoryTaskStore : TaskStore {
         updatedAtMs: Long
     ): Unit = synchronized(lock) {
         undeliveredEvents.getOrPut(eventType) { LinkedHashMap() }[taskId] = payload
+        undeliveredEventTimestamps.getOrPut(eventType) { LinkedHashMap() }[taskId] = updatedAtMs
     }
 
     override fun popAllUndeliveredEvents(eventType: String): Map<String, String> = synchronized(lock) {
+        undeliveredEventTimestamps.remove(eventType)
         undeliveredEvents.remove(eventType) ?: emptyMap()
     }
 
-    override fun deleteUndeliveredEvent(eventType: String, taskId: String): Boolean =
+    override fun deleteUndeliveredEvent(
+        eventType: String,
+        taskId: String,
+        maxUpdatedAtMs: Long?
+    ): Boolean =
         synchronized(lock) {
+            if (maxUpdatedAtMs != null) {
+                val ts = undeliveredEventTimestamps[eventType]?.get(taskId)
+                if (ts != null && ts > maxUpdatedAtMs) {
+                    return@synchronized false
+                }
+            }
+            undeliveredEventTimestamps[eventType]?.remove(taskId)
             undeliveredEvents[eventType]?.remove(taskId) != null
         }
 

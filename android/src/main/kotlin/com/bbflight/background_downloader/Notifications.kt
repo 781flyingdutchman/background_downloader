@@ -510,9 +510,9 @@ object NotificationService {
         val parentSnapshot = LogicalTaskManager.getParentNotificationSnapshot(
             taskWorker.appContext,
             logicalParentId
-        )
-        val parentTask = parentSnapshot?.parentTask ?: taskWorker.task
-        val parentProgress = parentSnapshot?.progress ?: 2.0
+        ) ?: return
+        val parentTask = parentSnapshot.parentTask
+        val parentProgress = parentSnapshot.progress
         val groupNotificationId = notificationConfig.groupNotificationId
         val parentNotificationId = if (groupNotificationId.isNotEmpty()) {
             "groupNotification$groupNotificationId".hashCode()
@@ -528,7 +528,7 @@ object NotificationService {
         ).apply {
             notificationId = parentNotificationId
             notificationProgress = parentProgress
-            taskCanResume = parentTask.allowPause
+            taskCanResume = BDPlugin.getTaskCanResume(parentTask.taskId) ?: parentTask.allowPause
         }
         if (groupNotificationId.isNotEmpty()) {
             mutex.withLock {

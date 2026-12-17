@@ -47,7 +47,20 @@ extension TaskCoordinator {
 
     nonisolated func cleanTempUploadFile(taskId: String, storedPath: String?) {
         let fallbackPath = registry.removeTempUploadFilePath(taskId: taskId)
+        let allowedRoots = [
+            FileManager.default.temporaryDirectory.resolvingSymlinksInPath().standardizedFileURL.path,
+            URL(fileURLWithPath: NSTemporaryDirectory()).resolvingSymlinksInPath().standardizedFileURL.path
+        ]
         for path in Set([storedPath, fallbackPath].compactMap { $0 }) where !path.isEmpty {
+            let resolvedPath = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+            let isContainedInTmp = allowedRoots.contains { root in
+                let prefix = root.hasSuffix("/") ? root : root + "/"
+                return resolvedPath.hasPrefix(prefix)
+            }
+            guard isContainedInTmp else {
+                os_log("Skipping temp file removal outside temporary directory: %@", log: log, type: .error, path)
+                continue
+            }
             try? FileManager.default.removeItem(atPath: path)
         }
     }
@@ -193,6 +206,16 @@ extension TaskCoordinator {
            let config = notificationConfigFrom(jsonString: notifJson) {
             updateNotification(task: task, notificationType: .canceled, notificationConfig: config)
         }
+        if task.options?.hasOnFinishedCallback() == true {
+            UrlSessionDelegate.enterPendingBackgroundCallback()
+            _Concurrency.Task {
+                defer { UrlSessionDelegate.leavePendingBackgroundCallback() }
+                await outbox.flush()
+                if !(await invokeOnTaskFinishedCallback(taskStatusUpdate: statusUpdate)) {
+                    os_log("Could not invoke onTaskFinishedCallback", log: log, type: .error)
+                }
+            }
+        }
     }
 
     nonisolated func schedulePostCompletionFollowups(
@@ -221,6 +244,7 @@ extension TaskCoordinator {
             guard let self else { return }
 
             if let update = statusUpdateForCallback, update.task.options?.hasOnFinishedCallback() == true {
+                await self.outbox.flush()
                 if !(await invokeOnTaskFinishedCallback(taskStatusUpdate: update)) {
                     os_log("Could not invoke onTaskFinishedCallback", log: log, type: .error)
                 }

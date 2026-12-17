@@ -560,12 +560,13 @@ internal suspend fun TaskCoordinator.postStatusUpdate(
 ) {
     if (!task.providesStatusUpdates()) return
     val statusUpdateJson = bdJson.encodeToString(update)
+    val eventTs = clock()
     if (persistIfFinal) {
         store.putUndeliveredEvent(
             TaskStoreConstants.EVENT_TYPE_STATUS,
             task.taskId,
             statusUpdateJson,
-            clock()
+            eventTs
         )
     }
     QueueService.postOnBackgroundChannel(
@@ -579,14 +580,15 @@ internal suspend fun TaskCoordinator.postStatusUpdate(
                     TaskStoreConstants.EVENT_TYPE_STATUS,
                     task.taskId,
                     statusUpdateJson,
-                    clock()
+                    eventTs
                 )
             },
             onSuccess = if (persistIfFinal) {
                 {
                     store.deleteUndeliveredEvent(
                         TaskStoreConstants.EVENT_TYPE_STATUS,
-                        task.taskId
+                        task.taskId,
+                        maxUpdatedAtMs = eventTs
                     )
                 }
             } else {

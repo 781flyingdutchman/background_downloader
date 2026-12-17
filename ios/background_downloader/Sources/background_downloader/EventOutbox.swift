@@ -58,6 +58,27 @@ final class EventOutbox {
         self.leaveBackgroundCallback = leaveBackgroundCallback
     }
 
+    deinit {
+        let (pendingBarriers, wasDraining) = lock.withLock { () -> ([CheckedContinuation<Void, Never>], Bool) in
+            let draining = isDraining
+            isDraining = false
+            var barriers = [CheckedContinuation<Void, Never>]()
+            for entry in queue {
+                if case .barrier(let continuation) = entry {
+                    barriers.append(continuation)
+                }
+            }
+            queue.removeAll()
+            return (barriers, draining)
+        }
+        for barrier in pendingBarriers {
+            barrier.resume()
+        }
+        if wasDraining {
+            leaveBackgroundCallback()
+        }
+    }
+
     func enqueueStatusUpdate(task: Task, statusUpdate: TaskStatusUpdate) {
         let fallbackPayload: String? = (try? JSONEncoder().encode(statusUpdate))
             .flatMap { String(data: $0, encoding: .utf8) }
@@ -191,7 +212,11 @@ final class EventOutbox {
                     }
                 }
             }
-            if !delivered {
+            if delivered {
+                if let eventType = event.fallbackEventType {
+                    _ = taskStore.deleteUndeliveredEvent(eventType: eventType, taskId: event.taskId)
+                }
+            } else {
                 persistFallback(event)
             }
             return
@@ -211,7 +236,11 @@ final class EventOutbox {
                 channel.invokeMethod(event.method, arguments: event.argsList, result: completion)
             }
         }
-        if !delivered {
+        if delivered {
+            if let eventType = event.fallbackEventType {
+                _ = taskStore.deleteUndeliveredEvent(eventType: eventType, taskId: event.taskId)
+            }
+        } else {
             persistFallback(event)
         }
     }
@@ -260,11 +289,11 @@ final class EventOutbox {
 
             let forceFailCheck = self.forceFailProvider
             dispatchInvoke { result in
-                timeoutTask.cancel()
                 // Preserve forceFailPostOnBackgroundChannel test behavior:
                 // still deliver on channel, while also marking delivery failed so fallback persists.
                 let ok = !initialForceFail && !forceFailCheck() && (result as? Bool) == true
                 _ = resumeOnce(ok)
+                timeoutTask.cancel()
             }
         }
     }

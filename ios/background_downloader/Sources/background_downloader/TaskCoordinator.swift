@@ -60,8 +60,12 @@ actor TaskCoordinator {
     ) async -> Bool {
         let nowMs = Self.nowMs()
 
-        // Cancel any pre-existing retrying, scheduled, or dependent entry for the same taskId cleanly.
-        let bumpedGeneration = await bumpOrRemoveExistingInactiveRow(taskId: decodedTask.taskId)
+        // Cancel any pre-existing retrying, scheduled, or dependent entry for the same taskId cleanly,
+        // preserving resumable (.paused / .failedResumable) rows when resuming.
+        let bumpedGeneration = await bumpOrRemoveExistingInactiveRow(
+            taskId: decodedTask.taskId,
+            preserveResumableRow: isResume
+        )
 
         if !isResume {
             let activeDeps = await collectExternalActiveIds(for: decodedTask)
@@ -319,6 +323,18 @@ actor TaskCoordinator {
                 earliestBeginDate: nil,
                 skipEnqueuedStatusUpdate: true
             )
+            if let updatedTask = result.updatedTask {
+                updateModifiedTaskSync(updatedTask, generation: activeRow.generation)
+            }
+            let stillCurrent = taskStore.getTask(taskId: task.taskId).map {
+                $0.state == .running && $0.generation == activeRow.generation
+            } ?? false
+            if !stillCurrent {
+                if result.success {
+                    await cancelMatchingSessionTasks(taskIds: [task.taskId], expectedGeneration: activeRow.generation)
+                }
+                continue
+            }
             if !result.success {
                 handlePromotedDispatchFailure(row: activeRow, task: task)
             } else {
@@ -477,7 +493,10 @@ actor TaskCoordinator {
                 let hasParallel = ParallelDownloader.getDownload(for: row.taskId) != nil
                 let hasActiveRegistry = registry.readState(taskId: row.taskId, generation: row.generation) { $0 != nil }
                 if !hasParallel && !hasActiveRegistry && !liveSessionIds.contains(row.taskId) {
-                    _ = deleteTaskIfGenerationMatches(taskId: row.taskId, expectedGeneration: row.generation)
+                    if deleteTaskIfGenerationMatches(taskId: row.taskId, expectedGeneration: row.generation) != nil {
+                        registry.clearCanResume(taskId: row.taskId, completeWaitersWith: false)
+                        registry.removeState(taskId: row.taskId, expectedGeneration: row.generation)
+                    }
                 }
             }
         }
@@ -654,9 +673,14 @@ actor TaskCoordinator {
     }
 
     @discardableResult
-    func bumpOrRemoveExistingInactiveRow(taskId: String) async -> Int64 {
+    func bumpOrRemoveExistingInactiveRow(
+        taskId: String,
+        preserveResumableRow: Bool = false
+    ) async -> Int64 {
         guard let existing = taskStore.getTask(taskId: taskId) else { return 0 }
         switch existing.state {
+        case .paused where preserveResumableRow, .failedResumable where preserveResumableRow:
+            return existing.generation
         case .retrying, .scheduled, .dependent, .paused, .failedResumable:
             let wasScheduledOrRetrying = (existing.state == .retrying || existing.state == .scheduled)
             _ = taskStore.deleteTask(taskId: taskId)
@@ -668,6 +692,23 @@ actor TaskCoordinator {
             return existing.generation
         case .queued, .running:
             return 0
+        }
+    }
+
+    /// Launches or cancels any `.dependent` rows whose dependencies are already empty (e.g., if
+    /// the app terminated between dependency removal in `onTaskFinalStatus` and `launchDependentRow`).
+    func recoverOrphanedReadyDependents() async {
+        let dependentRows = taskStore.queryTasks(states: [.dependent], includeChildren: true)
+        for row in dependentRows {
+            let remaining = taskStore.getDependencies(taskId: row.taskId)
+            guard remaining.isEmpty else { continue }
+            if DependencyEvaluator.isAnyMatchMode(rawValue: row.depRequiresStatus) && !row.depMatchedAny {
+                if let deleted = deleteTaskIfGenerationMatches(taskId: row.taskId, expectedGeneration: row.generation) {
+                    Self.emitCanceledForRemovedRow(deleted, registry: registry, outbox: outbox)
+                }
+            } else {
+                await launchDependentRow(row)
+            }
         }
     }
 

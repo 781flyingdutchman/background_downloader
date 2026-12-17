@@ -28,6 +28,7 @@ class UIDTJobService : JobService() {
         val extras = params.extras
         val jobContext = UIDTJobContext(this, params)
         val inputTaskId = extras.getString(TransferWorker.keyTaskId)
+        var trackedGeneration = 0L
         try {
             if (inputTaskId != null) {
                 val expectedGen = extras.getLong(TransferWorker.keyGeneration, 0L)
@@ -43,6 +44,7 @@ class UIDTJobService : JobService() {
                     )
                     return false
                 }
+                trackedGeneration = row.generation
                 jobContext.task = bdJson.decodeFromString(row.taskJson)
                 jobContext.notificationConfigJsonString = row.notificationConfigJson
                 if (jobContext.notificationConfigJsonString != null) {
@@ -67,11 +69,17 @@ class UIDTJobService : JobService() {
             }
         } catch (e: Exception) {
             Log.e(TaskRunner.TAG, "Failed to decode task or notification config: $e")
+            serviceScope.launch {
+                TaskCoordinator.cleanupLeakedRunningRow(applicationContext, inputTaskId, trackedGeneration)
+            }
             return false
         }
 
         val runner = TaskRunnerFactory.create(jobContext, jobContext.task) ?: run {
             Log.e(TaskRunner.TAG, "Unknown task type: ${jobContext.task.taskType}")
+            serviceScope.launch {
+                TaskCoordinator.cleanupLeakedRunningRow(applicationContext, inputTaskId, trackedGeneration)
+            }
             return false
         }
 

@@ -129,11 +129,18 @@ actor GroupNotification {
     let notificationConfig: NotificationConfig
     
     private var notifications: [Task : NotificationType]
-    
+    private var mutationSeq: Int = 0
+
     init(name: String, notificationConfig: NotificationConfig) {
         self.name = name
         self.notificationConfig = notificationConfig
         self.notifications = [:]
+    }
+
+    var currentMutationSeq: Int { mutationSeq }
+
+    func isFinishedAt(seq: Int) -> Bool {
+        isFinished && mutationSeq == seq
     }
     
     /// NotificationId derived from group name
@@ -192,6 +199,7 @@ actor GroupNotification {
         }
         let priorState = groupState
         notifications[task] = notificationType
+        mutationSeq += 1
         return priorState != groupState
     }
 }
@@ -318,10 +326,11 @@ func updateGroupNotification(
             notificationCenter.removeDeliveredNotifications(withIdentifiers: [notificationId])
         }
         if isFinished {
+            let finishedSeq = await groupNotification.currentMutationSeq
             // Detach the 5s grace-period cleanup so callers never block waiting for it
             _Concurrency.Task {
                 try? await _Concurrency.Task.sleep(nanoseconds: 5_000_000_000)
-                if await groupNotification.isFinished {
+                if await groupNotification.isFinishedAt(seq: finishedSeq) {
                     GroupNotification.remove(named: groupNotificationId, ifSame: groupNotification)
                 }
             }

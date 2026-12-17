@@ -691,4 +691,96 @@ final class TaskCoordinatorTests: XCTestCase {
         let fallbacks = taskStore.popAllUndeliveredEvents(eventType: TaskStoreConstants.eventTypeStatus)
         XCTAssertEqual(fallbacks.count, 1)
     }
+
+    func testResumePreservesRetryBudgetAndRollsBackOnDispatchFailure() async {
+        let task = makeTask(id: "resume-rollback-1", retries: 5, retriesRemaining: 3, allowPause: true)
+        let taskJson = jsonStringFor(task: task)!
+        let resumeBase64 = Data("resume-bytes".utf8).base64EncodedString()
+        let resumeJsonData = try! JSONEncoder().encode(ResumeData(task: task, data: resumeBase64))
+        let resumeJsonString = String(data: resumeJsonData, encoding: .utf8)!
+        let nowMs: Int64 = 12_000
+        taskStore.upsertTask(
+            StoredTaskRow(
+                taskId: task.taskId,
+                group: task.group,
+                host: "example.com",
+                taskType: task.taskType,
+                priority: task.priority,
+                creationTime: task.creationTime,
+                state: .paused,
+                generation: 2,
+                taskJson: taskJson,
+                resumeDataJson: resumeJsonString,
+                canResume: true,
+                retryHighWaterBytes: 4096,
+                retryTotalUsed: 2,
+                createdAtMs: nowMs,
+                updatedAtMs: nowMs
+            )
+        )
+
+        dispatcher.shouldSucceed = false
+        let resumedOk = await coordinator.resume(task: task, taskJsonString: taskJson, notificationConfigJsonString: nil)
+        XCTAssertFalse(resumedOk)
+
+        let rolledBack = taskStore.getTask(taskId: task.taskId)
+        XCTAssertEqual(rolledBack?.state, .paused)
+        XCTAssertEqual(rolledBack?.generation, 4)
+        XCTAssertEqual(rolledBack?.retryHighWaterBytes, 4096)
+        XCTAssertEqual(rolledBack?.retryTotalUsed, 2)
+        XCTAssertEqual(rolledBack?.resumeDataJson, resumeJsonString)
+    }
+
+    func testRetryPolicyClampsExtremeAndNaNDelays() {
+        let retryConfig = RetryConfig(
+            resetRetriesOnProgress: true,
+            minProgressBytes: 1024,
+            maxTotalRetries: 10,
+            firstRetryDelayMs: Int64.max / 2,
+            maxRetryDelayMs: Int64.max,
+            jitter: Double.nan
+        )
+        let task = makeTask(
+            id: "retry-clamp-1",
+            retries: 3,
+            retriesRemaining: 2,
+            options: TaskOptions(retryConfig: retryConfig)
+        )
+        let decision = RetryPolicy.evaluateRetry(
+            task: task,
+            durableBytes: 0,
+            highWaterBytes: 0,
+            totalRetriesUsed: 1
+        )
+        XCTAssertTrue(decision.willRetry)
+        XCTAssertTrue(decision.delaySeconds.isFinite)
+        XCTAssertGreaterThanOrEqual(decision.delaySeconds, 1.0)
+        XCTAssertLessThanOrEqual(decision.delaySeconds, 86_400.0)
+    }
+
+    func testRecoverOrphanedReadyDependentsLaunchesZeroEdgeRow() async {
+        let depTask = makeTask(id: "orphan-ready-1")
+        let nowMs: Int64 = 15_000
+        taskStore.upsertTask(
+            StoredTaskRow(
+                taskId: depTask.taskId,
+                group: depTask.group,
+                host: "example.com",
+                taskType: depTask.taskType,
+                priority: depTask.priority,
+                creationTime: depTask.creationTime,
+                state: .dependent,
+                generation: 1,
+                taskJson: jsonStringFor(task: depTask)!,
+                depRequiresStatus: TaskStatus.complete.rawValue,
+                depMatchedAny: false,
+                createdAtMs: nowMs,
+                updatedAtMs: nowMs
+            )
+        )
+
+        await coordinator.recoverOrphanedReadyDependents()
+        XCTAssertEqual(dispatcher.dispatchedCalls.map { $0.task.taskId }, ["orphan-ready-1"])
+        XCTAssertEqual(taskStore.getTask(taskId: depTask.taskId)?.state, .running)
+    }
 }

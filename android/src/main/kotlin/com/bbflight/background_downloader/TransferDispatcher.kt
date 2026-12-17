@@ -145,17 +145,18 @@ internal object TransferDispatcher {
         return platformRef.removePrefix("uidt:").toIntOrNull()
     }
 
-    fun wakeWorkName(taskId: String): String = "bd_wake_$taskId"
+    fun wakeWorkName(taskId: String, generation: Long): String = "bd_wake_${taskId}_$generation"
 
     suspend fun cancelDelayedWakeWork(context: Context, taskId: String) {
         val workManager = WorkManager.getInstance(context)
         val uniqueNames = listOf(
-            wakeWorkName(taskId),
+            "bd_wake_$taskId",
             "bd_retry_$taskId",
             "bd_scheduled_$taskId",
             "bd_dependent_launch_$taskId"
         )
         withContext(Dispatchers.IO) {
+            runCatching { workManager.cancelAllWorkByTag("wakeTaskId=$taskId").result.get() }
             for (name in uniqueNames) {
                 runCatching { workManager.cancelUniqueWork(name).result.get() }
             }
@@ -226,7 +227,7 @@ internal object TransferDispatcher {
             builder.setConstraints(constraintsBuilder.build())
         }
         WorkManager.getInstance(context).enqueueUniqueWork(
-            wakeWorkName(task.taskId),
+            wakeWorkName(task.taskId, generation),
             ExistingWorkPolicy.REPLACE,
             builder.build()
         )

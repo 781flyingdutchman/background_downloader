@@ -976,14 +976,14 @@ final class LogicalTaskManager: @unchecked Sendable {
             responseHeaders: statusUpdate.responseHeaders,
             responseStatusCode: statusUpdate.responseStatusCode,
             mimeType: statusUpdate.mimeType,
-            charSet: statusUpdate.charSet
+            charSet: statusUpdate.charSet,
+            emitProgressSentinel: emitProgressSentinel
         )
         updateLogicalNotification(
             task: parentTask,
             status: statusUpdate.taskStatus,
             notificationConfigJsonString: record.notificationConfigJsonString
         )
-        _ = emitProgressSentinel
     }
 
     // MARK: - Helpers

@@ -447,7 +447,7 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                 notificationConfigJsonString = notificationConfigJsonString,
                 resumeData = resumeData
             )
-            CoroutineScope(Dispatchers.Default).launch {
+            TaskCoordinator.scope.launch {
                 enqueueItem.reEnqueue(afterDelayMillis = 1000)
             }
             return TaskStatus.paused

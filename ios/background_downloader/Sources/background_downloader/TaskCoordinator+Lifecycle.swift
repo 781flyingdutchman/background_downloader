@@ -34,8 +34,13 @@ extension TaskCoordinator {
         }
 
         if resolved.isSentinel {
-            let removed = taskStore.deleteTask(taskId: resolved.task.taskId)
-            guard let row = removed ?? resolved.row else {
+            let removed: StoredTaskRow?
+            if let gen = resolved.generation {
+                removed = deleteTaskIfGenerationMatches(taskId: resolved.task.taskId, expectedGeneration: gen)
+            } else {
+                removed = taskStore.deleteTask(taskId: resolved.task.taskId)
+            }
+            guard let row = removed else {
                 return (.cancel, nil)
             }
             UrlSessionDelegate.enterPendingBackgroundCallback()
@@ -147,6 +152,10 @@ extension TaskCoordinator {
                 }
                 return (.cancel, nil)
             }
+            if let gen = resolved.generation,
+               taskStore.getTask(taskId: bgdTask.taskId)?.generation != gen {
+                return (.cancel, nil)
+            }
         }
 
         let expectedAllowsCellular = !taskRequiresWiFi(task: bgdTask)
@@ -162,6 +171,10 @@ extension TaskCoordinator {
         }
 
         let (newTask, taskWasModified) = await UrlSessionDelegate.instance.getModifiedTask(task: bgdTask)
+        if let gen = resolved.generation,
+           taskStore.getTask(taskId: bgdTask.taskId)?.generation != gen {
+            return (.cancel, nil)
+        }
         if !taskWasModified {
             if wifiChanged {
                 var updatedRequest = request
@@ -291,7 +304,6 @@ extension TaskCoordinator {
             notificationConfigJson: notificationConfigJson,
             suppressRetry: true
         )
-        schedulePostCompletionFollowups(taskId: task.taskId, finalStatus: .failed, launchDependents: [], cancelDependents: [], expiredDependents: [])
     }
 
     /// Synchronous commit + event emission when a transfer finishes or errors out.
@@ -312,7 +324,8 @@ extension TaskCoordinator {
         charSet: String? = nil,
         notificationConfigJson: String? = nil,
         resumeData: Data? = nil,
-        suppressRetry: Bool = false
+        suppressRetry: Bool = false,
+        emitProgressSentinel: Bool = true
     ) {
         enum CompletionOutcome {
             case stale
@@ -689,7 +702,9 @@ extension TaskCoordinator {
                 }
             }
             registry.removeState(taskId: task.taskId, expectedGeneration: generation)
-            emitFinalProgress(task: task, status: .paused)
+            if emitProgressSentinel {
+                emitFinalProgress(task: task, status: .paused)
+            }
             emitStatus(task: task, status: .paused, notificationConfigJson: effectiveNotifConfig)
             if isDownloadTask(task: task) && effectiveNotifConfig != nil,
                let notifConfig = notificationConfigFrom(jsonString: effectiveNotifConfig!) {
@@ -712,7 +727,9 @@ extension TaskCoordinator {
             }
             cleanTempUploadFile(taskId: task.taskId, storedPath: tempFilePath)
             registry.removeState(taskId: task.taskId, expectedGeneration: generation)
-            emitFinalProgress(task: task, status: status)
+            if emitProgressSentinel {
+                emitFinalProgress(task: task, status: status)
+            }
 
             let statusUpdate = emitStatus(
                 task: task,

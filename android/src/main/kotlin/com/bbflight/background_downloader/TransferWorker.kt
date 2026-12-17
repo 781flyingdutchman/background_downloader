@@ -11,6 +11,7 @@ import androidx.work.ForegroundInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 
 /**
@@ -152,8 +153,9 @@ open class TransferWorker(
     }
 
     override suspend fun doWork(): Result {
+        val inputTaskId = inputData.getString(keyTaskId)
+        var trackedGeneration = 0L
         return try {
-            val inputTaskId = inputData.getString(keyTaskId)
             if (inputTaskId != null) {
                 val expectedGen = inputData.getLong(keyGeneration, 0L)
                 val store = TaskStoreProvider.getInstance(applicationContext)
@@ -169,6 +171,7 @@ open class TransferWorker(
                     )
                     return Result.success()
                 }
+                trackedGeneration = row.generation
                 task = bdJson.decodeFromString(row.taskJson)
                 notificationConfigJsonString = row.notificationConfigJson
                 notificationConfig = notificationConfigJsonString?.let {
@@ -195,12 +198,18 @@ open class TransferWorker(
             runInForeground = false
             val runner = createRunner() ?: run {
                 Log.e(BDPlugin.TAG, "Unknown task type: ${task.taskType}")
+                withContext(NonCancellable) {
+                    TaskCoordinator.cleanupLeakedRunningRow(applicationContext, inputTaskId, trackedGeneration)
+                }
                 return Result.failure()
             }
             runner.run()
             Result.success()
         } catch (e: Exception) {
             Log.e(BDPlugin.TAG, "TransferWorker failed: $e")
+            withContext(NonCancellable) {
+                TaskCoordinator.cleanupLeakedRunningRow(applicationContext, inputTaskId, trackedGeneration)
+            }
             Result.failure()
         }
     }

@@ -805,6 +805,7 @@ internal object TaskCoordinator {
     ) {
         var depPlan = DependencyCompletionPlan()
         var removedRow: StoredTaskRow? = null
+        var removedChildren: List<StoredTaskRow> = emptyList()
         coordinatorMutex.withLock {
             store.inTransaction {
                 val now = clock()
@@ -812,6 +813,13 @@ internal object TaskCoordinator {
                 if (current.generation != expectedRow.generation) return@inTransaction
                 store.deleteTask(task.taskId)
                 removedRow = current
+                if (task.taskType == "ParallelDownloadTask") {
+                    val children = store.queryTasks(includeChildren = true, parentTaskId = task.taskId)
+                    if (children.isNotEmpty()) {
+                        removedChildren = children
+                        store.deleteTasksByIds(children.map { it.taskId })
+                    }
+                }
                 depPlan = DependencyEvaluator.processCompletionInStore(
                     taskStore = store,
                     finishedTaskId = task.taskId,
@@ -823,7 +831,13 @@ internal object TaskCoordinator {
         }
         val deleted = removedRow ?: return
         decodeResumeData(deleted.resumeDataJson)?.let {
-            deleteTempFilesForResumeData(context, task, it)
+            deleteTempFilesForResumeData(context, task, it, store)
+        }
+        for (childRow in removedChildren) {
+            val childTask = runCatching { bdJson.decodeFromString<Task>(childRow.taskJson) }.getOrNull() ?: continue
+            decodeResumeData(childRow.resumeDataJson)?.let {
+                deleteTempFilesForResumeData(context, childTask, it, store)
+            }
         }
         val prefs = PreferenceManager.getDefaultSharedPreferences(context)
         val failUpdate = TaskStatusUpdate(
@@ -861,5 +875,28 @@ internal object TaskCoordinator {
         }
         processDependencyPlan(context, depPlan)
         advanceQueue(context)
+    }
+
+    internal suspend fun cleanupLeakedRunningRow(
+        context: Context,
+        taskId: String?,
+        expectedGeneration: Long
+    ) {
+        if (taskId == null || expectedGeneration == 0L) return
+        val appContext = context.applicationContext ?: context
+        val store = TaskStoreProvider.getInstance(appContext)
+        var deleted = false
+        coordinatorMutex.withLock {
+            store.inTransaction {
+                val cur = store.getTask(taskId)
+                if (cur != null && cur.state == TaskState.running && cur.generation == expectedGeneration) {
+                    store.deleteTask(taskId)
+                    deleted = true
+                }
+            }
+        }
+        if (deleted) {
+            advanceQueue(appContext)
+        }
     }
 }

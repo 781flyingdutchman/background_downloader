@@ -568,7 +568,8 @@ func processStatusUpdate(
     mimeType: String? = nil,
     charSet: String? = nil,
     retryResumeDataBase64: String = "",
-    suppressRetry: Bool = false
+    suppressRetry: Bool = false,
+    emitProgressSentinel: Bool = true
 ) {
     _ = retryResumeDataBase64
     TaskCoordinator.shared.completeTransferSync(
@@ -581,7 +582,8 @@ func processStatusUpdate(
         responseStatusCode: responseStatusCode,
         mimeType: mimeType,
         charSet: charSet,
-        suppressRetry: suppressRetry
+        suppressRetry: suppressRetry,
+        emitProgressSentinel: emitProgressSentinel
     )
 }
 

@@ -655,7 +655,13 @@ object LogicalTaskManager {
                 BDPlugin.cancelTasksWithIds(context, toCancel)
             }
         } else if (!response.taskIdsToCancel.isNullOrEmpty()) {
-            for (subId in response.taskIdsToCancel) {
+            val ownedCancelIds = response.taskIdsToCancel.filter { subId ->
+                subId != record.task.taskId &&
+                    (record.activeSubTaskIds.contains(subId) ||
+                        record.pausedSubTaskIds.contains(subId) ||
+                        record.subTasksById.containsKey(subId))
+            }
+            for (subId in ownedCancelIds) {
                 cancelPendingDelayJob(record.task.taskId, subId)
                 record.activeSubTaskIds.remove(subId)
                 record.pausedSubTaskIds.remove(subId)
@@ -663,8 +669,10 @@ object LogicalTaskManager {
                 inMemorySubTaskProgress[record.task.taskId]?.remove(subId)
                 record.subTasksById.remove(subId)
             }
-            suppressedSubTaskCancelIds.addAll(response.taskIdsToCancel)
-            BDPlugin.cancelTasksWithIds(context, response.taskIdsToCancel)
+            if (ownedCancelIds.isNotEmpty()) {
+                suppressedSubTaskCancelIds.addAll(ownedCancelIds)
+                BDPlugin.cancelTasksWithIds(context, ownedCancelIds)
+            }
         }
 
         if (response.pauseAllSubTasks) {
@@ -674,7 +682,12 @@ object LogicalTaskManager {
                 TaskCoordinator.pause(context, subId)
             }
         } else if (!response.taskIdsToPause.isNullOrEmpty()) {
-            for (subId in response.taskIdsToPause) {
+            val ownedPauseIds = response.taskIdsToPause.filter { subId ->
+                subId != record.task.taskId &&
+                    (record.activeSubTaskIds.contains(subId) ||
+                        record.subTasksById.containsKey(subId))
+            }
+            for (subId in ownedPauseIds) {
                 cancelPendingDelayJob(record.task.taskId, subId)
                 TaskCoordinator.pause(context, subId)
             }
@@ -853,7 +866,10 @@ object LogicalTaskManager {
         val stored = TaskStoreProvider.getInstance(context).getTask(parentTaskId) ?: return null
         val parentTask = runCatching { bdJson.decodeFromString<Task>(stored.taskJson) }.getOrNull()
             ?: return null
-        return ParentNotificationSnapshot(parentTask, 2.0)
+        val restoredProgress = runCatching {
+            stored.compositeStateJson?.let { bdJson.decodeFromString<LogicalTaskRecord>(it).baseProgress }
+        }.getOrNull() ?: 2.0
+        return ParentNotificationSnapshot(parentTask, restoredProgress)
     }
 
     private suspend fun scheduleSubTaskEnqueue(
@@ -1055,7 +1071,13 @@ object LogicalTaskManager {
     }
 
     private suspend fun persistRecord(context: Context, record: LogicalTaskRecord) {
+        if (record.status.isFinalState() || activeRecords[record.task.taskId] !== record) {
+            return
+        }
         withContext(Dispatchers.IO) {
+            if (record.status.isFinalState() || activeRecords[record.task.taskId] !== record) {
+                return@withContext
+            }
             try {
                 val appContext = context.applicationContext ?: context
                 val store = TaskStoreProvider.getInstance(appContext)

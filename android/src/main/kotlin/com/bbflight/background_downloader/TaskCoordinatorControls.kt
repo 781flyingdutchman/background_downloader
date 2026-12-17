@@ -218,6 +218,97 @@ internal suspend fun TaskCoordinator.cancelMissingLegacyTask(context: Context, t
     return found
 }
 
+internal data class PauseTransactionOutcome(
+    val handled: Boolean = false,
+    val result: Boolean = false,
+    val isRunningPause: Boolean = false,
+    val fromState: TaskState? = null,
+    val pausedTransitionRow: StoredTaskRow? = null,
+    val pausedTransitionTask: Task? = null
+)
+
+internal fun isPausableDownloadTask(task: Task): Boolean =
+    !task.isLogicalTask() && task.allowPause && task.isDownloadTask() && task.post == null
+
+internal fun TaskCoordinator.pauseInStore(
+    store: TaskStore,
+    taskId: String,
+    now: Long
+): PauseTransactionOutcome = store.inTransaction {
+    val row = store.getTask(taskId) ?: return@inTransaction PauseTransactionOutcome()
+    val fromState = row.state
+    when (fromState) {
+        TaskState.retrying -> PauseTransactionOutcome(
+            handled = true,
+            result = false,
+            fromState = fromState
+        )
+        TaskState.dependent, TaskState.scheduled, TaskState.queued -> {
+            val task = runCatching { bdJson.decodeFromString<Task>(row.taskJson) }.getOrNull()
+            if (task == null) {
+                store.deleteTask(taskId)
+                return@inTransaction PauseTransactionOutcome(
+                    handled = true,
+                    result = false,
+                    fromState = fromState
+                )
+            }
+            if (!isPausableDownloadTask(task)) {
+                return@inTransaction PauseTransactionOutcome(
+                    handled = true,
+                    result = false,
+                    fromState = fromState
+                )
+            }
+            val resumeJson = row.resumeDataJson
+                ?: bdJson.encodeToString(ResumeData(task, "", 0L, null))
+            val newRow = row.copy(
+                state = TaskState.paused,
+                generation = row.generation + 1L,
+                resumeDataJson = resumeJson,
+                canResume = true,
+                nextRunAtMs = null,
+                depRequiresStatus = null,
+                depMatchedAny = false,
+                platformRef = null,
+                updatedAtMs = now
+            )
+            store.upsertTask(newRow)
+            store.removeAllDependenciesForTask(taskId)
+            PauseTransactionOutcome(
+                handled = true,
+                result = true,
+                fromState = fromState,
+                pausedTransitionRow = newRow,
+                pausedTransitionTask = task
+            )
+        }
+        TaskState.running -> {
+            val task = runCatching { bdJson.decodeFromString<Task>(row.taskJson) }.getOrNull()
+            if (task == null || !isPausableDownloadTask(task)) {
+                PauseTransactionOutcome(
+                    handled = true,
+                    result = false,
+                    fromState = fromState
+                )
+            } else {
+                ActiveTransferRegistry.markPendingPause(taskId, row.generation)
+                PauseTransactionOutcome(
+                    handled = true,
+                    result = true,
+                    isRunningPause = true,
+                    fromState = fromState
+                )
+            }
+        }
+        TaskState.paused, TaskState.failedResumable -> PauseTransactionOutcome(
+            handled = false,
+            result = false,
+            fromState = fromState
+        )
+    }
+}
+
 /**
  * Pauses a single task following exact state precedence across LogicalTask, dependent,
  * scheduled, retrying (rejected), queued, and running.
@@ -229,67 +320,15 @@ internal suspend fun TaskCoordinator.pause(context: Context, taskId: String): Bo
     }
     val store = TaskStoreProvider.getInstance(appContext)
 
-    var handled = false
-    var result = false
-    var pausedTransitionRow: StoredTaskRow? = null
-    var pausedTransitionTask: Task? = null
-    var fromState: TaskState? = null
-    var isRunningPause = false
-
-    coordinatorMutex.withLock {
-        store.inTransaction {
-            val now = clock()
-            val row = store.getTask(taskId) ?: return@inTransaction
-            fromState = row.state
-            when (row.state) {
-                TaskState.retrying -> {
-                    handled = true
-                    result = false
-                }
-                TaskState.dependent, TaskState.scheduled, TaskState.queued -> {
-                    handled = true
-                    val task = runCatching { bdJson.decodeFromString<Task>(row.taskJson) }
-                        .getOrNull()
-                    if (task == null) {
-                        store.deleteTask(taskId)
-                        result = false
-                        return@inTransaction
-                    }
-                    if (task.isLogicalTask() || !task.allowPause || !task.isDownloadTask() || task.post != null) {
-                        result = false
-                        return@inTransaction
-                    }
-                    val resumeJson = row.resumeDataJson
-                        ?: bdJson.encodeToString(ResumeData(task, "", 0L, null))
-                    val newRow = row.copy(
-                        state = TaskState.paused,
-                        generation = row.generation + 1L,
-                        resumeDataJson = resumeJson,
-                        canResume = true,
-                        nextRunAtMs = null,
-                        depRequiresStatus = null,
-                        depMatchedAny = false,
-                        platformRef = null,
-                        updatedAtMs = now
-                    )
-                    store.upsertTask(newRow)
-                    store.removeAllDependenciesForTask(taskId)
-                    pausedTransitionRow = newRow
-                    pausedTransitionTask = task
-                    result = true
-                }
-                TaskState.running -> {
-                    handled = true
-                    ActiveTransferRegistry.markPendingPause(taskId, row.generation)
-                    isRunningPause = true
-                    result = true
-                }
-                TaskState.paused, TaskState.failedResumable -> {
-                    handled = false
-                }
-            }
-        }
+    val outcome = coordinatorMutex.withLock {
+        pauseInStore(store, taskId, clock())
     }
+    val handled = outcome.handled
+    val result = outcome.result
+    val pausedTransitionRow = outcome.pausedTransitionRow
+    val pausedTransitionTask = outcome.pausedTransitionTask
+    val fromState = outcome.fromState
+    val isRunningPause = outcome.isRunningPause
 
     if (isRunningPause) {
         return true
@@ -737,10 +776,31 @@ internal fun TaskCoordinator.decodeResumeData(raw: String?): ResumeData? {
 internal fun TaskCoordinator.deleteTempFilesForResumeData(
     context: Context,
     task: Task,
-    resumeData: ResumeData?
+    resumeData: ResumeData?,
+    store: TaskStore? = null
 ) {
     if (resumeData == null) return
     if (task.taskType == "ParallelDownloadTask") {
+        val resolvedStore = store ?: runCatching {
+            TaskStoreProvider.getInstance(context.applicationContext ?: context)
+        }.getOrNull()
+        val childRows = resolvedStore?.queryTasks(includeChildren = true, parentTaskId = task.taskId)
+            ?: emptyList()
+        if (childRows.isNotEmpty() && resolvedStore != null) {
+            resolvedStore.deleteTasksByIds(childRows.map { it.taskId })
+            for (childRow in childRows) {
+                val childResume = decodeResumeData(childRow.resumeDataJson)
+                if (childResume != null &&
+                    childResume.data.isNotEmpty() &&
+                    isAllowedTempFilePath(context, childResume.data)
+                ) {
+                    runCatching {
+                        val file = File(childResume.data)
+                        if (file.exists()) file.delete()
+                    }
+                }
+            }
+        }
         val chunks = runCatching { bdJson.decodeFromString<List<Chunk>>(resumeData.data) }
             .getOrNull()
         if (chunks != null) {

@@ -498,13 +498,25 @@ internal class SqliteTaskStore(
         result
     }
 
-    override fun deleteUndeliveredEvent(eventType: String, taskId: String): Boolean =
+    override fun deleteUndeliveredEvent(
+        eventType: String,
+        taskId: String,
+        maxUpdatedAtMs: Long?
+    ): Boolean =
         synchronized(nativeStore.writeLock) {
-            nativeStore.writableDatabase.delete(
-                "undelivered_events",
-                "event_type = ? AND task_id = ?",
-                arrayOf(eventType, taskId)
-            ) > 0
+            if (maxUpdatedAtMs != null) {
+                nativeStore.writableDatabase.delete(
+                    "undelivered_events",
+                    "event_type = ? AND task_id = ? AND updated_at_ms <= ?",
+                    arrayOf(eventType, taskId, maxUpdatedAtMs.toString())
+                ) > 0
+            } else {
+                nativeStore.writableDatabase.delete(
+                    "undelivered_events",
+                    "event_type = ? AND task_id = ?",
+                    arrayOf(eventType, taskId)
+                ) > 0
+            }
         }
 
     // MARK: - Notification taps

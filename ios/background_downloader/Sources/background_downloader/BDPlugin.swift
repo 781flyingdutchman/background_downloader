@@ -82,8 +82,16 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         TaskCoordinator.shared.removeTempUploadFile(taskId: taskId)
     }
     
-    public static var backgroundChannel: FlutterMethodChannel? // for native <-> plugin comms
-    public static var callbackChannel: FlutterMethodChannel? // for native to trigger task callbacks
+    private static var _backgroundChannel: FlutterMethodChannel? // for native <-> plugin comms
+    public static var backgroundChannel: FlutterMethodChannel? {
+        get { propertyLock.withLock { _backgroundChannel } }
+        set { propertyLock.withLock { _backgroundChannel = newValue } }
+    }
+    private static var _callbackChannel: FlutterMethodChannel? // for native to trigger task callbacks
+    public static var callbackChannel: FlutterMethodChannel? {
+        get { propertyLock.withLock { _callbackChannel } }
+        set { propertyLock.withLock { _callbackChannel = newValue } }
+    }
     private static var primaryMessengerId: ObjectIdentifier?
     public static var flutterPluginRegistrantCallback: FlutterPluginRegistrantCallback?
     static var isRegisteringHeadlessCallbackEngine = false
@@ -107,9 +115,9 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         registrar.addApplicationDelegate(instance)
         let messengerId = ObjectIdentifier(registrar.messenger())
         let isPrimary = propertyLock.withLock {
-            if backgroundChannel == nil {
-                backgroundChannel = FlutterMethodChannel(name: "com.bbflight.background_downloader.background", binaryMessenger: registrar.messenger())
-                BDPlugin.callbackChannel = callbackChannel
+            if _backgroundChannel == nil {
+                _backgroundChannel = FlutterMethodChannel(name: "com.bbflight.background_downloader.background", binaryMessenger: registrar.messenger())
+                BDPlugin._callbackChannel = callbackChannel
                 BDPlugin.primaryMessengerId = messengerId
                 return true
             }
@@ -133,14 +141,19 @@ public class BDPlugin: NSObject, FlutterPlugin, UNUserNotificationCenterDelegate
         requireWiFi = RequireWiFi(rawValue: UserDefaults.standard.integer(forKey: BDPlugin.keyRequireWiFi))!
         _ = TaskStore.shared
         _ = TaskCoordinator.shared
+        if isPrimary {
+            _Concurrency.Task {
+                await TaskCoordinator.shared.recoverOrphanedReadyDependents()
+            }
+        }
     }
 
     public func detachFromEngine(for registrar: FlutterPluginRegistrar) {
         let messengerId = ObjectIdentifier(registrar.messenger())
         let shouldUnregister = BDPlugin.propertyLock.withLock {
             if BDPlugin.primaryMessengerId == messengerId {
-                BDPlugin.backgroundChannel = nil
-                BDPlugin.callbackChannel = nil
+                BDPlugin._backgroundChannel = nil
+                BDPlugin._callbackChannel = nil
                 BDPlugin.primaryMessengerId = nil
                 return true
             }

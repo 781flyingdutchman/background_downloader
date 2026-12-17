@@ -107,16 +107,24 @@ enum RetryPolicy {
 
         let nextRemaining = effectiveRemaining - 1
         let consecutiveIndex = max(0, task.retries - nextRemaining - 1)
-        let rawMs = Double(config.firstRetryDelayMs) * Double(1 << min(consecutiveIndex, 16))
-        let cappedMs = min(rawMs, Double(config.maxRetryDelayMs))
+        let clampedFirstMs = max(0.0, Double(config.firstRetryDelayMs))
+        let clampedMaxMs = max(0.0, Double(config.maxRetryDelayMs))
+        let rawMs = clampedFirstMs * Double(1 << min(consecutiveIndex, 16))
+        let finiteRawMs = rawMs.isFinite ? rawMs : clampedMaxMs
+        let cappedMs = clampedMaxMs > 0.0 ? min(finiteRawMs, clampedMaxMs) : finiteRawMs
+        let clampedJitter = config.jitter.isFinite ? min(1.0, max(0.0, config.jitter)) : 0.0
         let jitteredMs: Double
-        if config.jitter > 0.0 {
-            let factor = jitterFactorOverride ?? (1.0 + (Double.random(in: -1.0...1.0) * config.jitter))
-            jitteredMs = (cappedMs * factor).rounded()
+        if clampedJitter > 0.0 {
+            let rawFactor = jitterFactorOverride ?? (1.0 + (Double.random(in: -1.0...1.0) * clampedJitter))
+            let safeFactor = rawFactor.isFinite ? max(0.0, rawFactor) : 1.0
+            let product = cappedMs * safeFactor
+            jitteredMs = product.isFinite ? product.rounded() : cappedMs
         } else {
             jitteredMs = cappedMs
         }
-        let delaySeconds = TimeInterval(max(1.0, (max(1000.0, jitteredMs) / 1000.0).rounded()))
+        let safeDelayMs = jitteredMs.isFinite ? max(1000.0, jitteredMs) : 1000.0
+        let rawSeconds = (safeDelayMs / 1000.0).rounded()
+        let delaySeconds = TimeInterval(rawSeconds.isFinite ? min(86_400.0, max(1.0, rawSeconds)) : 1.0)
         return RetryDecision(
             willRetry: true,
             nextRetriesRemaining: nextRemaining,

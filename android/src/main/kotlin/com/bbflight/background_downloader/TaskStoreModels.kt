@@ -136,7 +136,11 @@ internal interface TaskStore {
     // Undelivered events
     fun putUndeliveredEvent(eventType: String, taskId: String, payload: String, updatedAtMs: Long)
     fun popAllUndeliveredEvents(eventType: String): Map<String, String>
-    fun deleteUndeliveredEvent(eventType: String, taskId: String): Boolean
+    fun deleteUndeliveredEvent(
+        eventType: String,
+        taskId: String,
+        maxUpdatedAtMs: Long? = null
+    ): Boolean
 
     // Notification taps
     fun putNotificationTap(row: StoredNotificationTapRow)
