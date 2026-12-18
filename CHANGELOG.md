@@ -1,3 +1,26 @@
+## 9.8.1
+
+### Security
+* **Android, iOS:** Harden native security and validate `MethodChannel` inputs across plugin entry points, file opening, and task controls
+
+### Added
+* **Android:** Support foreground and User-Initiated Data Transfer (UIDT) execution for `LogicalTask` sub-tasks, including notification routing (#781)
+* **Tests:** Add automated real OS notification inspection and integration tests (`example/integration_test/notifications_test.dart`)
+
+### Changed
+* **Android, iOS:** Unify native persistence and orchestration onto the SQLite `TaskStore` v2 schema (with automatic v1-to-v2 upgrade), `TaskCoordinator`, `EventOutbox`, and unified workers, consolidating `HoldingQueue`, scheduled tasks, dependent tasks, retries, composite tasks (`ParallelDownloadTask` / `LogicalTask`), and notification tap state
+* **Android, iOS:** Back the default mobile `Database` with native SQLite `TaskStore` (`NativePersistentStorage`), flushing queued database tracking writes before reads/deletes, propagating storage errors, and failing non-final `LocalStore` records during migration
+* **Android, iOS:** Split native `TaskCoordinator`, `TaskStore`, and `Notifications` into focused modules and simplify notification handling for Android/iOS parity
+* **Tests:** Avoid rewriting `5MB-test.ZIP` on every `defaultSetup` in integration tests
+
+### Fixed
+* **Android:** Fix `Task.creationTime` omission in `kotlinx.serialization` JSON output (#779)
+* **Android, iOS:** Resolve native build warnings for AGP 9.3 and Xcode 27 (#778)
+* **Android, iOS:** Fix concurrency, generation fencing, callback ordering, database update stream error handling, and notification edge cases
+
+### Docs
+* Add `ARCHITECTURE.md` documenting the native SQLite `TaskStore` v2 schema, `TaskState` lifecycle, generation fencing, `TaskCoordinator` pipeline, composite tasks, notifications, and mobile `Database` backing
+
 ## 9.8.0
 
 ### Added
