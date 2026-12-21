@@ -316,12 +316,17 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                                     Files.move(
                                         tempFile.toPath(),
                                         destFile.toPath(),
-                                        StandardCopyOption.REPLACE_EXISTING
+                                        StandardCopyOption.REPLACE_EXISTING,
+                                        StandardCopyOption.ATOMIC_MOVE,
                                     )
                                 } catch (e: java.nio.file.FileSystemException) {
                                     // Fallback if moving across different filesystems/mount points (EXDEV / Cross-device link)
-                                    Log.d(TAG, "Files.move failed ($e), falling back to copyTo + delete")
-                                    tempFile.copyTo(destFile, overwrite = true)
+                                    Log.d(TAG, "Files.move failed ($e), falling back to copy + delete")
+                                    Files.copy(
+                                        tempFile.toPath(),
+                                        destFile.toPath(),
+                                        StandardCopyOption.REPLACE_EXISTING,
+                                    )
                                     deleteTempFile()
                                 }
                             }
@@ -692,22 +697,28 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
     }
 
     /**
-     * Sets the group ownership of the downloaded file to unmark the file as a cache file.
+     * Aligns the group ownership of [destFile] with its parent directory.
      *
-     * Determines the app's GID and then calls Os.chown. Logs success or failure.
-     * Likely to fail if the file is in external storage.
+     * Moving a temp file out of Android's cache directory via `Files.move` preserves the
+     * cache GID, causing Android to keep counting the file as cache. Matching the parent
+     * directory's GID unmarks files moved to non-cache directories while preserving
+     * the cache GID when the destination is intentionally in cache (`BaseDirectory.temporary`).
      */
     private fun setFileOwnership(destFile: File) {
+        val parentDir = destFile.absoluteFile.parentFile ?: return
+        val finalPath = destFile.absolutePath
         try {
-            val finalPath = destFile.absolutePath
-            val gid = context.appContext.applicationInfo.uid // App's own GID
-            Os.chown(finalPath, -1, gid) // -1 for UID means keep current owner
+            val parentGid = Os.stat(parentDir.absolutePath).st_gid
+            val fileGid = Os.stat(finalPath).st_gid
+            if (fileGid != parentGid) {
+                Os.chown(finalPath, -1, parentGid)
+            }
         } catch (e: ErrnoException) {
             // Log the error, common if the filesystem doesn't support chown or due to permissions.
             // Check OsConstants for specific errno values if needed.
             Log.w(
                 TAG,
-                "Failed to change group ownership for ${destFile.absolutePath}: ${e.message}"
+                "Failed to change group ownership for $finalPath: ${e.message}"
             )
         }
     }
