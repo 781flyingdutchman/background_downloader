@@ -4,6 +4,7 @@ Use this index to find documentation for specific topics and keywords.
 
 ## A
 *   **Absolute path**: [File Storage & Locations](storage.md#specifying-the-location-of-the-file) - why to avoid them on mobile
+*   **allowWeakETag**: [Configuration](CONFIG.md#android-desktop-resuming-with-a-weak-etag) - resuming downloads from servers that send weak ETags
 *   **Active transfers**: [Transfers](transfers.md#5-transfer-collections--queries) - querying active transfers
 *   **Authentication**: [Callbacks & Auth](lifecycle.md#authentication-and-pre--and-post-execution-callbacks) - managing tokens and auth headers
 *   **AWS S3 Multipart**: [Logical Tasks (S3)](logical_tasks.md#42-aws-s3--s3-compatible-multipart-uploads) - opt-in S3 & S3-compatible multipart uploads
