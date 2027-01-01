@@ -4,14 +4,14 @@
 #
 Pod::Spec.new do |s|
   s.name             = 'background_downloader'
-  s.version          = '0.0.1'
-  s.summary          = 'A new Flutter plugin project.'
+  s.version          = '9.8.1'
+  s.summary          = 'A multi-platform background file downloader and uploader.'
   s.description      = <<-DESC
-A new Flutter plugin project.
+A multi-platform background file downloader and uploader. Define the task, enqueue and monitor progress.
                        DESC
-  s.homepage         = 'http://example.com'
+  s.homepage         = 'https://github.com/781flyingdutchman/background_downloader'
   s.license          = { :file => '../LICENSE' }
-  s.author           = { 'Your Company' => 'email@example.com' }
+  s.author           = { 'Candidus LLC' => 'bram@candidus.net' }
   s.source           = { :path => '.' }
   s.source_files = 'background_downloader/Sources/background_downloader/**/*.swift'
   s.dependency 'Flutter'

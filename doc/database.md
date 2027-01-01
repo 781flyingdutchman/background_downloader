@@ -123,9 +123,11 @@ Note that database updates happen _after_ status or progress updates, so if you 
 
 ### Database storage engines
 
-By default, the downloader uses a modified version of the [localstore](https://pub.dev/packages/localstore) package. To use a different persistent storage solution (e.g. SQLite), create a class that implements the [PersistentStorage](https://pub.dev/documentation/background_downloader/latest/background_downloader/PersistentStorage-class.html) interface, and initialize the downloader by calling `FileDownloader(persistentStorage: MyPersistentStorage())` *before* the first use of the `FileDownloader`.
+On **Android and iOS**, the default storage engine is `NativePersistentStorage`, backed directly by the plugin's native WAL-mode SQLite `TaskStore` (with automatic one-time migration from legacy Localstore records on upgrade).
 
-A SQLite implementation is available in the [background_downloader_sql](https://pub.dev/packages/background_downloader_sql) package.
+On **Desktop (macOS, Windows, Linux)**, the default storage engine remains `LocalStorePersistentStorage` (a modified version of the [localstore](https://pub.dev/packages/localstore) package).
+
+To use a different persistent storage solution, create a class that implements the [PersistentStorage](https://pub.dev/documentation/background_downloader/latest/background_downloader/PersistentStorage-class.html) interface and initialize the downloader by calling `FileDownloader(persistentStorage: MyPersistentStorage())` *before* the first use of `FileDownloader` (existing records are migrated automatically). The [background_downloader_sql](https://pub.dev/packages/background_downloader_sql) package remains available if you want a Dart-managed SQLite backend across platforms, including Desktop.
 
 ### Automated database cleanup
 

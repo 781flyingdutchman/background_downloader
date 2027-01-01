@@ -511,7 +511,7 @@ You can also run a `CallbackTask` with `FileDownloader().enqueue(task)` (listeni
 
 1. **`CallbackTask.create`** converts your `callback` function into a `CallbackHandle` raw handle via `PluginUtilities.getCallbackHandle` (requiring a top-level or static `@pragma('vm:entry-point')` function) and stores it alongside your optional JSON-encodable `data` map in `LogicalTask.protocolData` under `protocol: callbackProtocol` (`'callback'`). If `earliestStartTime` is supplied, it is stored in `TaskOptions.earliestStartTime`.
 2. **Enqueuing & Scheduling**: When enqueued, `TaskStatus.enqueued` is emitted immediately. If `earliestStartTime` is in the future, the task stays in `TaskStatus.enqueued` until the platform triggers it:
-   * **Android**: `WorkManager` `ScheduledTaskWorker` with `initialDelay` (survives app kills and reboots).
+   * **Android**: `WorkManager` `DelayedWakeWorker` with `initialDelay` (survives app kills and reboots).
    * **iOS**: A zero-byte sentinel `URLSessionDownloadTask` with `earliestBeginDate` that triggers `willBeginDelayedRequest` and is immediately canceled before transferring any bytes.
    * **Desktop**: An in-process Dart `Timer` while the app process remains running.
 3. **Execution (`onStart`)**: Right before `CallbackLogicalTaskHandler.onStart(context)` resolves and invokes your `CallbackTaskFunction`, the engine emits `TaskStatus.running`.
@@ -613,3 +613,4 @@ To make background execution reliable:
    ```
 5. **Respect background execution time budgets**: Individual handler callbacks run synchronously in background wake-ups (iOS imposes ~30 seconds per wake-up), so keep Dart work concise (parsing playlists, inspecting files, concatenating segments) and delegate all network I/O to child `Task`s.
 6. **Platform availability**: Supported on **iOS**, **Android**, **macOS**, **Windows**, and **Linux**. On desktop platforms, tasks run while the application process is active.
+7. **Android foreground & UIDT sub-tasks**: When a `LogicalTask` has a `running` notification configured (along with `priority: 0` / `TransferHint.userInitiated` for UIDT, or `Config.runInForeground`), its download and upload sub-tasks inherit the parent's notification configuration so they qualify for Android foreground/UIDT execution while updating the parent's aggregate notification progress. Control `DataTask` sub-tasks do not inherit the notification configuration.

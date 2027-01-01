@@ -6,6 +6,7 @@ Use this index to find documentation for specific topics and keywords.
 *   **Absolute path**: [File Storage & Locations](storage.md#specifying-the-location-of-the-file) - why to avoid them on mobile
 *   **allowResumeOnWeakEtag**: [Configuration](CONFIG.md#android-desktop-resuming-with-a-weak-etag) - resuming downloads from servers that send weak ETags
 *   **Active transfers**: [Transfers](transfers.md#5-transfer-collections--queries) - querying active transfers
+*   **Architecture**: [Architecture](../ARCHITECTURE.md) - native SQLite `TaskStore`, `TaskCoordinator`, and module overview
 *   **Authentication**: [Callbacks & Auth](lifecycle.md#authentication-and-pre--and-post-execution-callbacks) - managing tokens and auth headers
 *   **AWS S3 Multipart**: [Logical Tasks (S3)](logical_tasks.md#42-aws-s3--s3-compatible-multipart-uploads) - opt-in S3 & S3-compatible multipart uploads
 
@@ -105,6 +106,7 @@ Use this index to find documentation for specific topics and keywords.
 *   **Request**: [Requests](requests.md#request-immediate-execution) - simple HTTP requests
 *   **Resume**: [Transfers](transfers.md#action-methods) and [Lifecycle](lifecycle.md#canceling-pausing-and-resuming-tasks) - resuming downloads
 *   **Retries**: [Parameters](parameters.md#retries) - automatic retries
+*   **RetryConfig**: [Parameters](parameters.md#retries) - progress-aware retries and configurable backoff (`TaskOptions.retryConfig`)
 
 ## S
 *   **S3 Multipart (`S3MultipartUploadTask`)**: [Logical Tasks (S3)](logical_tasks.md#42-aws-s3--s3-compatible-multipart-uploads) - opt-in AWS S3 & S3-compatible multipart uploads
@@ -137,6 +139,7 @@ Use this index to find documentation for specific topics and keywords.
 
 ## U
 *   **UIDT**: [Parameters](parameters.md#priority) - User Initiated Data Transfer (Android 14+)
+*   **unreliableNetwork**: [Parameters](parameters.md#transferhints) / [Transfers](transfers.md#6-smart-tuning-with-transferhint--android-14-uidt) - preset hint for flaky connections (`RetryConfig.unreliableNetwork`)
 *   **Updates**: [Status & Progress Updates](status_updates.md) - how task status and progress is communicated
 *   **UploadTask**: [Uploads](uploads.md) - creating an upload task
 *   **URI**: [URIs](URI.md) - working with URIs instead of files

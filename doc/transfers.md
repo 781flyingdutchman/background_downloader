@@ -189,6 +189,7 @@ Pass `transferHints` to any `Task` constructor to automatically configure optima
 | `TransferHint.lowPriority` | Sets `priority: 10` (lowest priority) so background syncing doesn't contend with interactive tasks. |
 | `TransferHint.useSuggestedFilename` | Uses server `Content-Disposition` headers (`filename: '?'`). |
 | `TransferHint.binaryUpload` | For `UploadTask`, sends raw binary bytes directly instead of multipart/form-data. |
+| `TransferHint.unreliableNetwork` | Sets `retries: 5` if `0` and attaches `RetryConfig.unreliableNetwork()` for progress-aware retry refills and jittered backoff on flaky connections. |
 
 ### ⚠️ Important: Notifications Required for `TransferHint.userInitiated` (UIDT)
 
@@ -286,3 +287,4 @@ TransferListTile(
 
 1. **Native Network Enqueuing & Holding**: When a transfer is enqueued while offline or on cellular (when `requiresWiFi` is set), the task is handed directly to the underlying operating system's native background scheduler (WorkManager / JobScheduler on Android, background URLSession on iOS). This ensures the transfer kicks off as soon as suitable connectivity becomes available, even if your Flutter application is in the background or killed. In Dart, `transfer.holdReasonNotifier` emits `TransferHoldReason.offline` or `TransferHoldReason.waitingForWiFi` so your UI can display reactive status messages (e.g. "Waiting for Wi-Fi") until connectivity is established.
 2. **Stall Watchdog**: Set `stallTimeout` on your task (e.g. `stallTimeout: Duration(seconds: 30)`). If a running transfer experiences no network progress within that window while the app is active, the watchdog will automatically kick or resume the transfer.
+3. **Progress-Aware Retries**: Use `TransferHint.unreliableNetwork` or configure `TaskOptions.retryConfig` (`RetryConfig`) to refill retries and reset backoff whenever a flaky resumable transfer makes durable progress — see [Parameters](parameters.md#retries).

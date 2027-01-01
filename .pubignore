@@ -1,0 +1,7 @@
+AGENTS.md
+SETUP_ANDROID.md
+TESTING.md
+clean_test_artifacts.sh
+test_server/
+example/integration_test/
+example/run_tests.sh

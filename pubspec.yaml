@@ -3,6 +3,12 @@ description: A multi-platform background file downloader and uploader. Define th
 
 version: 9.8.1
 repository: https://github.com/781flyingdutchman/background_downloader
+issue_tracker: https://github.com/781flyingdutchman/background_downloader/issues
+topics:
+  - download
+  - upload
+  - background
+  - file-transfer
 
 environment:
   sdk: ^3.13.0

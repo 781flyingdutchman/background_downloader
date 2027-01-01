@@ -14,6 +14,7 @@ Pass a `Set<TransferHint>` to auto-tune task properties based on intent:
 - `TransferHint.lowPriority`: Sets `priority: 10` for non-urgent background syncs.
 - `TransferHint.useSuggestedFilename`: Sets `filename: DownloadTask.suggestedFilename` (`'?'`) to extract the filename from the server `Content-Disposition` header.
 - `TransferHint.binaryUpload`: For `UploadTask`, sends raw file bytes directly in the HTTP body (sets `post: 'binary'`).
+- `TransferHint.unreliableNetwork`: Tuned for flaky/unreliable connections (e.g., in-flight Wi-Fi or congested cellular); sets `retries: 5` if `retries` is `0` and attaches `RetryConfig.unreliableNetwork()` for progress-aware retry refills and jittered backoff.
 
 ### `notificationConfig`
 Associate a [`TaskNotificationConfig`](notifications.md) directly with an individual task:
@@ -56,6 +57,43 @@ For uploads, setting `post: 'binary'` initiates a raw binary body upload instead
 
 ### `retries`
 To schedule automatic retries with exponential backoff on network failures, set `retries` (integer from 1 to 10). Failed tasks that can resume will attempt to resume rather than restart from scratch.
+
+### `RetryConfig` (`TaskOptions.retryConfig`)
+For long resumable transfers over flaky or unreliable connections (across Dart/Desktop, Android, and iOS), attach an opt-in `RetryConfig` via `TaskOptions.retryConfig` (or use `TransferHint.unreliableNetwork`) to enable progress-aware retry refills and configurable backoff. `RetryConfig` never overrides `task.retries == 0`.
+
+| Field | Default | Description |
+| :--- | :--- | :--- |
+| `resetRetriesOnProgress` | `true` | Refills consecutive retries back to `task.retries` and resets backoff to `firstRetryDelay` when a failed resumable transfer adds at least `minProgressBytes` of verified durable bytes past its high-water mark. |
+| `minProgressBytes` | `1 << 20` (1 MB) | Minimum net new durable bytes required beyond the previous high-water mark to trigger a retry refill. |
+| `maxTotalRetries` | `25` | Hard cap on total retries for a single task across all refills. |
+| `firstRetryDelay` | `Duration(seconds: 2)` | Delay before the first retry (and after any progress-triggered refill). |
+| `maxRetryDelay` | `Duration(seconds: 512)` | Maximum backoff delay cap for consecutive failures without progress. |
+| `jitter` | `0.0` | Fractional jitter (`±jitter`) applied to backoff delays (valid range `0.0`–`0.5`). |
+
+The preset `RetryConfig.unreliableNetwork()` configures `resetRetriesOnProgress: true`, `minProgressBytes: 1 << 20` (1 MB), `maxTotalRetries: 30`, `firstRetryDelay: Duration(seconds: 2)`, `maxRetryDelay: Duration(seconds: 512)`, and `jitter: 0.2`.
+
+```dart
+// Option A: Use the TransferHint preset (also sets retries to 5 if 0)
+final task = DownloadTask(
+  url: 'https://example.com/large_video.mp4',
+  transferHints: {TransferHint.largeFile, TransferHint.unreliableNetwork},
+);
+
+// Option B: Custom RetryConfig via TaskOptions
+final customTask = DownloadTask(
+  url: 'https://example.com/large_video.mp4',
+  retries: 4,
+  options: const TaskOptions(
+    retryConfig: RetryConfig(
+      minProgressBytes: 512 * 1024,
+      maxTotalRetries: 20,
+      firstRetryDelay: Duration(seconds: 3),
+      maxRetryDelay: Duration(minutes: 5),
+      jitter: 0.25,
+    ),
+  ),
+);
+```
 
 ---
 
