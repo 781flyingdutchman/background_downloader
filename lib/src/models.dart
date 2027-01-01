@@ -589,8 +589,8 @@ final class Config {
   /// Config string for temp file path
   static const tempFilePath = 'tempFilePath';
 
-  /// Config string for allow weak ETag
-  static const allowWeakETag = 'allowWeakETag';
+  /// Config string for allow resume on weak ETag
+  static const allowResumeOnWeakEtag = 'allowResumeOnWeakEtag';
 
   // Config arguments
 

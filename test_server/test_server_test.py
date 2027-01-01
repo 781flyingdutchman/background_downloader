@@ -264,5 +264,19 @@ class TestServerTestCase(unittest.TestCase):
         session_path = init_resp.headers["Location"].split("?")[0]
         self.assertEqual(requests.get(f"{BASE_URL}{session_path}/data").content, payload)
 
+    def test_weak_etag_and_range(self):
+        resp = requests.get(f"{BASE_URL}/files/1MB-test.bin?weak_etag=true")
+        self.assertEqual(resp.status_code, 200)
+        etag = resp.headers.get('ETag', '')
+        self.assertTrue(etag.startswith('W/"'), f"Expected weak ETag, got {etag!r}")
+
+        range_resp = requests.get(
+            f"{BASE_URL}/files/1MB-test.bin?weak_etag=true",
+            headers={'Range': 'bytes=0-1023'},
+        )
+        self.assertEqual(range_resp.status_code, 206)
+        self.assertEqual(range_resp.headers.get('ETag'), etag)
+        self.assertEqual(len(range_resp.content), 1024)
+
 if __name__ == '__main__':
     unittest.main()

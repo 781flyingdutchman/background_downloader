@@ -30,6 +30,9 @@ void main() {
     await FileDownloader().configure(
       globalConfig: (Config.requestTimeout, null),
     );
+    await FileDownloader().configure(
+      globalConfig: (Config.allowResumeOnWeakEtag, false),
+    );
     await defaultTearDown();
   });
 
@@ -738,6 +741,195 @@ void main() {
         }
       },
       skip: Platform.isIOS, // iOS background URLSession ignores timeoutIntervalForRequest by Apple design
+    );
+  });
+
+  group('Config.allowResumeOnWeakEtag', () {
+    Future<void> configureAllowResumeOnWeakEtag(bool allow) async {
+      final result = await FileDownloader().configure(
+        globalConfig: (Config.allowResumeOnWeakEtag, allow),
+      );
+      expect(result, equals([(Config.allowResumeOnWeakEtag, '')]));
+    }
+
+    Future<(DownloadTask, File, ResumeData?)> pauseAndResume({
+      required String url,
+      String? overrideETag,
+    }) async {
+      final pausedCompleter = Completer<void>();
+      FileDownloader().registerCallbacks(
+        taskStatusCallback: (update) {
+          statusCallback(update);
+          if (update.status == TaskStatus.paused &&
+              !pausedCompleter.isCompleted) {
+            pausedCompleter.complete();
+          }
+        },
+        taskProgressCallback: progressCallback,
+      );
+      final testTask = DownloadTask(
+        url: url,
+        filename: largeFilename,
+        updates: Updates.statusAndProgress,
+        allowPause: true,
+      );
+      final destinationFile = File(await testTask.filePath());
+      if (destinationFile.existsSync()) {
+        destinationFile.deleteSync();
+      }
+      expect(await FileDownloader().enqueue(testTask), isTrue);
+      await significantProgressCompleter.future;
+      expect(await FileDownloader().pause(testTask), isTrue);
+      await pausedCompleter.future;
+      expect(lastStatus, equals(TaskStatus.paused));
+
+      final downloader = FileDownloader().downloaderForTesting;
+      final resumeData = await downloader.getResumeData(testTask.taskId);
+      expect(resumeData, isNotNull);
+      if (overrideETag != null) {
+        await downloader.setResumeData(
+          ResumeData(
+            testTask,
+            resumeData!.data,
+            resumeData.requiredStartByte,
+            overrideETag,
+          ),
+        );
+      }
+      statusCallbackCompleter = Completer<void>();
+      expect(await FileDownloader().resume(testTask), isTrue);
+      await statusCallbackCompleter.future;
+      return (testTask, destinationFile, resumeData);
+    }
+
+    test(
+      'configure allowResumeOnWeakEtag returns expected status per platform',
+      timeout: const Timeout(Duration(minutes: 2)),
+      () async {
+        final expectedStatus = Platform.isIOS ? 'not implemented' : '';
+        for (final arg in [true, Config.always, false, Config.never]) {
+          final result = await FileDownloader().configure(
+            globalConfig: (Config.allowResumeOnWeakEtag, arg),
+          );
+          expect(
+            result,
+            equals([(Config.allowResumeOnWeakEtag, expectedStatus)]),
+          );
+        }
+
+        if (Platform.isAndroid) {
+          final androidResult = await FileDownloader().configure(
+            androidConfig: (Config.allowResumeOnWeakEtag, true),
+          );
+          expect(androidResult, equals([(Config.allowResumeOnWeakEtag, '')]));
+        } else if (Platform.isMacOS || Platform.isLinux || Platform.isWindows) {
+          final desktopResult = await FileDownloader().configure(
+            desktopConfig: (Config.allowResumeOnWeakEtag, true),
+          );
+          expect(desktopResult, equals([(Config.allowResumeOnWeakEtag, '')]));
+        } else if (Platform.isIOS) {
+          final iOSResult = await FileDownloader().configure(
+            iOSConfig: (Config.allowResumeOnWeakEtag, true),
+          );
+          expect(
+            iOSResult,
+            equals([(Config.allowResumeOnWeakEtag, 'not implemented')]),
+          );
+        }
+      },
+    );
+
+    testWidgets(
+      'off: resumes when a strong ETag is unchanged',
+      timeout: const Timeout(Duration(minutes: 2)),
+      (widgetTester) async {
+        await configureAllowResumeOnWeakEtag(false);
+        final (_, destinationFile, resumeData) = await pauseAndResume(
+          url: '$urlWithContentLength?duration=3',
+        );
+        try {
+          expect(resumeData?.eTag?.startsWith('W/'), isFalse);
+          expect(lastStatus, equals(TaskStatus.complete));
+          expect(lastException, isNull);
+          expect(await fileEqualsLargeTestFile(destinationFile), isTrue);
+        } finally {
+          if (destinationFile.existsSync()) {
+            destinationFile.deleteSync();
+          }
+        }
+      },
+      skip: Platform.isIOS,
+    );
+
+    testWidgets(
+      'off: does not resume when a weak ETag is unchanged',
+      timeout: const Timeout(Duration(minutes: 2)),
+      (widgetTester) async {
+        await configureAllowResumeOnWeakEtag(false);
+        final (_, destinationFile, resumeData) = await pauseAndResume(
+          url: '$urlWithContentLength?weak_etag=true&duration=3',
+        );
+        try {
+          expect(resumeData?.eTag?.startsWith('W/'), isTrue);
+          expect(lastStatus, equals(TaskStatus.failed));
+          expect(
+            lastException?.description,
+            equals('Cannot resume: ETag is not identical, or is weak'),
+          );
+        } finally {
+          if (destinationFile.existsSync()) {
+            destinationFile.deleteSync();
+          }
+        }
+      },
+      skip: Platform.isIOS,
+    );
+
+    testWidgets(
+      'on: resumes when a weak ETag is unchanged',
+      timeout: const Timeout(Duration(minutes: 2)),
+      (widgetTester) async {
+        await configureAllowResumeOnWeakEtag(true);
+        final (_, destinationFile, resumeData) = await pauseAndResume(
+          url: '$urlWithContentLength?weak_etag=true&duration=3',
+        );
+        try {
+          expect(resumeData?.eTag?.startsWith('W/'), isTrue);
+          expect(lastStatus, equals(TaskStatus.complete));
+          expect(lastException, isNull);
+          expect(await fileEqualsLargeTestFile(destinationFile), isTrue);
+        } finally {
+          if (destinationFile.existsSync()) {
+            destinationFile.deleteSync();
+          }
+        }
+      },
+      skip: Platform.isIOS,
+    );
+
+    testWidgets(
+      'on: does not resume when a weak ETag has changed',
+      timeout: const Timeout(Duration(minutes: 2)),
+      (widgetTester) async {
+        await configureAllowResumeOnWeakEtag(true);
+        final (_, destinationFile, resumeData) = await pauseAndResume(
+          url: '$urlWithContentLength?weak_etag=true&duration=3',
+          overrideETag: 'W/"different-weak-etag"',
+        );
+        try {
+          expect(resumeData?.eTag?.startsWith('W/'), isTrue);
+          expect(lastStatus, equals(TaskStatus.failed));
+          expect(
+            lastException?.description,
+            equals('Cannot resume: ETag is not identical, or is weak'),
+          );
+        } finally {
+          if (destinationFile.existsSync()) {
+            destinationFile.deleteSync();
+          }
+        }
+      },
+      skip: Platform.isIOS,
     );
   });
 }

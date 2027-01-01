@@ -773,19 +773,19 @@ final class AndroidDownloader._internal() extends NativeDownloader {
           null,
         );
 
-      case (Config.allowWeakETag, final bool allow):
+      case (Config.allowResumeOnWeakEtag, final bool allow):
         await NativeDownloader.methodChannel.invokeMethod(
-          'configAllowWeakETag',
+          'configAllowResumeOnWeakEtag',
           Config.argToInt(allow ? Config.always : Config.never),
         );
 
-      case (Config.allowWeakETag, final String whenTo):
+      case (Config.allowResumeOnWeakEtag, final String whenTo):
         assert(
           [Config.never, Config.always].contains(whenTo),
-          '${Config.allowWeakETag} expects one of ${[Config.never, Config.always]}',
+          '${Config.allowResumeOnWeakEtag} expects one of ${[Config.never, Config.always]}',
         );
         await NativeDownloader.methodChannel.invokeMethod(
-          'configAllowWeakETag',
+          'configAllowResumeOnWeakEtag',
           Config.argToInt(whenTo),
         );
 

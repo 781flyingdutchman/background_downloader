@@ -489,6 +489,8 @@ def serve_file(filename):
     # or a hash of the file path.
     file_stat = os.stat(file_path)
     etag = f'"{int(file_stat.st_mtime)}-{file_stat.st_size}"'
+    if request.args.get('weak_etag') == 'true':
+        etag = f'W/{etag}'
     last_modified = time.strftime('%a, %d %b %Y %H:%M:%S GMT', time.gmtime(file_stat.st_mtime))
     headers = {
         'Accept-Ranges': 'bytes',

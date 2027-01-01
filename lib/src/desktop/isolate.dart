@@ -69,7 +69,7 @@ Future<void> doTask((RootIsolateToken, SendPort) isolateArguments) async {
     bool bypassTLSCertificateValidation,
     List<MTLSConfig> mtlsConfigs,
     String? tempFilePathConfig,
-    bool allowWeakETag,
+    bool allowResumeOnWeakEtag,
   ) = await messagesToIsolate.next;
   DesktopDownloader.setHttpClient(
     requestTimeout,
@@ -158,7 +158,7 @@ Future<void> doTask((RootIsolateToken, SendPort) isolateArguments) async {
           isResume,
           requestTimeout ?? const Duration(seconds: 60),
           tempFilePathConfig,
-          allowWeakETag,
+          allowResumeOnWeakEtag,
           sendPort,
         ),
         UploadTask() => doUploadTask(

@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:background_downloader/background_downloader.dart';
 import 'package:background_downloader/src/desktop/desktop_downloader.dart';
+import 'package:background_downloader/src/native_downloader.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -79,11 +80,11 @@ void main() {
     }, skip: !Platform.isIOS);
   });
 
-  group('Config.allowWeakETag', () {
-    tearDown(() => DesktopDownloader.allowWeakETag = false);
+  group('Config.allowResumeOnWeakEtag', () {
+    tearDown(() => DesktopDownloader.allowResumeOnWeakEtag = false);
 
     test('is off by default', () {
-      expect(DesktopDownloader.allowWeakETag, isFalse);
+      expect(DesktopDownloader.allowResumeOnWeakEtag, isFalse);
     });
 
     for (final (argument, expected) in [
@@ -92,15 +93,30 @@ void main() {
       (false, false),
       (Config.never, false),
     ]) {
-      test('Config.allowWeakETag $argument on desktop', () async {
-        DesktopDownloader.allowWeakETag = !expected;
+      test('Config.allowResumeOnWeakEtag $argument on desktop', () async {
+        DesktopDownloader.allowResumeOnWeakEtag = !expected;
         final result = await FileDownloader().configure(
-          globalConfig: (Config.allowWeakETag, argument),
+          globalConfig: (Config.allowResumeOnWeakEtag, argument),
         );
-        expect(result, equals([(Config.allowWeakETag, '')]));
-        expect(DesktopDownloader.allowWeakETag, equals(expected));
+        expect(result, equals([(Config.allowResumeOnWeakEtag, '')]));
+        expect(DesktopDownloader.allowResumeOnWeakEtag, equals(expected));
       });
     }
+
+    test(
+      'globalConfig on iOS ignores allowResumeOnWeakEtag without failing',
+      () async {
+        for (final argument in [true, false]) {
+          final result = await IOSDownloader().configure(
+            globalConfig: (Config.allowResumeOnWeakEtag, argument),
+          );
+          expect(
+            result,
+            equals([(Config.allowResumeOnWeakEtag, 'not implemented')]),
+          );
+        }
+      },
+    );
   });
 
   group('Config.mTLS', () {

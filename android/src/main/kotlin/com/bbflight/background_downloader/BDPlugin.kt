@@ -111,8 +111,8 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             "com.bbflight.background_downloader.config.skipExistingFiles"
         const val keyConfigTempFilePath =
             "com.bbflight.background_downloader.config.tempFilePath"
-        const val keyConfigAllowWeakETag =
-            "com.bbflight.background_downloader.config.allowWeakETag"
+        const val keyConfigAllowResumeOnWeakEtag =
+            "com.bbflight.background_downloader.config.allowResumeOnWeakEtag"
         const val keyConfigHoldingQueueActive =
             "com.bbflight.background_downloader.config.holdingQueueActive"
         const val keyConfigHoldingQueueMaxConcurrent =
@@ -431,7 +431,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                     "configHoldingQueue" -> methodConfigHoldingQueue(call)
                     "configSkipExistingFiles" -> methodConfigSkipExistingFiles(call)
                     "configTempFilePath" -> methodConfigTempFilePath(call)
-                    "configAllowWeakETag" -> methodConfigAllowWeakETag(call)
+                    "configAllowResumeOnWeakEtag" -> methodConfigAllowResumeOnWeakEtag(call)
                     "platformVersion" -> methodPlatformVersion()
                     "forceFailPostOnBackgroundChannel",
                     "testSuggestedFilename",
@@ -1374,11 +1374,11 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
     }
 
     /**
-     * Store the allowWeakETag config in shared preferences
+     * Store the allowResumeOnWeakEtag config in shared preferences
      */
-    private suspend fun methodConfigAllowWeakETag(call: MethodCall): Any? {
+    private suspend fun methodConfigAllowResumeOnWeakEtag(call: MethodCall): Any? {
         withContext(defaultScope.coroutineContext) {
-            updateSharedPreferences(keyConfigAllowWeakETag, call.arguments as Int?)
+            updateSharedPreferences(keyConfigAllowResumeOnWeakEtag, call.arguments as Int?)
         }
         return null
     }
