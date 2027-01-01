@@ -79,6 +79,30 @@ void main() {
     }, skip: !Platform.isIOS);
   });
 
+  group('Config.allowWeakETag', () {
+    tearDown(() => DesktopDownloader.allowWeakETag = false);
+
+    test('is off by default', () {
+      expect(DesktopDownloader.allowWeakETag, isFalse);
+    });
+
+    for (final (argument, expected) in [
+      (true, true),
+      (Config.always, true),
+      (false, false),
+      (Config.never, false),
+    ]) {
+      test('Config.allowWeakETag $argument on desktop', () async {
+        DesktopDownloader.allowWeakETag = !expected;
+        final result = await FileDownloader().configure(
+          globalConfig: (Config.allowWeakETag, argument),
+        );
+        expect(result, equals([(Config.allowWeakETag, '')]));
+        expect(DesktopDownloader.allowWeakETag, equals(expected));
+      });
+    }
+  });
+
   group('Config.mTLS', () {
     test('Config.mTLS desktop configuration', () async {
       const config = MTLSConfig(

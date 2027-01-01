@@ -113,7 +113,9 @@ class DownloadTaskRunner(context: TaskJobContext) : TaskRunner(context) {
                 deleteTempFile()
                 return TaskStatus.failed
             }
-            if (isResume && (eTagHeader != eTag || eTag?.startsWith("W/") == true)) {
+            val weakETagRefused = eTag?.startsWith("W/") == true &&
+                    prefs.getInt(BDPlugin.keyConfigAllowWeakETag, -1) == -1
+            if (isResume && (eTagHeader != eTag || weakETagRefused)) {
                 deleteTempFile()
                 Log.i(TAG, "Cannot resume: ETag is not identical, or is weak")
                 taskException = TaskException(

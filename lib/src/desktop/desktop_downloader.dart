@@ -86,6 +86,7 @@ final class DesktopDownloader._internal() extends BaseDownloader {
   static var _mtlsConfigs = <MTLSConfig>[];
   static int _skipExistingFiles = -1;
   static String? tempFilePath;
+  static bool allowWeakETag = false;
 
   factory() => _singleton;
 
@@ -642,6 +643,7 @@ final class DesktopDownloader._internal() extends BaseDownloader {
         bypassTLSCertificateValidation,
         _mtlsConfigs,
         tempFilePath,
+        allowWeakETag,
       ));
       if (_isolateSendPorts.keys.contains(task)) {
         // if already registered with null value, cancel immediately
@@ -1449,6 +1451,16 @@ final class DesktopDownloader._internal() extends BaseDownloader {
       case (Config.tempFilePath, null):
       case (Config.tempFilePath, false):
         tempFilePath = null;
+
+      case (Config.allowWeakETag, final bool allow):
+        allowWeakETag = allow;
+
+      case (Config.allowWeakETag, final String whenTo):
+        assert(
+          [Config.never, Config.always].contains(whenTo),
+          '${Config.allowWeakETag} expects one of ${[Config.never, Config.always]}',
+        );
+        allowWeakETag = whenTo == Config.always;
 
       default:
         return (

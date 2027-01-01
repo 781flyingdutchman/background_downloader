@@ -45,6 +45,12 @@ Note: On iOS, the skip check is done at the moment the file is enqueued; on Andr
 * `(Config.tempFilePath, String path)` sets a custom directory path where temporary download files are stored during downloads. On Android, this overrides the default cache / applicationSupport directory selection (and takes precedence over `useCacheDir`). On Desktop, this overrides the default temporary directory (`getTemporaryDirectory()` on macOS/Windows, `<applicationSupport>/tmp` on Linux).
 * `(Config.tempFilePath, false)`, `(Config.tempFilePath, null)`, `(Config.tempFilePath, '')`, or `(Config.tempFilePath, Config.never)` resets the configuration to use the default temporary location.
 
+## [Android, Desktop] Resuming with a weak ETag
+* `(Config.allowWeakETag, true)` or `(Config.allowWeakETag, Config.always)` allows a download to resume (after a pause, or on a retry) when the server's ETag is weak (starts with `W/`), provided it is identical to the ETag received when the download started. If the ETag has changed, the resume still fails.
+* `(Config.allowWeakETag, false)` or `(Config.allowWeakETag, Config.never)` is the default, and never resumes a download with a weak ETag.
+
+A weak ETag does not guarantee that the file is byte-for-byte identical, so only use this if you know that your server changes the ETag whenever the file changes. For example, Express (Node.js) sends weak ETags derived from the file's size and modification time, and supports range requests. On iOS the system manages resume, and this configuration has no effect.
+
 ## [Desktop] Mutual TLS (mTLS) client certificate authentication
 * `(Config.mTLS, MTLSConfig mtlsConfig)` configures client certificate authentication for HTTPS connections on desktop platforms. `MTLSConfig` accepts client certificate and private key files (via `certificatePath` and `privateKeyPath`) or raw bytes (`certificateBytes` and `privateKeyBytes`), an optional key `password`, optional custom trusted server / CA certificates (`serverCertificatePath` or `serverCertificateBytes`), `withTrustedRoots` (bool, defaults to `true`; set to `false` to trust only your custom server CA certificate), and an optional `host` filter (e.g. `'api.example.com'`). If `host` is omitted or null, the configuration applies globally.
 * `(Config.mTLS, MTLSConfig(host: 'api.example.com'))` resets mTLS configuration for a specific host.

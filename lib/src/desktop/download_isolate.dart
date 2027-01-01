@@ -45,6 +45,7 @@ Future<void> doDownloadTask(
   bool isResume,
   Duration requestTimeout,
   String? tempFilePathConfig,
+  bool allowWeakETag,
   SendPort sendPort,
 ) async {
   // use downloadTask from here on as a 'global' variable in this isolate,
@@ -114,7 +115,8 @@ Future<void> doDownloadTask(
       }
       isResume =
           isResume && response.statusCode == 206; // confirm resume response
-      if (isResume && (eTagHeader != eTag || eTag?.startsWith('W/') == true)) {
+      final weakETagRefused = !allowWeakETag && eTag?.startsWith('W/') == true;
+      if (isResume && (eTagHeader != eTag || weakETagRefused)) {
         throw TaskException('Cannot resume: ETag is not identical, or is weak');
       }
       if (!downloadTask.hasFilename) {

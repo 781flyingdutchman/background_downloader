@@ -111,6 +111,8 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             "com.bbflight.background_downloader.config.skipExistingFiles"
         const val keyConfigTempFilePath =
             "com.bbflight.background_downloader.config.tempFilePath"
+        const val keyConfigAllowWeakETag =
+            "com.bbflight.background_downloader.config.allowWeakETag"
         const val keyConfigHoldingQueueActive =
             "com.bbflight.background_downloader.config.holdingQueueActive"
         const val keyConfigHoldingQueueMaxConcurrent =
@@ -429,6 +431,7 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
                     "configHoldingQueue" -> methodConfigHoldingQueue(call)
                     "configSkipExistingFiles" -> methodConfigSkipExistingFiles(call)
                     "configTempFilePath" -> methodConfigTempFilePath(call)
+                    "configAllowWeakETag" -> methodConfigAllowWeakETag(call)
                     "platformVersion" -> methodPlatformVersion()
                     "forceFailPostOnBackgroundChannel",
                     "testSuggestedFilename",
@@ -1366,6 +1369,16 @@ class BDPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
     private suspend fun methodConfigSkipExistingFiles(call: MethodCall): Any? {
         withContext(defaultScope.coroutineContext) {
             updateSharedPreferences(keyConfigSkipExistingFiles, call.arguments as Int?)
+        }
+        return null
+    }
+
+    /**
+     * Store the allowWeakETag config in shared preferences
+     */
+    private suspend fun methodConfigAllowWeakETag(call: MethodCall): Any? {
+        withContext(defaultScope.coroutineContext) {
+            updateSharedPreferences(keyConfigAllowWeakETag, call.arguments as Int?)
         }
         return null
     }
